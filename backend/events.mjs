@@ -635,3 +635,10 @@ export function activeEvent(today) {
   }
   return null;
 }
+
+// Index of a month for year-over-year comparisons: the published one, or the
+// projection while INDEC hasn't published it yet (the running/just-closed
+// month), so the comparison stays inflation-adjusted instead of going nominal.
+export function inflationIndexOf(indexByMonth, month) {
+  return projectInflationIndex(indexByMonth, month).index;
+}

@@ -9,7 +9,7 @@ import {
   querySalesByRange, queryMetaAdsDailyByRange, queryGoogleAdsDailyByRange, getProductsBySku,
   getInflationIndexByMonth, queryDailySnapshots, CLARITY_DAILY_COL,
 } from './firestore.mjs';
-import { addDays, argDay, inflationFactor } from './events.mjs';
+import { addDays, argDay, inflationFactor, inflationIndexOf } from './events.mjs';
 import { sparkRanges, channelBreakdown, dailyStacked, buildKpis, summaryPlan, isSettled } from './resumen.mjs';
 import { buildAlerts } from './alerts.mjs';
 import { ALERTS } from './alertConfig.mjs';
@@ -127,8 +127,8 @@ export async function buildResumen({ period = 'week', date, start, end }, { now 
   ]);
 
   const adsRows = [...meta, ...google];
-  const currentIndex = indexByMonth.get(month(current));
-  const prevYearIndex = indexByMonth.get(month(prevYear));
+  const currentIndex = inflationIndexOf(indexByMonth, month(current));
+  const prevYearIndex = inflationIndexOf(indexByMonth, month(prevYear));
   const yearFactor = inflationFactor(indexByMonth, month(prevYear), month(current));
   const prevYearFactor = yearFactor.missing ? null : yearFactor.factor;
 

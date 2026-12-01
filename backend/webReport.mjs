@@ -3,7 +3,7 @@
 // the rest still renders.
 import { getPeriodRanges } from './periods.mjs';
 import { querySalesByRange, getInflationIndexByMonth, queryDailySnapshots, CLARITY_DAILY_COL } from './firestore.mjs';
-import { argDay, inflationFactor } from './events.mjs';
+import { argDay, inflationFactor, inflationIndexOf } from './events.mjs';
 import { prevYearToDate } from './productTab.mjs';
 import { webSalesSummary } from './webSales.mjs';
 import { clarityForPeriod } from './clarityPeriod.mjs';
@@ -44,8 +44,8 @@ export async function buildWeb({ period = 'week', date, start, end }, { now = ne
     queryDailySnapshots(CLARITY_DAILY_COL, current.start, current.end).catch(err => { console.error('[web] clarity:', err.message); return null; }),
   ]);
 
-  const currentIndex = indexByMonth.get(month(current));
-  const prevYearIndex = indexByMonth.get(month(prevRange));
+  const currentIndex = inflationIndexOf(indexByMonth, month(current));
+  const prevYearIndex = inflationIndexOf(indexByMonth, month(prevRange));
   const yf = inflationFactor(indexByMonth, month(prevRange), month(current));
 
   return {

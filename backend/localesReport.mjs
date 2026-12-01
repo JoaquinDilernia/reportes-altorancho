@@ -4,7 +4,7 @@
 // A running period is compared with the same elapsed days (see webPlan).
 import { getPeriodRanges } from './periods.mjs';
 import { querySalesByRange, getProductsBySku, getInflationIndexByMonth } from './firestore.mjs';
-import { argDay, inflationFactor } from './events.mjs';
+import { argDay, inflationFactor, inflationIndexOf } from './events.mjs';
 import { getOriginBySku } from './productOrigin.mjs';
 import { dailyStacked } from './resumen.mjs';
 import { webPlan } from './webReport.mjs';
@@ -28,8 +28,8 @@ export async function buildLocales({ period = 'week', date, start, end }, { now 
     getOriginBySku().catch(err => { console.error('[locales] origin:', err.message); return null; }),
   ]);
 
-  const currentIndex = indexByMonth.get(month(current));
-  const prevYearIndex = indexByMonth.get(month(prevRange));
+  const currentIndex = inflationIndexOf(indexByMonth, month(current));
+  const prevYearIndex = inflationIndexOf(indexByMonth, month(prevRange));
   const yf = inflationFactor(indexByMonth, month(prevRange), month(current));
   const factorByRefDate = { get: () => (yf.missing ? 1 : yf.factor) };
   const of = (docs, channel) => docs.filter(d => d.channel === channel);

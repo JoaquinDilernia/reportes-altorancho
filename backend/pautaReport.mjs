@@ -4,7 +4,7 @@
 // and optional: if they fail the rest still renders.
 import { getPeriodRanges } from './periods.mjs';
 import { queryMetaAdsDailyByRange, queryMetaAdsAdDailyByRange, queryGoogleAdsDailyByRange, getInflationIndexByMonth } from './firestore.mjs';
-import { argDay } from './events.mjs';
+import { argDay, inflationIndexOf } from './events.mjs';
 import { isGoogleAdsConfigured, fetchGoogleCampaignCosts } from './googleAds.mjs';
 import { isGa4Configured, fetchGa4GoogleAdsByCampaign } from './ga4.mjs';
 import { webPlan } from './webReport.mjs';
@@ -62,7 +62,7 @@ export async function buildPauta({ period = 'week', date, start, end }, { now = 
     summary: pautaSummary({
       meta: { cur: metaCur, prev: metaPrev, year: metaYear },
       google: { cur: gCur, prev: gPrev, year: gYear },
-      inflation: { currentIndex: indexByMonth.get(month(current)), prevYearIndex: indexByMonth.get(month(prevRange)) },
+      inflation: { currentIndex: inflationIndexOf(indexByMonth, month(current)), prevYearIndex: inflationIndexOf(indexByMonth, month(prevRange)) },
     }),
     daily: pautaDaily(metaCur, gCur, current),
     ads: adRankings(adRows),

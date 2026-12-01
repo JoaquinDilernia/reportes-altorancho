@@ -3,7 +3,7 @@
 // sales per day and the best-selling models with today's stock.
 import { getPeriodRanges } from './periods.mjs';
 import { querySalesByRange, getProductsBySku, getInflationIndexByMonth } from './firestore.mjs';
-import { argDay, inflationFactor } from './events.mjs';
+import { argDay, inflationFactor, inflationIndexOf } from './events.mjs';
 import { dailyStacked } from './resumen.mjs';
 import { compareTopProducts } from './eventCategories.mjs';
 import { modelStock } from './productTab.mjs';
@@ -39,7 +39,7 @@ export async function buildMayorista({ period = 'week', date, start, end }, { no
     inflationAdjusted: !yf.missing,
     summary: mayoristaSummary({
       curDocs, prevDocs, yearDocs,
-      inflation: { currentIndex: indexByMonth.get(month(current)), prevYearIndex: indexByMonth.get(month(prevRange)) },
+      inflation: { currentIndex: inflationIndexOf(indexByMonth, month(current)), prevYearIndex: inflationIndexOf(indexByMonth, month(prevRange)) },
     }),
     feriaTeams: feriaTeams(curDocs),
     daily: dailyStacked(curDocs, yearDocs, { ...current, prevYearFactor: yf.missing ? null : yf.factor }),
