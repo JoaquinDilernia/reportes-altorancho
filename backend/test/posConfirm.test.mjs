@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  confirmPosOrder, pairOdooLineIds, invoicingEnabledFor, invoicePosOrder, annulPosOrder, claimAndConfirmPos, runPostConfirmSteps, odooPricelistId, planInvoicePayments, payInvoiceStep,
+  confirmPosOrder, pairOdooLineIds, invoicingEnabledFor, invoicePosOrder, annulPosOrder, claimAndConfirmPos, runPostConfirmSteps, odooPricelistId, planInvoicePayments, payInvoiceStep, cambioTransferAmount,
 } from '../posConfirm.mjs';
 import { DEFAULT_LOCALES, DEFAULT_SETTINGS, DEFAULT_PAYMENT_METHODS, DEFAULT_PAYMENT_JOURNALS } from '../posConfig.mjs';
 
@@ -658,4 +658,55 @@ test('payInvoiceStep: venta interna sin cobro directo → el aviso nombra la caj
   const order = { ...cashOrder(), invoiceMode: 'internal' };
   const warnings = await payInvoiceStep(order, 400, payCtx(), deps);
   assert.deepEqual(warnings, ['Efectivo: la caja sin factura del local en Odoo (diario 33) no tiene cobro directo; el cobro quedó en Recibos pendientes']);
+});
+
+// Cambio de una compra sin factura (diario interno 85 de Las Lomas) que se confirma con factura.
+const internalReturn = (qty, unitValue) => ({ invoiceId: 700, invoiceJournalId: 85, qty, unitValue });
+const fiscalReturn = (qty, unitValue) => ({ invoiceId: 701, invoiceJournalId: 32, qty, unitValue });
+const cambio = (over = {}) => ({
+  wantsInvoice: true, invoiceMode: 'fiscal', returnLines: [internalReturn(1, 80)], totals: { returnValue: 80, net: 20, collect: 20 }, ...over,
+});
+const cambioCtx = { locales: DEFAULT_LOCALES, settings: DEFAULT_SETTINGS };
+
+test('cambioTransferAmount: compra sin factura que vuelve, lo nuevo con factura → el valor de lo que vuelve', () => {
+  assert.equal(cambioTransferAmount(cambio(), cambioCtx), 80);
+});
+
+test('cambioTransferAmount: lo que vuelve vale más que lo nuevo → solo lo que se aplica a la factura', () => {
+  assert.equal(cambioTransferAmount(cambio({ returnLines: [internalReturn(1, 120)], totals: { returnValue: 120, net: -20, collect: 0 } }), cambioCtx), 100);
+});
+
+test('cambioTransferAmount: compra con factura, o cambio sin factura → nada', () => {
+  assert.equal(cambioTransferAmount(cambio({ returnLines: [fiscalReturn(1, 80)] }), cambioCtx), 0);
+  assert.equal(cambioTransferAmount(cambio({ wantsInvoice: false, invoiceMode: 'internal' }), cambioCtx), 0);
+  assert.equal(cambioTransferAmount({ ...cambio(), returnLines: [] }, cambioCtx), 0);
+});
+
+test('cambioTransferAmount: mezcla de compra con y sin factura → solo la parte sin factura', () => {
+  const order = cambio({ returnLines: [internalReturn(1, 50), fiscalReturn(1, 30)], totals: { returnValue: 80, net: 20, collect: 20 } });
+  assert.equal(cambioTransferAmount(order, cambioCtx), 50);
+});
+
+test('runPostConfirmSteps: cambio sin factura pagado con factura → movimiento de caja sin factura a con factura, una sola vez', async () => {
+  const prev = process.env.POS_INVOICING_ENABLED;
+  process.env.POS_INVOICING_ENABLED = 'true';
+  try {
+    const moves = [];
+    const { deps } = fakeDeps({
+      invoice: async () => ({ status: 'invoiced', invoiceId: 900 }),
+      creditNoteIdsOf: async () => [],
+      applyCreditNote: async () => {}, saveAppliedCreditNotes: async () => {},
+      addSessionMovementOnce: async (sessionId, m) => { moves.push([sessionId, m.id, m.type, m.direction, m.amount, m.concept]); },
+    });
+    const order = {
+      ...baseOrder(), ...cambio(), id: 'o9', number: 'LL-0030', status: 'confirmado', cashSessionId: 'S1', payments: [],
+      returnSteps: { creditNotes: { 'nc:700': { id: 801, state: 'posted' } } },
+      odooOrders: [{ group: 'local', odooOrderId: 9000, odooOrderName: 'S9000' }],
+      lines: [{ lineId: 'L1', productId: 10, sku: 'A', qty: 1, basePrice: 100, origin: 'stock', delivery: 'retira_local', status: 'activo', odooLineId: 71 }],
+    };
+    await runPostConfirmSteps(order, 'Caja', ctx, deps);
+    assert.deepEqual(moves, [['S1', 'cambio-o9', 'traspaso', 'a_fiscal', 80, 'Cambio LL-0030: compra sin factura pasada a factura']]);
+  } finally {
+    if (prev === undefined) delete process.env.POS_INVOICING_ENABLED; else process.env.POS_INVOICING_ENABLED = prev;
+  }
 });

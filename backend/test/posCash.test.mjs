@@ -1,7 +1,7 @@
 // test/posCash.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeCashSummary, paymentsOf, buildPosCashMovement } from '../posCash.mjs';
+import { computeCashSummary, paymentsOf, buildPosCashMovement, appendMovementOnce } from '../posCash.mjs';
 
 const order = (payments, total, over = {}) => ({ status: 'confirmado', payments, totals: { total }, ...over });
 
@@ -124,4 +124,11 @@ test('computeCashSummary: movimientos viejos sin caja van a unassigned', () => {
   assert.equal(s.boxes.fiscal, 1000);
   assert.equal(s.boxes.internal, 0);
   assert.equal(s.expectedCash, 950);
+});
+
+test('appendMovementOnce: agrega el movimiento automático una sola vez (un reintento no lo duplica)', () => {
+  const m = { id: 'cambio-o9', type: 'traspaso', direction: 'a_fiscal', amount: 80 };
+  const once = appendMovementOnce([{ id: 'x', type: 'gasto', amount: 5 }], m);
+  assert.deepEqual(once.map((x) => x.id), ['x', 'cambio-o9']);
+  assert.equal(appendMovementOnce(once, m), null);
 });

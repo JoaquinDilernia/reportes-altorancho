@@ -180,6 +180,24 @@ async function updateOpenSession(localId, change) {
   });
 }
 
+// Movimiento que agrega el sistema (no el cajero), con id fijo: un reintento
+// no lo duplica. null = ya estaba. Puro.
+export function appendMovementOnce(movements, movement) {
+  return (movements ?? []).some((m) => m.id === movement.id) ? null : [...(movements ?? []), movement];
+}
+
+// En la caja de la venta (`cashSessionId`), aunque ya no sea la abierta.
+export async function addSessionMovementOnce(sessionId, movement) {
+  const db = getDb();
+  await db.runTransaction(async (tx) => {
+    const ref = db.collection(SESSIONS).doc(sessionId);
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new Error('No se encontró la caja de la venta');
+    const next = appendMovementOnce(snap.data().movements, movement);
+    if (next) tx.update(ref, { movements: next, updatedAt: new Date() });
+  });
+}
+
 export function addCashMovement(localId, input, user) {
   const movement = buildPosCashMovement(input, { user, now: new Date(), id: crypto.randomUUID() });
   return updateOpenSession(localId, (s) => ({ movements: [...(s.movements ?? []), movement] }));
