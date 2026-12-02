@@ -96,12 +96,16 @@ const MAX_OPERATION_DIGITS = 20;
 function operationNumberFor(method, raw) {
   if (!method.operation) return null;
   const digits = String(raw ?? '').replace(/\D/g, '');
-  if (!digits) {
-    if (method.operation === 'required') throw new Error(`Falta el n° de operación de ${method.label}`);
-    return null;
-  }
+  if (!digits) return null;
   if (digits.length > MAX_OPERATION_DIGITS) throw new Error(`N° de operación inválido para ${method.label}`);
   return digits;
+}
+
+// Al confirmar: el medio que lo pide como obligatorio tiene que tener el n°.
+// (Al elegir el medio todavía no está: la caja lo escribe después.)
+export function missingOperationError(payments, methodsById) {
+  const missing = (payments ?? []).find((p) => methodsById.get(p.methodId)?.operation === 'required' && !p.operationNumber);
+  return missing ? `Falta el n° de operación de ${methodsById.get(missing.methodId).label}` : null;
 }
 
 export function assertPaymentsMatchTotal(payments, total) {
@@ -667,6 +671,8 @@ export async function claimOrderForConfirm(orderId, user) {
     const { payments, extraDiscount, totals } = claimPricing(order, { methodsById, promotions, now: Date.now() });
     const cashOnly = order.odooOrderId ? null : noInvoicePaymentError(payments, wantsInvoice);
     if (cashOnly) throw new Error(cashOnly);
+    const missingOperation = order.odooOrderId ? null : missingOperationError(payments, methodsById);
+    if (missingOperation) throw new Error(missingOperation);
     const exchangeInvoice = order.odooOrderId ? null : exchangeInvoiceError(order, wantsInvoice, { locales, settings });
     if (exchangeInvoice) throw new Error(exchangeInvoice);
     let refund = null;

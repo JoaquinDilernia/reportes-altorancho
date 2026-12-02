@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   orderKeys, validateCustomer, validatePayments, assertPaymentsMatchTotal, priceOrder, assertCartEditable, assertDraftEditable,
-  orderGroups, joinOdooNames, claimPricing, assertCustomerShape, postedCreditNoteIds, priceListErrors, invoiceModeOf, noInvoicePaymentError, exchangeInvoiceError,
+  orderGroups, joinOdooNames, claimPricing, assertCustomerShape, postedCreditNoteIds, priceListErrors, invoiceModeOf, noInvoicePaymentError, exchangeInvoiceError, missingOperationError,
 } from '../posOrders.mjs';
 
 const methodsById = new Map([
@@ -296,9 +296,14 @@ test('validatePayments: n° de operación, solo dígitos', () => {
     [{ methodId: 'transferencia', detailId: null, amount: null, operationNumber: '188985161099' }]);
 });
 
-test('validatePayments: medio con n° obligatorio y sin número → error con el nombre del medio', () => {
-  assert.throws(() => validatePayments([{ methodId: 'transferencia' }], opMethods), /Falta el n° de operación de Transferencia/);
-  assert.throws(() => validatePayments([{ methodId: 'transferencia', operationNumber: '--' }], opMethods), /Falta el n° de operación de Transferencia/);
+test('validatePayments: medio con n° obligatorio y sin número se guarda igual (se exige al confirmar)', () => {
+  assert.deepEqual(validatePayments([{ methodId: 'transferencia', operationNumber: '--' }], opMethods), [{ methodId: 'transferencia', detailId: null, amount: null }]);
+});
+
+test('missingOperationError: al confirmar, medio con n° obligatorio y sin número → error con el nombre del medio', () => {
+  assert.equal(missingOperationError([{ methodId: 'transferencia' }], opMethods), 'Falta el n° de operación de Transferencia');
+  assert.equal(missingOperationError([{ methodId: 'transferencia', operationNumber: '188985161099' }], opMethods), null);
+  assert.equal(missingOperationError([{ methodId: 'debito' }, { methodId: 'efectivo' }], opMethods), null);
 });
 
 test('validatePayments: opcional vacío o medio que no lo pide → sin número', () => {
