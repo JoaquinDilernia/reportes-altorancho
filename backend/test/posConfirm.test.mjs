@@ -584,3 +584,47 @@ test('runPostConfirmSteps: venta interna → factura en el diario interno del lo
     if (prev !== undefined) process.env.POS_INVOICING_ENABLED = prev;
   }
 });
+
+const cashOrder = () => ({ id: 'o1', number: 'LL-0020', totals: { total: 1000 }, payments: [{ methodId: 'efectivo', amount: null }] });
+const directDeps = (findDirectPaymentMethodLineId) => {
+  const calls = [];
+  return {
+    calls,
+    deps: {
+      readInvoiceResidual: async () => 1000,
+      registerInvoicePayment: async (id, vals) => { calls.push(vals); },
+      saveOdooPayments: async () => {},
+      findDirectPaymentMethodLineId,
+    },
+  };
+};
+const NO_DIRECT = 'Efectivo: la caja de Odoo (diario 54) no tiene cobro directo; el cobro quedó en Recibos pendientes';
+
+test('payInvoiceStep: con línea directa, el efectivo va con paymentMethodLineId', async () => {
+  const { calls, deps } = directDeps(async (j) => (j === 54 ? 140 : null));
+  assert.deepEqual(await payInvoiceStep(cashOrder(), 400, payCtx(), deps), []);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].journalId, 54);
+  assert.equal(calls[0].paymentMethodLineId, 140);
+});
+
+test('payInvoiceStep: caja sin línea directa → registra igual y avisa', async () => {
+  const { calls, deps } = directDeps(async () => null);
+  assert.deepEqual(await payInvoiceStep(cashOrder(), 400, payCtx(), deps), [NO_DIRECT]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].paymentMethodLineId ?? null, null);
+});
+
+test('payInvoiceStep: si buscar la línea falla, registra igual sin línea', async () => {
+  const { calls, deps } = directDeps(async () => { throw new Error('timeout'); });
+  assert.deepEqual(await payInvoiceStep(cashOrder(), 400, payCtx(), deps), [NO_DIRECT]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].paymentMethodLineId ?? null, null);
+});
+
+test('payInvoiceStep: Mercado Pago no es caja: sin línea directa no avisa', async () => {
+  const { calls, deps } = directDeps(async () => null);
+  const order = { ...cashOrder(), payments: [{ methodId: 'debito', amount: null }] };
+  assert.deepEqual(await payInvoiceStep(order, 400, payCtx(), deps), []);
+  assert.equal(calls[0].journalId, 35);
+});
