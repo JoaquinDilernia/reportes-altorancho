@@ -64,6 +64,8 @@ export const DEFAULT_SETTINGS = {
     withdrawalJournalIds: { internal: 52, fiscal: 44 },
     lossAccountCode: '999000000001',
     gainAccountCode: '999000000002',
+    // Al aprobar, lo que queda en estas cajas pasa a la central (sin factura → CAIN).
+    sweepBoxes: ['internal'],
   },
   // Cambios y devoluciones de compras web (ids verificados en Odoo el 2026-11-20):
   // tipo de operación 167, etiqueta 18, depósito EC 24, equipo 1, producto de

@@ -24,8 +24,10 @@ const OUTFLOW_TEXT = { gasto: 'gasto', retiro: 'retiro' };
 // Cada asiento: diario, fecha, ref única (un reintento no lo duplica), monto y
 // cuentas como { code } o { journalId } (= la cuenta de ese diario).
 export function planCashClose(session, orders, { locale, settings, decisions = {} }) {
-  const { expenseCategories, withdrawalJournalIds, lossAccountCode, gainAccountCode } = settings.cashClose;
-  const summary = computeCashSummary(orders, { openingCash: session.openingCash ?? 0, countedCash: session.countedCash ?? null, movements: session.movements ?? [] });
+  const { expenseCategories, withdrawalJournalIds, lossAccountCode, gainAccountCode, sweepBoxes = [] } = settings.cashClose;
+  // La caja que elige administración para un gasto o retiro sin caja cuenta para el saldo de cada caja.
+  const movements = (session.movements ?? []).map((m) => (decisions.boxes?.[m.id] ? { ...m, box: decisions.boxes[m.id] } : m));
+  const summary = computeCashSummary(orders, { openingCash: session.openingCash ?? 0, countedCash: session.countedCash ?? null, movements });
   const journalOf = { fiscal: locale?.cashJournalId ?? null, internal: locale?.internalCashJournalId ?? null };
   const date = argDay(session.closedAt);
   const errors = [];
@@ -56,7 +58,7 @@ export function planCashClose(session, orders, { locale, settings, decisions = {
     });
   };
 
-  for (const m of (session.movements ?? []).filter((x) => !x.voidedAt)) {
+  for (const m of movements.filter((x) => !x.voidedAt)) {
     if (m.type === 'gasto' || m.type === 'retiro') {
       const box = decisions.boxes?.[m.id] ?? m.box ?? null;
       if (!CASH_BOXES.includes(box)) errors.push(`Elegí de qué caja salió el ${OUTFLOW_TEXT[m.type]} "${m.concept}"`);
@@ -95,6 +97,16 @@ export function planCashClose(session, orders, { locale, settings, decisions = {
     if (!CASH_BOXES.includes(box)) errors.push(`Elegí de qué caja es el ${what} de ${pesos(Math.abs(diff))}`);
     else if (diff < 0) add('diferencia', box, 'Faltante de caja', -diff, { code: lossAccountCode }, { journalId: journalOf[box] });
     else add('diferencia', box, 'Sobrante de caja', diff, { journalId: journalOf[box] }, { code: gainAccountCode });
+  }
+
+  // Cierre: lo que queda del día en la caja (con la diferencia ya registrada)
+  // pasa a la caja central: sin factura → Caja Interna central (CAIN). Como el
+  // "CIERRE CAJA INTERNA" que hoy se hace a mano. Qué cajas: `sweepBoxes`.
+  for (const box of sweepBoxes) {
+    const recorded = diff < 0 || decisions.registerSurplus;
+    const left = round2((summary.boxes?.[box] ?? 0) + (recorded && decisions.differenceBox === box ? diff : 0));
+    if (left > 0) add(`cierre:${box}`, box, `Cierre: ${BOX_TEXT[box].toLowerCase()} a ${WITHDRAWAL_TEXT[box]}`, left, { journalId: withdrawalJournalIds[box] }, { journalId: journalOf[box] });
+    else if (left < 0) manual.push(`La ${BOX_TEXT[box].toLowerCase()} del día dio negativo (${pesos(left)}): no se cerró a ${WITHDRAWAL_TEXT[box]}, revisala`);
   }
 
   for (const box of missingJournal) errors.push(`El local no tiene la ${BOX_TEXT[box].toLowerCase()} configurada (Admin → Locales)`);
