@@ -256,3 +256,17 @@ test('DEFAULT_PAYMENT_METHODS: transferencia pide n° de operación; tarjetas op
   const op = Object.fromEntries(DEFAULT_PAYMENT_METHODS.map((m) => [m.id, m.operation ?? null]));
   assert.deepEqual(op, { efectivo: null, transferencia: 'required', debito: 'optional', credito: 'optional', gocuotas: null });
 });
+
+test('withSettingsDefaults: cierre de caja con la lista de gastos, retiros a CAIN/EFEPE y cuentas de diferencia', () => {
+  const s = withSettingsDefaults({});
+  assert.deepEqual(s.cashClose.withdrawalJournalIds, { internal: 52, fiscal: 44 });
+  assert.equal(s.cashClose.lossAccountCode, '999000000001');
+  assert.equal(s.cashClose.gainAccountCode, '999000000002');
+  assert.deepEqual(s.cashClose.expenseCategories.map((c) => [c.id, c.accountCode]), [
+    ['libreria', '5.3.1.01.120'], ['almacen', '5.2.1.01.140'], ['mantenimiento', '5.1.2.01.120'], ['otro', null],
+  ]);
+  // Guardado parcial: lo que no se guardó queda con el valor por defecto.
+  const saved = withSettingsDefaults({ cashClose: { lossAccountCode: '1' } });
+  assert.equal(saved.cashClose.lossAccountCode, '1');
+  assert.deepEqual(saved.cashClose.withdrawalJournalIds, { internal: 52, fiscal: 44 });
+});
