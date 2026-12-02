@@ -132,3 +132,17 @@ test('appendMovementOnce: agrega el movimiento automático una sola vez (un rein
   assert.deepEqual(once.map((x) => x.id), ['x', 'cambio-o9']);
   assert.equal(appendMovementOnce(once, m), null);
 });
+
+const CATS = [{ id: 'libreria', label: 'Librería', accountCode: '5.3.1.01.120' }, { id: 'otro', label: 'Otro', accountCode: null }];
+
+test('buildPosCashMovement: con lista de gastos, el tipo es obligatorio y el detalle opcional', () => {
+  const meta = { user: 'Caja', now: new Date(0), id: 'm1', expenseCategories: CATS };
+  assert.throws(() => buildPosCashMovement({ type: 'gasto', amount: 100, box: 'internal' }, meta), /tipo de gasto/);
+  assert.throws(() => buildPosCashMovement({ type: 'gasto', amount: 100, box: 'internal', category: 'comida' }, meta), /tipo de gasto/);
+  const m = buildPosCashMovement({ type: 'gasto', amount: 100, box: 'internal', category: 'libreria' }, meta);
+  assert.equal(m.category, 'libreria');
+  assert.equal(m.concept, 'Librería');
+  assert.equal(buildPosCashMovement({ type: 'gasto', amount: 100, box: 'internal', category: 'otro', concept: 'Comida' }, meta).concept, 'Comida');
+  // Retiro: no lleva tipo.
+  assert.equal(buildPosCashMovement({ type: 'retiro', amount: 100, box: 'fiscal' }, meta).category, undefined);
+});

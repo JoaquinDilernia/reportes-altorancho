@@ -7,6 +7,7 @@ import { cashPointerRef, COLLECTION as ORDERS } from './posOrders.mjs';
 import { isConfirming } from './posLines.mjs';
 import { parseAmount, cleanNotes, voidCashMovement } from './feriaCash.mjs';
 import { round2, collectOf } from './posPricing.mjs';
+import { getSettings } from './posConfig.mjs';
 
 const SESSIONS = 'pos_cash_sessions';
 export const CASH_METHOD_ID = 'efectivo';
@@ -88,10 +89,13 @@ export function computeCashSummary(orders, { openingCash, countedCash = null, mo
   };
 }
 
-export function buildPosCashMovement({ type, concept, amount, usdAmount, rate, direction, box }, { user, now, id }) {
+export function buildPosCashMovement({ type, concept, amount, usdAmount, rate, direction, box, category }, { user, now, id, expenseCategories = null }) {
   if (!MOVEMENT_TYPES[type]) throw new Error(`Tipo de movimiento inválido: ${type}`);
   const text = String(concept ?? '').trim().slice(0, 120);
-  if (type === 'gasto' && !text) throw new Error('Escribí el concepto del gasto (ej. librería, ferretería)');
+  // Con lista de gastos, el tipo es obligatorio (define la cuenta de Odoo) y el detalle opcional.
+  const kind = type === 'gasto' && expenseCategories?.length ? expenseCategories.find((c) => c.id === category) : null;
+  if (type === 'gasto' && expenseCategories?.length && !kind) throw new Error('Elegí el tipo de gasto');
+  if (type === 'gasto' && !kind && !text) throw new Error('Escribí el concepto del gasto (ej. librería, ferretería)');
   if (type === 'ingreso_usd') {
     const usd = parseAmount(usdAmount);
     if (usd <= 0) throw new Error('Monto en dólares inválido');
@@ -106,6 +110,7 @@ export function buildPosCashMovement({ type, concept, amount, usdAmount, rate, d
   const value = parseAmount(amount);
   if (value <= 0) throw new Error('Monto inválido');
   if (type === 'traspaso') return { id, type, direction, concept: text || TRANSFER_DIRECTIONS[direction], amount: value, at: now, by: user };
+  if (kind) return { id, type, box, category: kind.id, concept: text || kind.label, amount: value, at: now, by: user };
   return { id, type, box, concept: text || MOVEMENT_TYPES[type], amount: value, at: now, by: user };
 }
 
@@ -198,8 +203,9 @@ export async function addSessionMovementOnce(sessionId, movement) {
   });
 }
 
-export function addCashMovement(localId, input, user) {
-  const movement = buildPosCashMovement(input, { user, now: new Date(), id: crypto.randomUUID() });
+export async function addCashMovement(localId, input, user) {
+  const { cashClose } = await getSettings();
+  const movement = buildPosCashMovement(input, { user, now: new Date(), id: crypto.randomUUID(), expenseCategories: cashClose.expenseCategories });
   return updateOpenSession(localId, (s) => ({ movements: [...(s.movements ?? []), movement] }));
 }
 

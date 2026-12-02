@@ -20,6 +20,7 @@ import { claimAndConfirmPos, annulPosOrder, invoicePosOrder, invoicingEnabledFor
 import { findPartnerForLookup, listOdooOptions } from './posOdoo.mjs';
 import { lookupArca } from './posArca.mjs';
 import * as cash from './posCash.mjs';
+import * as cashClose from './posCashClose.mjs';
 import { computePosStats, monthsBetween } from './posStats.mjs';
 import { fetchProductImage } from './odoo.mjs';
 import { getDb } from './firestore.mjs';
@@ -123,6 +124,7 @@ router.get('/config', ...auth, handle(async () => {
     settings: {
       decoradorTagId: settings.decoradorTagId, directorioTagId: settings.directorioTagId, decoradoraDiscountPct: settings.decoradoraDiscountPct,
       homeServiceDefaultAmount: settings.homeServiceDefaultAmount, returnReasons: settings.returnReasons,
+      expenseCategories: settings.cashClose.expenseCategories.map(({ id, label }) => ({ id, label })),
       returnWindowDays: settings.returnWindowDays,
       // Diarios de venta interna: una compra facturada en estos fue "sin factura".
       internalJournalIds: [...new Set([settings.internalInvoiceJournalId, ...locales.map((l) => l.internalInvoiceJournalId)].filter(Boolean))],
@@ -352,6 +354,9 @@ router.post('/cash/movements', ...cajas, handle((req) => cash.addCashMovement(ca
 router.post('/cash/movements/:movementId/void', ...cajas, handle((req) => cash.voidOpenCashMovement(cashLocal(req), req.params.movementId, req.posUser.name)));
 router.patch('/cash/notes', ...cajas, handle((req) => cash.updateCashNotes(cashLocal(req), req.body?.notes)));
 router.get('/cash/sessions', ...cajas, handle((req) => cash.listCashSessions(scopeLocalId(req.posUser, req.query.localId))));
+// Cobros etapa 2: cualquier admin aprueba la caja cerrada y el cierre se manda a Odoo.
+router.post('/cash/sessions/:id/preview', ...admins, handle((req) => cashClose.previewCashClose(req.params.id, req.body?.decisions)));
+router.post('/cash/sessions/:id/approve', ...admins, handle((req) => cashClose.approveCashSession(req.params.id, req.body?.decisions, req.posUser.name)));
 
 // ---- Admin ----
 const LOCALE_ID = /^[A-Z]{2,4}$/;
