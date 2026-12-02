@@ -297,13 +297,40 @@ export async function readInvoiceResidual(invoiceId) {
   return move?.state === 'posted' ? Number(move.amount_residual) || 0 : 0;
 }
 
+// Cobro directo de una caja: la línea de cobro entrante cuya cuenta es la de la
+// propia caja (la configura administración en Odoo). Solo en diarios de
+// efectivo: Mercado Pago y los bancos tienen extracto importado y se duplicaría.
+export function pickDirectMethodLine(journal, lines) {
+  if (journal?.type !== 'cash' || !journal.default_account_id) return null;
+  const accountId = journal.default_account_id[0];
+  const ids = lines.filter((l) => l.payment_type === 'inbound' && l.payment_account_id && l.payment_account_id[0] === accountId).map((l) => l.id);
+  return ids.length ? Math.min(...ids) : null;
+}
+
+const DIRECT_LINE_CACHE_MS = 10 * 60 * 1000;
+const directLines = new Map();
+// Solo se cachea la línea encontrada: una caja sin cobro directo se vuelve a
+// consultar, así se usa apenas administración la configura.
+export async function findDirectPaymentMethodLineId(journalId, read = callKwReadWithRetry) {
+  const hit = directLines.get(journalId);
+  if (hit && Date.now() - hit.at < DIRECT_LINE_CACHE_MS) return hit.id;
+  const [journal] = await read('account.journal', 'read', [[journalId]], { fields: ['type', 'default_account_id'] });
+  const lines = await read('account.payment.method.line', 'search_read', [[['journal_id', '=', journalId]]], { fields: ['payment_type', 'payment_account_id'] });
+  const id = pickDirectMethodLine(journal, lines);
+  if (id) directLines.set(journalId, { at: Date.now(), id });
+  return id;
+}
+
 // Registra un cobro en la factura (asistente "Registrar pago" de Odoo): la
-// factura queda pagada o parcialmente pagada.
-export async function registerInvoicePayment(invoiceId, { journalId, amount, date, memo }) {
+// factura queda pagada o parcialmente pagada. `paymentMethodLineId`: con el
+// cobro directo de una caja, el pago va a la cuenta de la caja y queda
+// conciliado (no pasa por Recibos pendientes).
+export async function registerInvoicePayment(invoiceId, { journalId, amount, date, memo, paymentMethodLineId = null }) {
   await ensureAuth();
   const context = { active_model: 'account.move', active_ids: [invoiceId], active_id: invoiceId };
   const [wizardId] = await callKw('account.payment.register', 'create', [[{
     journal_id: journalId, amount, payment_date: date, communication: memo,
+    ...(paymentMethodLineId ? { payment_method_line_id: paymentMethodLineId } : {}),
   }]], { context });
   await callKw('account.payment.register', 'action_create_payments', [[wizardId]], { context });
 }

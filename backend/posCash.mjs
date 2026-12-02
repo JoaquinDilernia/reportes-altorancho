@@ -11,6 +11,9 @@ import { round2, collectOf } from './posPricing.mjs';
 const SESSIONS = 'pos_cash_sessions';
 export const CASH_METHOD_ID = 'efectivo';
 const MOVEMENT_TYPES = { gasto: 'Gasto', retiro: 'Retiro', ingreso_usd: 'Ingreso en dólares', traspaso: 'Movimiento entre cajas' };
+// Cajas del local: con factura (fiscal) y sin factura (internal).
+export const CASH_BOXES = ['fiscal', 'internal'];
+const OUTFLOW_TYPES = ['gasto', 'retiro'];
 // Movimiento entre la caja con factura y la sin factura del local: la plata
 // sigue en el mismo cajón (no cambia el efectivo esperado).
 export const TRANSFER_DIRECTIONS = {
@@ -18,13 +21,16 @@ export const TRANSFER_DIRECTIONS = {
   a_fiscal: 'De caja sin factura a caja con factura',
 };
 
+// El n° de operación (Mercado Pago) viaja solo si se cargó.
+const withOperation = (payment, source) => (source.operationNumber ? { ...payment, operationNumber: source.operationNumber } : payment);
+
 export function paymentsOf(order) {
   const payments = order.payments ?? [];
   if (!payments.length) return [];
   if (payments.length === 1 || payments.every((p) => p.amount == null)) {
-    return [{ methodId: payments[0].methodId, detailId: payments[0].detailId ?? null, amount: collectOf(order.totals) }];
+    return [withOperation({ methodId: payments[0].methodId, detailId: payments[0].detailId ?? null, amount: collectOf(order.totals) }, payments[0])];
   }
-  return payments.map((p) => ({ methodId: p.methodId, detailId: p.detailId ?? null, amount: p.amount }));
+  return payments.map((p) => withOperation({ methodId: p.methodId, detailId: p.detailId ?? null, amount: p.amount }, p));
 }
 
 export function computeCashSummary(orders, { openingCash, countedCash = null, movements = [] }) {
@@ -61,8 +67,13 @@ export function computeCashSummary(orders, { openingCash, countedCash = null, mo
   const transferred = (direction) => round2(active.filter((m) => m.type === 'traspaso' && m.direction === direction).reduce((s, m) => s + m.amount, 0));
   const toInternal = transferred('a_interna');
   const toFiscal = transferred('a_fiscal');
+  // Gastos y retiros salen de la caja elegida; los anteriores a elegir caja
+  // quedan aparte (restan del efectivo esperado, pero de ninguna caja).
+  const outOf = (box) => round2(active.filter((m) => OUTFLOW_TYPES.includes(m.type) && (m.box ?? null) === box).reduce((s, m) => s + m.amount, 0));
   const boxes = {
-    fiscal: round2(cashByBox.fiscal - toInternal + toFiscal), internal: round2(cashByBox.internal + toInternal - toFiscal), toInternal, toFiscal,
+    fiscal: round2(cashByBox.fiscal - toInternal + toFiscal - outOf('fiscal')),
+    internal: round2(cashByBox.internal + toInternal - toFiscal - outOf('internal')),
+    toInternal, toFiscal, unassigned: outOf(null),
   };
   const total = round2(Object.values(byMethod).reduce((s, v) => s + v, 0));
   const refundsTotal = round2(Object.values(refundsByMethod).reduce((s, v) => s + v, 0));
@@ -77,7 +88,7 @@ export function computeCashSummary(orders, { openingCash, countedCash = null, mo
   };
 }
 
-export function buildPosCashMovement({ type, concept, amount, usdAmount, rate, direction }, { user, now, id }) {
+export function buildPosCashMovement({ type, concept, amount, usdAmount, rate, direction, box }, { user, now, id }) {
   if (!MOVEMENT_TYPES[type]) throw new Error(`Tipo de movimiento inválido: ${type}`);
   const text = String(concept ?? '').trim().slice(0, 120);
   if (type === 'gasto' && !text) throw new Error('Escribí el concepto del gasto (ej. librería, ferretería)');
@@ -90,10 +101,12 @@ export function buildPosCashMovement({ type, concept, amount, usdAmount, rate, d
     return { id, type, concept: text || 'Ingreso en dólares', usdAmount: usd, rate: r, amount: round2(usd * r), at: now, by: user };
   }
   if (type === 'traspaso' && !TRANSFER_DIRECTIONS[direction]) throw new Error('Elegí entre qué cajas se mueve la plata');
+  // Gasto y retiro: el cajero elige de qué caja sale (define el diario de Odoo).
+  if (OUTFLOW_TYPES.includes(type) && !CASH_BOXES.includes(box)) throw new Error('Elegí de qué caja sale la plata');
   const value = parseAmount(amount);
   if (value <= 0) throw new Error('Monto inválido');
   if (type === 'traspaso') return { id, type, direction, concept: text || TRANSFER_DIRECTIONS[direction], amount: value, at: now, by: user };
-  return { id, type, concept: text || MOVEMENT_TYPES[type], amount: value, at: now, by: user };
+  return { id, type, box, concept: text || MOVEMENT_TYPES[type], amount: value, at: now, by: user };
 }
 
 const withId = (snap) => ({ id: snap.id, ...snap.data() });

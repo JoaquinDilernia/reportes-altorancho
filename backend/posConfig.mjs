@@ -84,10 +84,10 @@ const cuotas = (n, name) => ({ id: String(n), label: n === 1 ? '1 cuota' : `${n}
 
 export const DEFAULT_PAYMENT_METHODS = [
   { id: 'efectivo', label: 'Efectivo', discountPct: 15, odooName: 'Efectivo', details: [], order: 1, active: true },
-  { id: 'transferencia', label: 'Transferencia', discountPct: 20, odooName: 'Transferencia', details: [], order: 2, active: true },
-  { id: 'debito', label: 'Tarjeta débito', discountPct: 0, odooName: 'Mercado Pago Debito', details: [], order: 3, active: true },
+  { id: 'transferencia', label: 'Transferencia', discountPct: 20, odooName: 'Transferencia', details: [], order: 2, active: true, operation: 'required' },
+  { id: 'debito', label: 'Tarjeta débito', discountPct: 0, odooName: 'Mercado Pago Debito', details: [], order: 3, active: true, operation: 'optional' },
   {
-    id: 'credito', label: 'Tarjeta crédito', discountPct: 0, odooName: null, order: 4, active: true,
+    id: 'credito', label: 'Tarjeta crédito', discountPct: 0, odooName: null, order: 4, active: true, operation: 'optional',
     details: [
       cuotas(1, 'Mercado Pago 1 cuota'), cuotas(3, 'Mercado Pago 3 cuotas'), cuotas(6, 'Mercado Pago 6 cuotas'),
       cuotas(12, 'Mercado Pago 12 cuotas'), cuotas(18, 'Mercado Pago 18 cuotas'),
@@ -142,6 +142,7 @@ export function validatePaymentMethod(input) {
   const pct = input.discountPct;
   if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 0 || pct > 100) errors.push('El descuento tiene que estar entre 0 y 100');
   if (input.odooJournal != null && input.odooJournal !== 'local' && !isId(input.odooJournal)) errors.push('Diario de cobro inválido');
+  if (input.operation != null && !['required', 'optional'].includes(input.operation)) errors.push('Pedido de n° de operación inválido');
   const details = input.details ?? [];
   if (!details.length && !String(input.odooName ?? '').trim()) errors.push('Falta el medio de pago de Odoo');
   for (const d of details) {

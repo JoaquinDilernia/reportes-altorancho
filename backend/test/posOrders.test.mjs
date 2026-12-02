@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   orderKeys, validateCustomer, validatePayments, assertPaymentsMatchTotal, priceOrder, assertCartEditable, assertDraftEditable,
-  orderGroups, joinOdooNames, claimPricing, assertCustomerShape, postedCreditNoteIds, priceListErrors, invoiceModeOf, noInvoicePaymentError, exchangeInvoiceError,
+  orderGroups, joinOdooNames, claimPricing, assertCustomerShape, postedCreditNoteIds, priceListErrors, invoiceModeOf, noInvoicePaymentError, exchangeInvoiceError, missingOperationError,
 } from '../posOrders.mjs';
 
 const methodsById = new Map([
@@ -283,4 +283,34 @@ test('noInvoicePaymentError: sin factura solo efectivo; con factura o sin cobro,
   assert.equal(noInvoicePaymentError([{ methodId: 'transferencia' }], true), null);
   assert.match(noInvoicePaymentError([{ methodId: 'efectivo' }, { methodId: 'credito' }], false), /solo en efectivo/);
   assert.match(noInvoicePaymentError([{ methodId: 'saldo' }], false), /solo en efectivo/);
+});
+
+const opMethods = new Map([
+  ...methodsById,
+  ['transferencia', { id: 'transferencia', label: 'Transferencia', discountPct: 0, details: [], operation: 'required' }],
+  ['debito', { id: 'debito', label: 'Tarjeta débito', discountPct: 0, details: [], operation: 'optional' }],
+]);
+
+test('validatePayments: n° de operación, solo dígitos', () => {
+  assert.deepEqual(validatePayments([{ methodId: 'transferencia', operationNumber: '  1889-8516 1099 ' }], opMethods),
+    [{ methodId: 'transferencia', detailId: null, amount: null, operationNumber: '188985161099' }]);
+});
+
+test('validatePayments: medio con n° obligatorio y sin número se guarda igual (se exige al confirmar)', () => {
+  assert.deepEqual(validatePayments([{ methodId: 'transferencia', operationNumber: '--' }], opMethods), [{ methodId: 'transferencia', detailId: null, amount: null }]);
+});
+
+test('missingOperationError: al confirmar, medio con n° obligatorio y sin número → error con el nombre del medio', () => {
+  assert.equal(missingOperationError([{ methodId: 'transferencia' }], opMethods), 'Falta el n° de operación de Transferencia');
+  assert.equal(missingOperationError([{ methodId: 'transferencia', operationNumber: '188985161099' }], opMethods), null);
+  assert.equal(missingOperationError([{ methodId: 'debito' }, { methodId: 'efectivo' }], opMethods), null);
+});
+
+test('validatePayments: opcional vacío o medio que no lo pide → sin número', () => {
+  assert.deepEqual(validatePayments([{ methodId: 'debito', operationNumber: '' }], opMethods), [{ methodId: 'debito', detailId: null, amount: null }]);
+  assert.deepEqual(validatePayments([{ methodId: 'efectivo', operationNumber: '123' }], opMethods), [{ methodId: 'efectivo', detailId: null, amount: null }]);
+});
+
+test('validatePayments: n° de operación de más de 20 dígitos → inválido', () => {
+  assert.throws(() => validatePayments([{ methodId: 'debito', operationNumber: '1'.repeat(21) }], opMethods), /N° de operación inválido para Tarjeta débito/);
 });

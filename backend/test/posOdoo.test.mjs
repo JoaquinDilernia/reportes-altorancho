@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildPartnerVals, partnerUpdate, buildOdooOrderLines, splitByOrigin, pickupLabelFor, deliveryNoteFor, orderNoteFor,
-  planOdooOrders, shippingPartnerKindFor, firstLegMoves, alignFirstLegMoves, findSaleOrdersByRef, readOrderStates,
+  planOdooOrders, shippingPartnerKindFor, firstLegMoves, alignFirstLegMoves, findSaleOrdersByRef, readOrderStates, pickDirectMethodLine, findDirectPaymentMethodLineId,
 } from '../posOdoo.mjs';
 import { DEFAULT_LOCALES, DEFAULT_SETTINGS } from '../posConfig.mjs';
 
@@ -262,4 +262,33 @@ test('orderNoteFor: entrega, vendedor y lo que se fabrica (30 días)', () => {
     'Envío a domicilio · Retira en Local Las Lomas · Vendedor: Ana · A fabricar (30 días): MESA1, SILLA2',
   );
   assert.equal(orderNoteFor([l('ahora')], {}, lomas, DEFAULT_LOCALES), null);
+});
+
+const cajaInternaBelgrano = { id: 66, type: 'cash', default_account_id: [365, 'Caja Interna Belgrano'] };
+const recibosLine = { id: 118, payment_type: 'inbound', payment_account_id: [301, 'Recibos pendientes'] };
+const directLine = (id) => ({ id, payment_type: 'inbound', payment_account_id: [365, 'Caja Interna Belgrano'] });
+
+test('pickDirectMethodLine: en caja, la línea entrante con la cuenta de la caja', () => {
+  const outbound = { id: 119, payment_type: 'outbound', payment_account_id: [365, 'x'] };
+  assert.equal(pickDirectMethodLine(cajaInternaBelgrano, [recibosLine, directLine(140), outbound]), 140);
+});
+
+test('pickDirectMethodLine: banco nunca es directo', () => {
+  assert.equal(pickDirectMethodLine({ ...cajaInternaBelgrano, type: 'bank' }, [recibosLine, directLine(140)]), null);
+});
+
+test('pickDirectMethodLine: sin línea directa → null', () => {
+  assert.equal(pickDirectMethodLine(cajaInternaBelgrano, [recibosLine]), null);
+});
+
+test('pickDirectMethodLine: dos directas → la de id menor', () => {
+  assert.equal(pickDirectMethodLine(cajaInternaBelgrano, [directLine(150), directLine(140)]), 140);
+});
+
+test('findDirectPaymentMethodLineId: una caja sin línea directa no queda cacheada (administración la configura y se usa enseguida)', async () => {
+  let lines = [recibosLine];
+  const read = async (model) => (model === 'account.journal' ? [{ id: 9066, ...cajaInternaBelgrano, id: 9066 }] : lines);
+  assert.equal(await findDirectPaymentMethodLineId(9066, read), null);
+  lines = [recibosLine, directLine(140)];
+  assert.equal(await findDirectPaymentMethodLineId(9066, read), 140);
 });

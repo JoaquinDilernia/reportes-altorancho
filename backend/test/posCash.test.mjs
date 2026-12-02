@@ -90,6 +90,38 @@ test('computeCashSummary: efectivo por caja (con / sin factura) y movimientos en
     { type: 'traspaso', direction: 'a_interna', amount: 999, voidedAt: new Date() },
   ];
   const s = computeCashSummary(orders, { openingCash: 0, movements });
-  assert.deepEqual(s.boxes, { fiscal: 750, internal: 650, toInternal: 300, toFiscal: 50 });
+  assert.deepEqual(s.boxes, { fiscal: 750, internal: 650, toInternal: 300, toFiscal: 50, unassigned: 0 });
   assert.equal(s.expectedCash, 1400);
+});
+
+test('buildPosCashMovement: gasto y retiro piden de qué caja sale', () => {
+  const meta = { user: 'Caja', now: new Date(0), id: 'm1' };
+  assert.throws(() => buildPosCashMovement({ type: 'gasto', concept: 'Librería', amount: 100 }, meta), /Elegí de qué caja sale la plata/);
+  assert.throws(() => buildPosCashMovement({ type: 'retiro', amount: 100, box: 'otra' }, meta), /Elegí de qué caja sale la plata/);
+  assert.equal(buildPosCashMovement({ type: 'retiro', amount: 100, box: 'internal' }, meta).box, 'internal');
+  assert.equal(buildPosCashMovement({ type: 'gasto', concept: 'Librería', amount: 100, box: 'fiscal' }, meta).box, 'fiscal');
+  assert.equal(buildPosCashMovement({ type: 'traspaso', direction: 'a_interna', amount: 100 }, meta).box, undefined);
+  assert.equal(buildPosCashMovement({ type: 'ingreso_usd', usdAmount: 1, rate: 1000 }, meta).box, undefined);
+});
+
+test('computeCashSummary: gastos y retiros restan de su caja', () => {
+  const orders = [
+    order([{ methodId: 'efectivo' }], 1000, { invoiceMode: 'fiscal' }),
+    order([{ methodId: 'efectivo' }], 500, { invoiceMode: 'internal' }),
+  ];
+  const movements = [{ type: 'gasto', amount: 100, box: 'fiscal' }, { type: 'retiro', amount: 300, box: 'internal' }];
+  const s = computeCashSummary(orders, { openingCash: 200, movements });
+  assert.equal(s.boxes.fiscal, 900);
+  assert.equal(s.boxes.internal, 200);
+  assert.equal(s.boxes.unassigned, 0);
+  assert.equal(s.expectedCash, 1300);
+});
+
+test('computeCashSummary: movimientos viejos sin caja van a unassigned', () => {
+  const orders = [order([{ methodId: 'efectivo' }], 1000, { invoiceMode: 'fiscal' })];
+  const s = computeCashSummary(orders, { openingCash: 0, movements: [{ type: 'gasto', amount: 50 }] });
+  assert.equal(s.boxes.unassigned, 50);
+  assert.equal(s.boxes.fiscal, 1000);
+  assert.equal(s.boxes.internal, 0);
+  assert.equal(s.expectedCash, 950);
 });

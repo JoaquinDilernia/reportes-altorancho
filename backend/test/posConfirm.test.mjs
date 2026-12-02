@@ -584,3 +584,78 @@ test('runPostConfirmSteps: venta interna → factura en el diario interno del lo
     if (prev !== undefined) process.env.POS_INVOICING_ENABLED = prev;
   }
 });
+
+const cashOrder = () => ({ id: 'o1', number: 'LL-0020', totals: { total: 1000 }, payments: [{ methodId: 'efectivo', amount: null }] });
+const directDeps = (findDirectPaymentMethodLineId) => {
+  const calls = [];
+  return {
+    calls,
+    deps: {
+      readInvoiceResidual: async () => 1000,
+      registerInvoicePayment: async (id, vals) => { calls.push(vals); },
+      saveOdooPayments: async () => {},
+      findDirectPaymentMethodLineId,
+    },
+  };
+};
+const NO_DIRECT = 'Efectivo: la caja con factura del local en Odoo (diario 54) no tiene cobro directo; el cobro quedó en Recibos pendientes';
+
+test('payInvoiceStep: con línea directa, el efectivo va con paymentMethodLineId', async () => {
+  const { calls, deps } = directDeps(async (j) => (j === 54 ? 140 : null));
+  assert.deepEqual(await payInvoiceStep(cashOrder(), 400, payCtx(), deps), []);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].journalId, 54);
+  assert.equal(calls[0].paymentMethodLineId, 140);
+});
+
+test('payInvoiceStep: caja sin línea directa → registra igual y avisa', async () => {
+  const { calls, deps } = directDeps(async () => null);
+  assert.deepEqual(await payInvoiceStep(cashOrder(), 400, payCtx(), deps), [NO_DIRECT]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].paymentMethodLineId ?? null, null);
+});
+
+test('payInvoiceStep: si buscar la línea falla, registra igual sin línea', async () => {
+  const { calls, deps } = directDeps(async () => { throw new Error('timeout'); });
+  assert.deepEqual(await payInvoiceStep(cashOrder(), 400, payCtx(), deps), [NO_DIRECT]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].paymentMethodLineId ?? null, null);
+});
+
+test('payInvoiceStep: Mercado Pago no es caja: sin línea directa no avisa', async () => {
+  const { calls, deps } = directDeps(async () => null);
+  const order = { ...cashOrder(), payments: [{ methodId: 'debito', amount: null }] };
+  assert.deepEqual(await payInvoiceStep(order, 400, payCtx(), deps), []);
+  assert.equal(calls[0].journalId, 35);
+});
+
+test('planInvoicePayments: lleva el n° de operación de cada pago', () => {
+  const order = { totals: { total: 1000 }, payments: [{ methodId: 'credito', detailId: '3', amount: null, operationNumber: '188985161099' }] };
+  assert.equal(planInvoicePayments(order, payCtx().methodsById, DEFAULT_LOCALES[1])[0].operationNumber, '188985161099');
+});
+
+test('payInvoiceStep: pago dividido → efectivo directo a la caja sin op; crédito a MP con su n° en el memo', async () => {
+  const { calls, deps } = directDeps(async (j) => (j === 54 ? 140 : null));
+  const order = { ...cashOrder(), number: 'LL-0021', payments: [
+    { methodId: 'efectivo', amount: 400 }, { methodId: 'credito', detailId: '3', amount: 600, operationNumber: '188985161099' },
+  ] };
+  assert.deepEqual(await payInvoiceStep(order, 400, payCtx(), deps), []);
+  assert.deepEqual(calls.map((c) => [c.journalId, c.paymentMethodLineId ?? null, c.amount, c.memo]), [
+    [54, 140, 400, 'LL-0021 · Efectivo'],
+    [35, null, 600, 'LL-0021 · Tarjeta crédito · op 188985161099'],
+  ]);
+});
+
+test('payInvoiceStep: reintento con un pago con n° ya registrado → no repite', async () => {
+  const { calls, deps } = directDeps(async () => null);
+  const order = { ...cashOrder(), payments: [{ methodId: 'debito', amount: null, operationNumber: '77' }], odooPayments: { 'debito:': { amount: 1000 } } };
+  assert.deepEqual(await payInvoiceStep(order, 400, payCtx(), deps), []);
+  assert.equal(calls.length, 0);
+});
+
+test('payInvoiceStep: venta interna sin cobro directo → el aviso nombra la caja sin factura', async () => {
+  const { deps } = directDeps(async () => null);
+  const order = { ...cashOrder(), invoiceMode: 'internal' };
+  const warnings = await payInvoiceStep(order, 400, payCtx(), deps);
+  assert.deepEqual(warnings, ['Efectivo: la caja sin factura del local en Odoo (diario 33) no tiene cobro directo; el cobro quedó en Recibos pendientes']);
+});
