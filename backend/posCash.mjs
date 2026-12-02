@@ -56,7 +56,9 @@ export function computeCashSummary(orders, { openingCash, openingByBox = null, c
     }
     for (const { methodId, amount } of order.refund?.cashBack ?? []) {
       refundsByMethod[methodId] = round2((refundsByMethod[methodId] ?? 0) + amount);
-      if (methodId === CASH_METHOD_ID) cashByBox[boxOf(order)] = round2(cashByBox[boxOf(order)] - amount);
+      // El reintegro sale de la caja según la compra (la que guardó la confirmación).
+      const refundBox = order.odooRefund?.box ?? boxOf(order);
+      if (methodId === CASH_METHOD_ID) cashByBox[refundBox] = round2(cashByBox[refundBox] - amount);
     }
     creditsIssued = round2(creditsIssued + (order.refund?.credit ?? 0));
   }
@@ -242,12 +244,21 @@ export function appendMovementOnce(movements, movement) {
 }
 
 // En la caja de la venta (`cashSessionId`), aunque ya no sea la abierta.
+// Una caja aprobada (o aprobándose) ya se mandó a Odoo: un movimiento tardío
+// (reintento de una venta) no entraría en ningún asiento. Puro.
+export function lateMovementError(session) {
+  const status = session?.approval?.status;
+  return status === 'aprobada' || status === 'aprobando' ? 'la caja de la venta ya se aprobó' : null;
+}
+
 export async function addSessionMovementOnce(sessionId, movement) {
   const db = getDb();
   await db.runTransaction(async (tx) => {
     const ref = db.collection(SESSIONS).doc(sessionId);
     const snap = await tx.get(ref);
     if (!snap.exists) throw new Error('No se encontró la caja de la venta');
+    const late = lateMovementError(snap.data());
+    if (late) throw new Error(late);
     const next = appendMovementOnce(snap.data().movements, movement);
     if (next) tx.update(ref, { movements: next, updatedAt: new Date() });
   });

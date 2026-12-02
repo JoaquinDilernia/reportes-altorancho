@@ -300,10 +300,10 @@ export async function readInvoiceResidual(invoiceId) {
 // Cobro directo de una caja: la línea de cobro entrante cuya cuenta es la de la
 // propia caja (la configura administración en Odoo). Solo en diarios de
 // efectivo: Mercado Pago y los bancos tienen extracto importado y se duplicaría.
-export function pickDirectMethodLine(journal, lines) {
+export function pickDirectMethodLine(journal, lines, paymentType = 'inbound') {
   if (journal?.type !== 'cash' || !journal.default_account_id) return null;
   const accountId = journal.default_account_id[0];
-  const ids = lines.filter((l) => l.payment_type === 'inbound' && l.payment_account_id && l.payment_account_id[0] === accountId).map((l) => l.id);
+  const ids = lines.filter((l) => l.payment_type === paymentType && l.payment_account_id && l.payment_account_id[0] === accountId).map((l) => l.id);
   return ids.length ? Math.min(...ids) : null;
 }
 
@@ -311,13 +311,16 @@ const DIRECT_LINE_CACHE_MS = 10 * 60 * 1000;
 const directLines = new Map();
 // Solo se cachea la línea encontrada: una caja sin cobro directo se vuelve a
 // consultar, así se usa apenas administración la configura.
-export async function findDirectPaymentMethodLineId(journalId, read = callKwReadWithRetry) {
-  const hit = directLines.get(journalId);
+// Entrante (cobros) o saliente (reintegros): `paymentType`. Se acepta `read` como segundo argumento.
+export async function findDirectPaymentMethodLineId(journalId, paymentType = 'inbound', read = callKwReadWithRetry) {
+  if (typeof paymentType === 'function') [read, paymentType] = [paymentType, 'inbound'];
+  const key = `${journalId}:${paymentType}`;
+  const hit = directLines.get(key);
   if (hit && Date.now() - hit.at < DIRECT_LINE_CACHE_MS) return hit.id;
   const [journal] = await read('account.journal', 'read', [[journalId]], { fields: ['type', 'default_account_id'] });
   const lines = await read('account.payment.method.line', 'search_read', [[['journal_id', '=', journalId]]], { fields: ['payment_type', 'payment_account_id'] });
-  const id = pickDirectMethodLine(journal, lines);
-  if (id) directLines.set(journalId, { at: Date.now(), id });
+  const id = pickDirectMethodLine(journal, lines, paymentType);
+  if (id) directLines.set(key, { at: Date.now(), id });
   return id;
 }
 

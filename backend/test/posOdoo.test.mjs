@@ -325,3 +325,9 @@ test('createPostedEntry: asiento manual en el diario, publicado', async () => {
   ]);
   assert.deepEqual(res, { id: 77, name: 'CIB/2026/01201', state: 'posted' });
 });
+
+test('pickDirectMethodLine: saliente → la línea saliente con la cuenta de la caja', () => {
+  const outbound = { id: 154, payment_type: 'outbound', payment_account_id: [365, 'x'] };
+  const outboundPending = { id: 119, payment_type: 'outbound', payment_account_id: [999, 'Pagos pendientes'] };
+  assert.equal(pickDirectMethodLine(cajaInternaBelgrano, [directLine(140), outboundPending, outbound], 'outbound'), 154);
+});

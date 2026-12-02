@@ -1,7 +1,7 @@
 // test/posCash.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeCashSummary, paymentsOf, buildPosCashMovement, appendMovementOnce, cleanBoxAmounts, carryOverOf } from '../posCash.mjs';
+import { computeCashSummary, paymentsOf, buildPosCashMovement, appendMovementOnce, cleanBoxAmounts, carryOverOf, lateMovementError } from '../posCash.mjs';
 
 const order = (payments, total, over = {}) => ({ status: 'confirmado', payments, totals: { total }, ...over });
 
@@ -180,4 +180,19 @@ test('carryOverOf: el fondo de cada caja es lo que quedó en el último cierre (
   // Cierre viejo (un solo conteo) o sin cierre: no hay fondo automático.
   assert.equal(carryOverOf({ status: 'cerrada', countedCash: 500 }), null);
   assert.equal(carryOverOf(null), null);
+});
+
+test('computeCashSummary: el reintegro en efectivo sale de la caja registrada (según la compra)', () => {
+  const d = { status: 'confirmado', invoiceMode: 'none', payments: [], refund: { cashBack: [{ methodId: 'efectivo', amount: 30 }] }, odooRefund: { box: 'internal' } };
+  const s = computeCashSummary([d], { openingCash: 0 });
+  assert.equal(s.boxes.internal, -30);
+  assert.equal(s.boxes.fiscal, 0);
+});
+
+test('lateMovementError: a una caja aprobada (o aprobándose) ya no se le agregan movimientos', () => {
+  assert.equal(lateMovementError({ status: 'abierta' }), null);
+  assert.equal(lateMovementError({ status: 'cerrada' }), null);
+  assert.match(lateMovementError({ status: 'cerrada', approval: { status: 'aprobada' } }), /ya se aprobó/);
+  assert.match(lateMovementError({ status: 'cerrada', approval: { status: 'aprobando' } }), /ya se aprobó/);
+  assert.equal(lateMovementError({ status: 'cerrada', approval: { status: 'error' } }), null);
 });

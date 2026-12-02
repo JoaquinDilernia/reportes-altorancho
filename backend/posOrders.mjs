@@ -719,6 +719,8 @@ export const saveReturnSteps = (id, returnSteps) => patchOrder(id, { returnSteps
 export const saveAppliedCreditNotes = (id, appliedCreditNoteIds) => patchOrder(id, { appliedCreditNoteIds });
 // Cobros ya registrados en la factura de Odoo, por medio (`methodId:detailId`).
 export const saveOdooPayments = (id, odooPayments) => patchOrder(id, { odooPayments });
+// Reintegro en efectivo registrado en Odoo: caja de la que sale, pagos por NC y lo que quedó sin registrar.
+export const saveOdooRefund = (id, odooRefund) => patchOrder(id, { odooRefund });
 // Pasos después de confirmar (Exhibición, entrega en el acto, factura) terminados.
 export const clearPostConfirmPending = (id) => patchOrder(id, { postConfirmPending: false });
 

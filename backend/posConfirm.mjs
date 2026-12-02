@@ -116,7 +116,7 @@ function defaultDeps() {
     invoice: (order, locale, options) => invoicePosOrder(order, locale, undefined, options),
     readInvoiceResidual: odoo.readInvoiceResidual, registerInvoicePayment: odoo.registerInvoicePayment,
     findDirectPaymentMethodLineId: odoo.findDirectPaymentMethodLineId, addSessionMovementOnce,
-    saveOdooPayments: orders.saveOdooPayments,
+    saveOdooPayments: orders.saveOdooPayments, saveOdooRefund: orders.saveOdooRefund,
     claimOrderForConfirm: orders.claimOrderForConfirm, markOrderError: orders.markOrderError, loadCtx,
   };
 }
@@ -404,6 +404,19 @@ export async function runPostConfirmSteps(order, user, ctx, deps = defaultDeps()
       }
     }
   }
+  // 9. Cambio que devuelve plata en efectivo: lo que queda abierto de las NC
+  // (ya aplicadas a la factura nueva) se paga desde la caja.
+  if (deps.saveOdooRefund) {
+    const refundWarnings = await refundCashStep(order, ctx, deps);
+    if (refundWarnings.length) {
+      warnings.push(...refundWarnings);
+      try {
+        await deps.setOrderWarning(order.id, warnings.join(' · '));
+      } catch (err) {
+        console.error('[pos] no se pudo guardar el aviso del reintegro:', err.message);
+      }
+    }
+  }
   await deps.clearPostConfirmPending(order.id);
 }
 
@@ -484,6 +497,63 @@ export async function payInvoiceStep(order, invoiceId, ctx, deps) {
   return warnings;
 }
 
+// Reintegro en efectivo (aprobado 02/12): sale de la caja según la compra.
+// Todo lo que vuelve con ticket de venta interna → caja sin factura; con
+// factura, mezcla o sin ticket → caja con factura. Puro.
+export function refundBoxOf(order, { locales, settings }) {
+  const ticketed = (order.returnLines ?? []).filter((l) => l.invoiceId);
+  return ticketed.length && ticketed.every((l) => isInternalJournal(l.invoiceJournalId, locales, settings)) ? 'internal' : 'fiscal';
+}
+
+const cashRefundOf = (order) => round2((order.refund?.cashBack ?? []).filter((r) => r.methodId === 'efectivo').reduce((s, r) => s + r.amount, 0));
+const pesosText = (n) => `$ ${Number(n).toLocaleString('es-AR', { maximumFractionDigits: 2 })}`;
+const BOX_LABEL = { internal: 'caja sin factura', fiscal: 'caja con factura' };
+
+// Paga en Odoo las NC de la devolución con la plata que sale de la caja (pago
+// saliente directo, sin Pagos pendientes), hasta lo devuelto en efectivo y lo
+// abierto de cada NC (un reintento no repite). Lo que no tiene NC queda para
+// cargar a mano. Guarda la caja primero: el resumen de la caja la usa aunque
+// Odoo falle. Nunca tira: devuelve avisos.
+export async function refundCashStep(order, ctx, deps) {
+  const amount = cashRefundOf(order);
+  if (amount <= 0) return [];
+  const box = order.odooRefund?.box ?? refundBoxOf(order, ctx);
+  const state = { box, payments: { ...(order.odooRefund?.payments ?? {}) }, unregistered: order.odooRefund?.unregistered ?? amount };
+  const warnings = [];
+  try {
+    await deps.saveOdooRefund(order.id, state);
+    const journalId = box === 'internal' ? ctx.locale?.internalCashJournalId : ctx.locale?.cashJournalId;
+    if (!journalId) throw new Error(`el local no tiene la ${BOX_LABEL[box]} configurada`);
+    const paid = () => round2(Object.values(state.payments).reduce((s, n) => s + n, 0));
+    const ncIds = Object.values(order.returnSteps?.creditNotes ?? {}).filter((n) => n.state === 'posted').map((n) => n.id);
+    if (amount - paid() >= 0.01 && ncIds.length) {
+      const residuals = await deps.readMoveResiduals(ncIds);
+      let lineId = null;
+      try {
+        lineId = await deps.findDirectPaymentMethodLineId(journalId, 'outbound');
+      } catch {
+        lineId = null;
+      }
+      if (!lineId) warnings.push(`Reintegro: la ${BOX_LABEL[box]} del local en Odoo (diario ${journalId}) no tiene pago directo; quedó en Pagos pendientes`);
+      for (const ncId of ncIds) {
+        const left = round2(amount - paid());
+        const pay = round2(Math.min(left, residuals.get(ncId)?.residual ?? 0));
+        if (pay < 0.01) continue;
+        await deps.registerInvoicePayment(ncId, { journalId, amount: pay, date: todayArg(), memo: `${order.number} · Reintegro en efectivo`, paymentMethodLineId: lineId });
+        state.payments[ncId] = round2((state.payments[ncId] ?? 0) + pay);
+        state.unregistered = round2(amount - paid());
+        await deps.saveOdooRefund(order.id, state);
+      }
+    }
+    state.unregistered = round2(amount - paid());
+    await deps.saveOdooRefund(order.id, state);
+    if (state.unregistered >= 0.01) warnings.push(`Reintegro en efectivo: ${pesosText(state.unregistered)} sin nota de crédito para pagar en Odoo: cargalo a mano (sale de la ${BOX_LABEL[box]})`);
+  } catch (err) {
+    warnings.push(`No se pudo registrar el reintegro en efectivo en Odoo (${err?.message ?? err}): cargalo a mano (sale de la ${BOX_LABEL[box]})`);
+  }
+  return warnings;
+}
+
 // "Reintentar factura" en caja: después de facturar, registra el cobro.
 export async function payInvoiceAfterRetry(orderId, deps = defaultDeps()) {
   const order = await orders.getOrder(orderId);
@@ -524,7 +594,7 @@ export async function claimAndConfirmPos(orderId, user, deps = defaultDeps()) {
   try {
     const ctx = await deps.loadCtx(order.localId);
     if (order.returnLines?.length) {
-      return await confirmReturnOrder(order, user.name, ctx, { ...deps, confirmPosOrder: (o, u, c) => confirmPosOrder(o, u, c, deps) });
+      return await confirmReturnOrder(order, user.name, ctx, { ...deps, confirmPosOrder: (o, u, c) => confirmPosOrder(o, u, c, deps), refundCashStep: deps.saveOdooRefund ? refundCashStep : null });
     }
     return await confirmPosOrder(order, user.name, ctx, deps);
   } catch (err) {
