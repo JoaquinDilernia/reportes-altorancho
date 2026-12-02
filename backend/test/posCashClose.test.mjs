@@ -298,3 +298,33 @@ test('planCashClose: reintegro en efectivo ya registrado en Odoo no va a mano; l
   assert.deepEqual(plan(s, [{ ...base, odooRefund: { box: 'internal', payments: { 501: 20 }, unregistered: 0 } }]).manual.filter((t) => t.startsWith('Reintegro')), []);
   assert.deepEqual(plan(s, [{ ...base, odooRefund: { box: 'internal', payments: { 501: 15 }, unregistered: 5 } }]).manual.filter((t) => t.startsWith('Reintegro')), ['Reintegro en efectivo de BL-0021: $ 5 sin registrar en Odoo (sale de la caja sin factura)']);
 });
+
+test('approveCashSession: el reintento después de mandar algo usa las decisiones del primer intento', async () => {
+  const db = createFakeFirestore();
+  await seed(db, { movements: [mov('g1', 'gasto', 5, { category: 'libreria' })], countedCash: 5 });
+  const broken = fakeOdoo({ failOn: 'cierre:internal' });
+  await assert.rejects(approveCashSession('S1', { boxes: { g1: 'internal' } }, 'Admin', { db, deps: broken.deps, ...ctxFor() }), /Odoo caído/);
+  const ok = fakeOdoo();
+  const res = await approveCashSession('S1', { boxes: { g1: 'fiscal' } }, 'Admin', { db, deps: ok.deps, ...ctxFor() });
+  assert.equal(res.approval.decisions.boxes.g1, 'internal');
+  assert.deepEqual(ok.created.map((c) => [c.ref, c.lines[0].debit]), [['POS caja S1 · cierre:internal', 5]]);
+});
+
+test('approveCashSession: si otra aprobación tomó la caja, esta se frena y no pisa su estado', async () => {
+  const db = createFakeFirestore();
+  await seed(db, { movements: [mov('g1', 'gasto', 5, { box: 'internal', category: 'libreria' }), mov('r1', 'retiro', 1, { box: 'internal' })], countedCash: 4 });
+  const ref = db.collection('pos_cash_sessions').doc('S1');
+  const odoo = fakeOdoo();
+  const create = odoo.deps.createPostedEntry;
+  odoo.deps.createPostedEntry = async (vals) => {
+    const r = await create(vals);
+    const cur = (await ref.get()).data();
+    await ref.update({ approval: { ...cur.approval, token: 'otra', by: 'Otro admin' } });
+    return r;
+  };
+  await assert.rejects(approveCashSession('S1', {}, 'Admin', { db, deps: odoo.deps, ...ctxFor() }), /Otra aprobación/);
+  const stored = (await ref.get()).data().approval;
+  assert.equal(stored.status, 'aprobando');
+  assert.equal(stored.by, 'Otro admin');
+  assert.equal(odoo.created.length, 1);
+});

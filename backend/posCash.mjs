@@ -244,12 +244,21 @@ export function appendMovementOnce(movements, movement) {
 }
 
 // En la caja de la venta (`cashSessionId`), aunque ya no sea la abierta.
+// Una caja aprobada (o aprobándose) ya se mandó a Odoo: un movimiento tardío
+// (reintento de una venta) no entraría en ningún asiento. Puro.
+export function lateMovementError(session) {
+  const status = session?.approval?.status;
+  return status === 'aprobada' || status === 'aprobando' ? 'la caja de la venta ya se aprobó' : null;
+}
+
 export async function addSessionMovementOnce(sessionId, movement) {
   const db = getDb();
   await db.runTransaction(async (tx) => {
     const ref = db.collection(SESSIONS).doc(sessionId);
     const snap = await tx.get(ref);
     if (!snap.exists) throw new Error('No se encontró la caja de la venta');
+    const late = lateMovementError(snap.data());
+    if (late) throw new Error(late);
     const next = appendMovementOnce(snap.data().movements, movement);
     if (next) tx.update(ref, { movements: next, updatedAt: new Date() });
   });

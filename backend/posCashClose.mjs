@@ -3,6 +3,7 @@
 // la caja con y sin factura y la diferencia del cierre. Los cobros ya entraron
 // a Odoo al confirmar cada venta (etapa 1). Regla de administración (02/12):
 // todo egreso se registra en el diario de la caja de la que sale la plata.
+import { randomUUID } from 'node:crypto';
 import { computeCashSummary, CASH_BOXES, CASH_METHOD_ID } from './posCash.mjs';
 import { round2 } from './posPricing.mjs';
 import { getDb } from './firestore.mjs';
@@ -212,8 +213,15 @@ export async function previewCashClose(sessionId, decisions, opts = {}) {
 
 export async function approveCashSession(sessionId, rawDecisions, user, opts = {}) {
   const o = withDefaults(opts);
-  const decisions = cleanDecisions(rawDecisions);
-  const { ref, session, plan } = await loadSessionPlan(sessionId, decisions, o);
+  let decisions = cleanDecisions(rawDecisions);
+  let { ref, session, plan } = await loadSessionPlan(sessionId, decisions, o);
+  // Si un intento anterior ya mandó algo a Odoo, se sigue con sus decisiones:
+  // cambiarlas mezclaría asientos de dos planes distintos.
+  const prior = session.approval;
+  if (prior?.decisions && Object.keys(prior.steps ?? {}).length) {
+    decisions = cleanDecisions(prior.decisions);
+    ({ ref, session, plan } = await loadSessionPlan(sessionId, decisions, o));
+  }
   if (session.status !== 'cerrada') throw new Error('La caja tiene que estar cerrada para aprobarla');
   if (session.approval?.status === 'aprobada') throw new Error('Esta caja ya está aprobada');
   if (plan.errors.length) throw new Error(plan.errors.join(' · '));
@@ -224,18 +232,25 @@ export async function approveCashSession(sessionId, rawDecisions, user, opts = {
     if (a?.status === 'aprobada') throw new Error('Esta caja ya está aprobada');
     const since = a?.since?.toMillis?.() ?? (a?.since ? new Date(a.since).getTime() : 0);
     if (a?.status === 'aprobando' && Date.now() - since < STALE_MS) throw new Error('La caja se está aprobando: esperá unos segundos');
-    const next = { status: 'aprobando', since: new Date(), by: user, decisions, steps: a?.steps ?? {} };
+    const next = { status: 'aprobando', since: new Date(), by: user, decisions, steps: a?.steps ?? {}, token: randomUUID() };
     tx.update(ref, { approval: next });
     return next;
+  });
+  // Cada escritura confirma que la caja sigue tomada por este intento (otro
+  // admin pudo tomarla si este tardó más de STALE_MS) y renueva el lock.
+  const writeIfMine = (approval) => o.db.runTransaction(async (tx) => {
+    const cur = (await tx.get(ref)).data();
+    if (cur.approval?.token !== base.token) throw Object.assign(new Error('Otra aprobación tomó esta caja: recargá para ver cómo quedó'), { lost: true });
+    tx.update(ref, { approval });
   });
   let steps = base.steps;
   try {
     steps = await runCashCloseEntries(plan.entries, steps, {
       ...o.deps,
-      saveSteps: async (s) => { steps = s; await ref.update({ approval: { ...base, steps: s } }); },
+      saveSteps: async (s) => { steps = s; await writeIfMine({ ...base, since: new Date(), steps: s }); },
     });
   } catch (err) {
-    await ref.update({ approval: { ...base, status: 'error', error: err.message, failedAt: new Date(), steps } });
+    if (!err.lost) await writeIfMine({ ...base, status: 'error', error: String(err?.message ?? err), failedAt: new Date(), steps }).catch(() => {});
     throw err;
   }
   const approval = {
@@ -243,7 +258,7 @@ export async function approveCashSession(sessionId, rawDecisions, user, opts = {
     difference: plan.summary.difference ?? 0, surplus: plan.surplus, manual: plan.manual,
     entries: plan.entries.map((e) => ({ key: e.key, label: e.label, amount: e.amount, journalId: e.journalId, moveId: steps[e.key]?.moveId ?? null, name: steps[e.key]?.name ?? null })),
   };
-  await ref.update({ approval });
+  await writeIfMine(approval);
   return { ...session, approval };
 }
 
