@@ -292,3 +292,14 @@ test('runReturnSteps: compra con factura y facturación apagada → sin NC fisca
   assert.deepEqual(named(calls, 'createNc').map((c) => [c[1].invoiceId, c[1].journalId]), [[999, 85]]);
   assert.equal(steps.creditNotesSkipped, true);
 });
+
+test('confirmReturnOrder: devolución sola con reintegro en efectivo → registra el reintegro con las NC ya hechas y guarda el aviso', async () => {
+  const { deps, calls } = fakeDeps({
+    markOrderConfirmed: async () => {}, clearPostConfirmPending: async () => {}, getOrder: async () => ({ id: 'o1', status: 'confirmado' }),
+    refundCashStep: async (o) => { calls.push(['refund', Object.keys(o.returnSteps.creditNotes)]); return ['aviso reintegro']; },
+    setOrderWarning: async (id, w) => { calls.push(['warning', w]); },
+  });
+  await confirmReturnOrder(order({ refund: { cashBack: [{ methodId: 'efectivo', amount: 4990 }], credit: 0 } }), 'Caja LL', ctx, deps);
+  assert.deepEqual(named(calls, 'refund')[0][1], ['nc:368292']);
+  assert.deepEqual(named(calls, 'warning')[0][1], 'aviso reintegro');
+});

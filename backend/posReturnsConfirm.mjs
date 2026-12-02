@@ -265,6 +265,11 @@ export async function confirmReturnOrder(order, user, ctx, deps) {
   const returnSteps = await runReturnSteps(order, ctx, deps);
   const withSteps = { ...order, returnSteps };
   if (activeLines(order.lines).length) return deps.confirmPosOrder(withSteps, user, ctx);
+  // Reintegro en efectivo contra las NC recién hechas (nunca tira).
+  if (deps.refundCashStep) {
+    const warnings = await deps.refundCashStep(withSteps, ctx, deps);
+    if (warnings.length) await deps.setOrderWarning(order.id, warnings.join(' · '));
+  }
   await deps.markOrderConfirmed(order.id, { odooOrders: [], user });
   await deps.clearPostConfirmPending(order.id);
   return deps.getOrder(order.id);

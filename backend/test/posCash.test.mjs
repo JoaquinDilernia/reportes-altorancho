@@ -181,3 +181,10 @@ test('carryOverOf: el fondo de cada caja es lo que quedó en el último cierre (
   assert.equal(carryOverOf({ status: 'cerrada', countedCash: 500 }), null);
   assert.equal(carryOverOf(null), null);
 });
+
+test('computeCashSummary: el reintegro en efectivo sale de la caja registrada (según la compra)', () => {
+  const d = { status: 'confirmado', invoiceMode: 'none', payments: [], refund: { cashBack: [{ methodId: 'efectivo', amount: 30 }] }, odooRefund: { box: 'internal' } };
+  const s = computeCashSummary([d], { openingCash: 0 });
+  assert.equal(s.boxes.internal, -30);
+  assert.equal(s.boxes.fiscal, 0);
+});

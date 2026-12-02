@@ -291,3 +291,10 @@ test('planCashClose: cierre por caja con sobrante → solo con confirmación; si
     ['diferencia:internal', 66, { journalId: 66 }, { code: '999000000002' }, 20],
   ]);
 });
+
+test('planCashClose: reintegro en efectivo ya registrado en Odoo no va a mano; lo no registrado sí', () => {
+  const base = { id: 'd1', number: 'BL-0021', status: 'confirmado', kind: 'devolucion', invoiceMode: 'none', payments: [], totals: { total: 0, collect: 0 }, refund: { cashBack: [{ methodId: 'efectivo', amount: 20 }] } };
+  const s = session({ countedCash: -20 });
+  assert.deepEqual(plan(s, [{ ...base, odooRefund: { box: 'internal', payments: { 501: 20 }, unregistered: 0 } }]).manual.filter((t) => t.startsWith('Reintegro')), []);
+  assert.deepEqual(plan(s, [{ ...base, odooRefund: { box: 'internal', payments: { 501: 15 }, unregistered: 5 } }]).manual.filter((t) => t.startsWith('Reintegro')), ['Reintegro en efectivo de BL-0021: $ 5 sin registrar en Odoo (sale de la caja sin factura)']);
+});

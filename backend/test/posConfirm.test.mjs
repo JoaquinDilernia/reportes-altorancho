@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  confirmPosOrder, pairOdooLineIds, invoicingEnabledFor, invoicePosOrder, annulPosOrder, claimAndConfirmPos, runPostConfirmSteps, odooPricelistId, planInvoicePayments, payInvoiceStep, cambioTransferAmount,
+  confirmPosOrder, pairOdooLineIds, invoicingEnabledFor, invoicePosOrder, annulPosOrder, claimAndConfirmPos, runPostConfirmSteps, odooPricelistId, planInvoicePayments, payInvoiceStep, cambioTransferAmount, refundBoxOf, refundCashStep,
 } from '../posConfirm.mjs';
 import { DEFAULT_LOCALES, DEFAULT_SETTINGS, DEFAULT_PAYMENT_METHODS, DEFAULT_PAYMENT_JOURNALS } from '../posConfig.mjs';
 
@@ -706,6 +706,90 @@ test('runPostConfirmSteps: cambio sin factura pagado con factura → movimiento 
     };
     await runPostConfirmSteps(order, 'Caja', ctx, deps);
     assert.deepEqual(moves, [['S1', 'cambio-o9', 'traspaso', 'a_fiscal', 80, 'Cambio LL-0030: compra sin factura pasada a factura']]);
+  } finally {
+    if (prev === undefined) delete process.env.POS_INVOICING_ENABLED; else process.env.POS_INVOICING_ENABLED = prev;
+  }
+});
+
+// Reintegro en efectivo: sale de la caja según la compra y se paga la NC en Odoo.
+const devolucion = (over = {}) => ({
+  id: 'd1', number: 'LL-0030', returnLines: [internalReturn(1, 100)], refund: { cashBack: [{ methodId: 'efectivo', amount: 100 }], credit: 0 },
+  returnSteps: { creditNotes: { 'nc:700': { id: 501, name: 'RVENTI 1', state: 'posted' } } }, ...over,
+});
+
+test('refundBoxOf: compra sin factura → caja sin factura; con factura, mezcla o sin ticket → con factura', () => {
+  assert.equal(refundBoxOf(devolucion(), cambioCtx), 'internal');
+  assert.equal(refundBoxOf(devolucion({ returnLines: [fiscalReturn(1, 100)] }), cambioCtx), 'fiscal');
+  assert.equal(refundBoxOf(devolucion({ returnLines: [internalReturn(1, 50), fiscalReturn(1, 50)] }), cambioCtx), 'fiscal');
+  assert.equal(refundBoxOf(devolucion({ returnLines: [{ qty: 1, unitValue: 100 }] }), cambioCtx), 'fiscal');
+});
+
+const refundDeps = (residuals, over = {}) => {
+  const calls = [];
+  const saved = [];
+  return {
+    calls, saved,
+    deps: {
+      readMoveResiduals: async (ids) => new Map(ids.map((id) => [id, { residual: residuals[id] ?? 0 }])),
+      findDirectPaymentMethodLineId: async (journalId, type) => { calls.push(['line', journalId, type]); return 152; },
+      registerInvoicePayment: async (id, p) => { calls.push(['pay', id, p.journalId, p.amount, p.memo, p.paymentMethodLineId]); },
+      saveOdooRefund: async (id, r) => { saved.push(structuredClone(r)); },
+      ...over,
+    },
+  };
+};
+
+test('refundCashStep: paga la NC desde la caja sin factura con la línea saliente directa', async () => {
+  const { calls, saved, deps } = refundDeps({ 501: 100 });
+  const warnings = await refundCashStep(devolucion(), { ...ctx, locale: DEFAULT_LOCALES[0] }, deps);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(calls, [['line', 33, 'outbound'], ['pay', 501, 33, 100, 'LL-0030 · Reintegro en efectivo', 152]]);
+  assert.deepEqual(saved.at(-1), { box: 'internal', payments: { 501: 100 }, unregistered: 0 });
+});
+
+test('refundCashStep: tope en lo abierto de la NC; lo que no tiene NC queda para cargar a mano', async () => {
+  const { calls, saved, deps } = refundDeps({ 501: 60 });
+  const warnings = await refundCashStep(devolucion(), { ...ctx, locale: DEFAULT_LOCALES[0] }, deps);
+  assert.deepEqual(calls.filter((c) => c[0] === 'pay').map((c) => c[3]), [60]);
+  assert.deepEqual(saved.at(-1), { box: 'internal', payments: { 501: 60 }, unregistered: 40 });
+  assert.deepEqual(warnings, ['Reintegro en efectivo: $ 40 sin nota de crédito para pagar en Odoo: cargalo a mano (sale de la caja sin factura)']);
+});
+
+test('refundCashStep: reintento no repite lo ya pagado; sin reintegro en efectivo no hace nada', async () => {
+  const { calls, deps } = refundDeps({ 501: 0 });
+  const done = devolucion({ odooRefund: { box: 'internal', payments: { 501: 100 }, unregistered: 0 } });
+  assert.deepEqual(await refundCashStep(done, { ...ctx, locale: DEFAULT_LOCALES[0] }, deps), []);
+  assert.deepEqual(await refundCashStep(devolucion({ refund: { cashBack: [], credit: 100 } }), { ...ctx, locale: DEFAULT_LOCALES[0] }, deps), []);
+  assert.deepEqual(calls, []);
+});
+
+test('refundCashStep: si Odoo falla, avisa y no tira; la caja queda guardada', async () => {
+  const { saved, deps } = refundDeps({ 501: 100 }, { registerInvoicePayment: async () => { throw new Error('boom'); } });
+  const warnings = await refundCashStep(devolucion(), { ...ctx, locale: DEFAULT_LOCALES[0] }, deps);
+  assert.equal(saved[0].box, 'internal');
+  assert.match(warnings[0], /No se pudo registrar el reintegro en efectivo en Odoo \(boom\)/);
+});
+
+test('runPostConfirmSteps: cambio con reintegro en efectivo → después de aplicar las NC registra el reintegro', async () => {
+  const prev = process.env.POS_INVOICING_ENABLED;
+  process.env.POS_INVOICING_ENABLED = 'true';
+  try {
+    const seen = [];
+    const { deps } = fakeDeps({
+      invoice: async () => ({ status: 'invoiced', invoiceId: 900 }),
+      creditNoteIdsOf: async () => [], applyCreditNote: async (inv, nc) => { seen.push(['apply', nc]); }, saveAppliedCreditNotes: async () => {},
+      readMoveResiduals: async (ids) => new Map(ids.map((id) => [id, { residual: 30 }])),
+      findDirectPaymentMethodLineId: async () => 151,
+      registerInvoicePayment: async (id, p) => { seen.push(['pay', id, p.journalId, p.amount]); },
+      saveOdooRefund: async () => {},
+    });
+    const order = {
+      ...confirmedOrder(), wantsInvoice: true, invoiceMode: 'fiscal', returnLines: [fiscalReturn(1, 130)],
+      returnSteps: { creditNotes: { 'nc:701': { id: 801, state: 'posted' } } },
+      refund: { cashBack: [{ methodId: 'efectivo', amount: 30 }], credit: 0 }, payments: [], totals: { total: 100, returnValue: 130, net: -30, collect: 0 },
+    };
+    await runPostConfirmSteps(order, cajero, ctx, deps);
+    assert.deepEqual(seen.filter((c) => c[0] !== 'pay' || c[1] === 801), [['apply', 801], ['pay', 801, 54, 30]]);
   } finally {
     if (prev === undefined) delete process.env.POS_INVOICING_ENABLED; else process.env.POS_INVOICING_ENABLED = prev;
   }

@@ -87,7 +87,10 @@ export function planCashClose(session, orders, { locale, settings, decisions = {
   }
   for (const o of orders.filter((x) => x.status === 'confirmado')) {
     const back = round2((o.refund?.cashBack ?? []).filter((r) => r.methodId === CASH_METHOD_ID).reduce((s, r) => s + r.amount, 0));
-    if (back > 0) manual.push(`Reintegro en efectivo de ${o.number}: ${pesos(back)}`);
+    // Desde el 02/12 el reintegro se registra en Odoo al confirmar (pago de la NC): solo va a mano lo que no se pudo.
+    if (o.odooRefund) {
+      if (o.odooRefund.unregistered >= 0.01) manual.push(`Reintegro en efectivo de ${o.number}: ${pesos(o.odooRefund.unregistered)} sin registrar en Odoo (sale de la ${BOX_TEXT[o.odooRefund.box].toLowerCase()})`);
+    } else if (back > 0) manual.push(`Reintegro en efectivo de ${o.number}: ${pesos(back)}`);
   }
 
   // Cierre por caja (cada caja contada por separado): la diferencia va en su
