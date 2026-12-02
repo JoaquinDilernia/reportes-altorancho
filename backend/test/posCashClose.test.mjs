@@ -53,6 +53,7 @@ test('planCashClose: movimiento entre cajas en el diario de la caja de origen; a
   assert.deepEqual(plan(s).entries.map(brief), [
     ['traspaso:t1', 67, { journalId: 66 }, { journalId: 67 }, 30],
     ['traspaso:t2', 66, { journalId: 67 }, { journalId: 66 }, 10],
+    ['cierre:internal', 66, { journalId: 52 }, { journalId: 66 }, 20],
   ]);
 });
 
@@ -76,6 +77,7 @@ test('planCashClose: sin caja o con gasto "Otro" pide decidir; las decisiones de
     ['gasto:g1', 67, { code: '5.2.1.01.140' }, { journalId: 67 }, 5],
     ['gasto:g2', 66, { code: '5.1.2.01.120' }, { journalId: 66 }, 5],
     ['retiro:r1', 66, { journalId: 52 }, { journalId: 66 }, 5],
+    ['cierre:internal', 66, { journalId: 52 }, { journalId: 66 }, 5],
   ]);
 });
 
@@ -85,6 +87,7 @@ test('planCashClose: faltante a Pérdida en la caja que elige administración', 
   assert.deepEqual(p.errors, ['Elegí de qué caja es el faltante de $ 10']);
   assert.deepEqual(plan(s, [sale(100)], { differenceBox: 'internal' }).entries.map(brief), [
     ['diferencia', 66, { code: '999000000001' }, { journalId: 66 }, 10],
+    ['cierre:internal', 66, { journalId: 52 }, { journalId: 66 }, 90],
   ]);
 });
 
@@ -92,11 +95,12 @@ test('planCashClose: sobrante solo con confirmación, a Ganancia', () => {
   const s = session({ countedCash: 110 });
   const unconfirmed = plan(s, [sale(100)]);
   assert.deepEqual(unconfirmed.errors, []);
-  assert.deepEqual(unconfirmed.entries, []);
+  assert.deepEqual(unconfirmed.entries.map(brief), [['cierre:internal', 66, { journalId: 52 }, { journalId: 66 }, 100]]);
   assert.equal(unconfirmed.surplus, 10);
   assert.deepEqual(plan(s, [sale(100)], { registerSurplus: true }).errors, ['Elegí de qué caja es el sobrante de $ 10']);
   assert.deepEqual(plan(s, [sale(100)], { registerSurplus: true, differenceBox: 'fiscal' }).entries.map(brief), [
     ['diferencia', 67, { journalId: 67 }, { code: '999000000002' }, 10],
+    ['cierre:internal', 66, { journalId: 52 }, { journalId: 66 }, 100],
   ]);
 });
 
@@ -189,10 +193,10 @@ test('approveCashSession: manda a Odoo, deja la caja aprobada con quién y cuán
   const res = await approveCashSession('S1', {}, 'Admin', { db, deps, ...ctxFor() });
   assert.equal(res.approval.status, 'aprobada');
   assert.equal(res.approval.approvedBy, 'Admin');
-  assert.equal(created.length, 1);
+  assert.equal(created.length, 2);
   const stored = (await db.collection('pos_cash_sessions').doc('S1').get()).data();
   assert.equal(stored.approval.status, 'aprobada');
-  assert.deepEqual(stored.approval.entries.map((e) => [e.key, e.name, e.amount]), [['gasto:g1', 'CIB/1', 5]]);
+  assert.deepEqual(stored.approval.entries.map((e) => [e.key, e.name, e.amount]), [['gasto:g1', 'CIB/1', 5], ['cierre:internal', 'CIB/2', 5]]);
   await assert.rejects(approveCashSession('S1', {}, 'Admin', { db, deps, ...ctxFor() }), /ya está aprobada/);
 });
 
@@ -218,7 +222,7 @@ test('approveCashSession: si Odoo falla queda en error con lo hecho, y el reinte
   const ok = fakeOdoo();
   const res = await approveCashSession('S1', {}, 'Admin', { db, deps: ok.deps, ...ctxFor() });
   assert.equal(res.approval.status, 'aprobada');
-  assert.deepEqual(ok.created.map((c) => c.ref), ['POS caja S1 · retiro:r1']);
+  assert.deepEqual(ok.created.map((c) => c.ref), ['POS caja S1 · retiro:r1', 'POS caja S1 · cierre:internal']);
 });
 
 test('planCashClose: cada asiento dice en palabras el diario y las cuentas (para la pantalla de aprobación)', () => {
@@ -228,6 +232,7 @@ test('planCashClose: cada asiento dice en palabras el diario y las cuentas (para
     ['Caja Interna Belgrano (sin factura)', 'Librería (5.3.1.01.120)', 'Caja Interna Belgrano (sin factura)'],
     ['Caja Belgrano (con factura)', 'Caja Mayorista Pesos', 'Caja Belgrano (con factura)'],
     ['Caja Interna Belgrano (sin factura)', 'Pérdida por diferencia de efectivo (999000000001)', 'Caja Interna Belgrano (sin factura)'],
+    ['Caja Interna Belgrano (sin factura)', 'Caja Interna central', 'Caja Interna Belgrano (sin factura)'],
   ]);
 });
 
@@ -237,6 +242,26 @@ test('previewCashClose: no escribe nada y trae los tipos de gasto que tienen cue
   const { previewCashClose } = await import('../posCashClose.mjs');
   const p = await previewCashClose('S1', {}, { db, ...ctxFor() });
   assert.deepEqual(p.expenseCategories.map((c) => c.id), ['libreria', 'almacen', 'mantenimiento']);
-  assert.equal(p.entries.length, 1);
+  assert.equal(p.entries.length, 2);
   assert.equal((await db.collection('pos_cash_sessions').doc('S1').get()).data().approval, undefined);
+});
+
+test('planCashClose: al aprobar, lo que queda en la caja sin factura pasa a Caja Interna central', () => {
+  // Entran 3.742,50 sin factura, gasto de librería 10: quedan 3.732,50 en la caja interna del local.
+  const s = session({ countedCash: 3732.5, movements: [mov('g1', 'gasto', 10, { box: 'internal', category: 'libreria' })] });
+  const p = plan(s, [sale(3742.5)]);
+  assert.deepEqual(p.entries.map(brief), [
+    ['gasto:g1', 66, { code: '5.3.1.01.120' }, { journalId: 66 }, 10],
+    ['cierre:internal', 66, { journalId: 52 }, { journalId: 66 }, 3732.5],
+  ]);
+  assert.deepEqual([p.entries[1].debitText, p.entries[1].creditText], ['Caja Interna central', 'Caja Interna Belgrano (sin factura)']);
+});
+
+test('planCashClose: el cierre a Caja Interna descuenta el faltante de esa caja y usa la caja que eligió administración', () => {
+  // 100 sin factura; un gasto viejo sin caja (admin dice: sin factura) de 20; contado 70 → faltante 10 de la caja sin factura.
+  const s = session({ countedCash: 70, movements: [mov('g1', 'gasto', 20, { category: 'almacen' })] });
+  const p = plan(s, [sale(100)], { boxes: { g1: 'internal' }, differenceBox: 'internal' });
+  assert.deepEqual(p.entries.map(brief).at(-1), ['cierre:internal', 66, { journalId: 52 }, { journalId: 66 }, 70]);
+  // La caja con factura no se cierra sola (configurable).
+  assert.equal(plan(session({ countedCash: 50 }), [sale(50, 'fiscal')]).entries.length, 0);
 });
