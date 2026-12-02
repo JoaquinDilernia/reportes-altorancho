@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildPartnerVals, partnerUpdate, buildOdooOrderLines, splitByOrigin, pickupLabelFor, deliveryNoteFor, orderNoteFor,
-  planOdooOrders, shippingPartnerKindFor, firstLegMoves, alignFirstLegMoves, findSaleOrdersByRef, readOrderStates, pickDirectMethodLine,
+  planOdooOrders, shippingPartnerKindFor, firstLegMoves, alignFirstLegMoves, findSaleOrdersByRef, readOrderStates, pickDirectMethodLine, findDirectPaymentMethodLineId,
 } from '../posOdoo.mjs';
 import { DEFAULT_LOCALES, DEFAULT_SETTINGS } from '../posConfig.mjs';
 
@@ -283,4 +283,12 @@ test('pickDirectMethodLine: sin línea directa → null', () => {
 
 test('pickDirectMethodLine: dos directas → la de id menor', () => {
   assert.equal(pickDirectMethodLine(cajaInternaBelgrano, [directLine(150), directLine(140)]), 140);
+});
+
+test('findDirectPaymentMethodLineId: una caja sin línea directa no queda cacheada (administración la configura y se usa enseguida)', async () => {
+  let lines = [recibosLine];
+  const read = async (model) => (model === 'account.journal' ? [{ id: 9066, ...cajaInternaBelgrano, id: 9066 }] : lines);
+  assert.equal(await findDirectPaymentMethodLineId(9066, read), null);
+  lines = [recibosLine, directLine(140)];
+  assert.equal(await findDirectPaymentMethodLineId(9066, read), 140);
 });

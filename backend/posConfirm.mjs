@@ -419,8 +419,8 @@ async function directLineFor(p, locale, deps, warnings) {
   } catch {
     id = null;
   }
-  const isLocalCash = p.journalId === locale?.cashJournalId || p.journalId === locale?.internalCashJournalId;
-  if (!id && isLocalCash) warnings.push(`${p.label}: la caja de Odoo (diario ${p.journalId}) no tiene cobro directo; el cobro quedó en Recibos pendientes`);
+  const box = p.journalId === locale?.internalCashJournalId ? 'sin factura' : p.journalId === locale?.cashJournalId ? 'con factura' : null;
+  if (!id && box) warnings.push(`${p.label}: la caja ${box} del local en Odoo (diario ${p.journalId}) no tiene cobro directo; el cobro quedó en Recibos pendientes`);
   return id;
 }
 

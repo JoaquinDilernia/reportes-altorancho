@@ -309,13 +309,15 @@ export function pickDirectMethodLine(journal, lines) {
 
 const DIRECT_LINE_CACHE_MS = 10 * 60 * 1000;
 const directLines = new Map();
-export async function findDirectPaymentMethodLineId(journalId) {
+// Solo se cachea la línea encontrada: una caja sin cobro directo se vuelve a
+// consultar, así se usa apenas administración la configura.
+export async function findDirectPaymentMethodLineId(journalId, read = callKwReadWithRetry) {
   const hit = directLines.get(journalId);
   if (hit && Date.now() - hit.at < DIRECT_LINE_CACHE_MS) return hit.id;
-  const [journal] = await callKwReadWithRetry('account.journal', 'read', [[journalId]], { fields: ['type', 'default_account_id'] });
-  const lines = await callKwReadWithRetry('account.payment.method.line', 'search_read', [[['journal_id', '=', journalId]]], { fields: ['payment_type', 'payment_account_id'] });
+  const [journal] = await read('account.journal', 'read', [[journalId]], { fields: ['type', 'default_account_id'] });
+  const lines = await read('account.payment.method.line', 'search_read', [[['journal_id', '=', journalId]]], { fields: ['payment_type', 'payment_account_id'] });
   const id = pickDirectMethodLine(journal, lines);
-  directLines.set(journalId, { at: Date.now(), id });
+  if (id) directLines.set(journalId, { at: Date.now(), id });
   return id;
 }
 

@@ -598,7 +598,7 @@ const directDeps = (findDirectPaymentMethodLineId) => {
     },
   };
 };
-const NO_DIRECT = 'Efectivo: la caja de Odoo (diario 54) no tiene cobro directo; el cobro quedó en Recibos pendientes';
+const NO_DIRECT = 'Efectivo: la caja con factura del local en Odoo (diario 54) no tiene cobro directo; el cobro quedó en Recibos pendientes';
 
 test('payInvoiceStep: con línea directa, el efectivo va con paymentMethodLineId', async () => {
   const { calls, deps } = directDeps(async (j) => (j === 54 ? 140 : null));
@@ -651,4 +651,11 @@ test('payInvoiceStep: reintento con un pago con n° ya registrado → no repite'
   const order = { ...cashOrder(), payments: [{ methodId: 'debito', amount: null, operationNumber: '77' }], odooPayments: { 'debito:': { amount: 1000 } } };
   assert.deepEqual(await payInvoiceStep(order, 400, payCtx(), deps), []);
   assert.equal(calls.length, 0);
+});
+
+test('payInvoiceStep: venta interna sin cobro directo → el aviso nombra la caja sin factura', async () => {
+  const { deps } = directDeps(async () => null);
+  const order = { ...cashOrder(), invoiceMode: 'internal' };
+  const warnings = await payInvoiceStep(order, 400, payCtx(), deps);
+  assert.deepEqual(warnings, ['Efectivo: la caja sin factura del local en Odoo (diario 33) no tiene cobro directo; el cobro quedó en Recibos pendientes']);
 });
