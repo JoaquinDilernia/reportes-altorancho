@@ -270,7 +270,7 @@ export async function buildEventReport(eventId) {
 
   const [st, currentSales, currentAds, ecommerceMeta] = await Promise.all([
     getStaticInputs(eventId),
-    // Período en curso del evento: siempre directo a Firestore, sin cache.
+    // Período en curso del evento: cache corto (30 s), ver `fresh` en firestore.mjs.
     querySalesByRange(ALL_EVENT_CHANNELS, current.start, current.end, { fresh: true }),
     queryAds(current.start, current.end, { fresh: true }),
     getSyncMetadata('ecommerce'),

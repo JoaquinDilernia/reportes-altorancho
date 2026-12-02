@@ -40,14 +40,19 @@ const CACHE_TTL_MS = 10 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 50;
 const caches = new Map();
 
-// `fresh` saltea el cache: lo usa el reporte en vivo del evento (Cyber), que
-// tiene que reflejar cada sync apenas termina.
+// `fresh` = TTL corto (30 s) para el reporte en vivo del evento y la pantalla
+// de TV. Antes salteaba el cache del todo y cada poll de cada pantalla (~20 s)
+// releía el período entero: ~800k lecturas/día. Cada sync que guarda ventas
+// ya vacía el cache (saveSalesDocs → invalidate), así que lo nuevo aparece
+// igual apenas termina el sync; el TTL solo cubre escrituras de otros procesos.
+const FRESH_TTL_MS = 30 * 1000;
+
 function cached(col, key, load, { fresh = false } = {}) {
-  if (fresh) return load();
   if (!caches.has(col)) caches.set(col, new Map());
   const cache = caches.get(col);
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.promise;
+  const ttl = fresh ? FRESH_TTL_MS : CACHE_TTL_MS;
+  if (hit && Date.now() - hit.at < ttl) return hit.promise;
   const promise = load().catch((err) => { cache.delete(key); throw err; });
   if (cache.size >= CACHE_MAX_ENTRIES) cache.delete(cache.keys().next().value);
   cache.set(key, { at: Date.now(), promise });
