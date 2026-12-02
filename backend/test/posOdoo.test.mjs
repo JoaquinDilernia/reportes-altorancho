@@ -292,3 +292,36 @@ test('findDirectPaymentMethodLineId: una caja sin línea directa no queda cachea
   lines = [recibosLine, directLine(140)];
   assert.equal(await findDirectPaymentMethodLineId(9066, read), 140);
 });
+
+import { findAccountIdsByCode, journalDefaultAccountIds, findEntryByRef, createPostedEntry } from '../posOdoo.mjs';
+
+test('cierre de caja en Odoo: cuentas por código (no deprecadas), cuenta de cada diario y asiento por ref exacta', async () => {
+  const calls = [];
+  const read = async (model, method, args, kwargs) => {
+    calls.push([model, method, args[0]]);
+    if (model === 'account.account') return [{ id: 185, code: '5.3.1.01.120' }];
+    if (model === 'account.journal') return [{ id: 66, default_account_id: [900, 'Caja Interna Belgrano'] }, { id: 7, default_account_id: false }];
+    return [{ id: 5, name: 'CIB/2026/01200', state: 'posted' }];
+  };
+  assert.deepEqual(await findAccountIdsByCode(['5.3.1.01.120'], read), { '5.3.1.01.120': 185 });
+  assert.deepEqual(calls[0][2], [['code', 'in', ['5.3.1.01.120']], ['deprecated', '=', false]]);
+  assert.deepEqual(await journalDefaultAccountIds([66, 7], read), { 66: 900 });
+  assert.deepEqual(await findEntryByRef('POS caja S1 · gasto:g1', read), { id: 5, name: 'CIB/2026/01200', state: 'posted' });
+  assert.deepEqual(calls[2][2], [['ref', '=', 'POS caja S1 · gasto:g1'], ['move_type', '=', 'entry'], ['state', '!=', 'cancel']]);
+});
+
+test('createPostedEntry: asiento manual en el diario, publicado', async () => {
+  const writes = [];
+  const write = async (model, method, args) => { writes.push([model, method, args]); return method === 'create' ? 77 : true; };
+  const read = async () => [{ id: 77, name: 'CIB/2026/01201', state: 'posted' }];
+  const res = await createPostedEntry({ journalId: 66, date: '2026-12-02', ref: 'POS caja S1 · gasto:g1', lines: [
+    { accountId: 185, name: 'Gasto Librería', debit: 5, credit: 0 }, { accountId: 900, name: 'Gasto Librería', debit: 0, credit: 5 },
+  ] }, { write, read, auth: async () => {} });
+  assert.deepEqual(writes, [
+    ['account.move', 'create', [{ move_type: 'entry', journal_id: 66, date: '2026-12-02', ref: 'POS caja S1 · gasto:g1', line_ids: [
+      [0, 0, { account_id: 185, name: 'Gasto Librería', debit: 5, credit: 0 }], [0, 0, { account_id: 900, name: 'Gasto Librería', debit: 0, credit: 5 }],
+    ] }]],
+    ['account.move', 'action_post', [[77]]],
+  ]);
+  assert.deepEqual(res, { id: 77, name: 'CIB/2026/01201', state: 'posted' });
+});

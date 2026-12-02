@@ -376,3 +376,37 @@ export async function listOdooOptions() {
   ]);
   return { warehouses, locations, teams, journals, pricelists, pickingTypes, tags, paymentJournals };
 }
+
+// Cierre de caja (cobros etapa 2): asientos manuales en el diario de la caja.
+export async function findAccountIdsByCode(codes, read = callKwReadWithRetry) {
+  const rows = await read('account.account', 'search_read', [[['code', 'in', codes], ['deprecated', '=', false]]], { fields: ['code'] });
+  return Object.fromEntries(rows.map((r) => [r.code, r.id]));
+}
+
+export async function journalDefaultAccountIds(journalIds, read = callKwReadWithRetry) {
+  const rows = await read('account.journal', 'read', [journalIds], { fields: ['default_account_id'] });
+  return Object.fromEntries(rows.filter((r) => r.default_account_id).map((r) => [r.id, r.default_account_id[0]]));
+}
+
+export async function findEntryByRef(ref, read = callKwReadWithRetry) {
+  const [found] = await read('account.move', 'search_read', [[['ref', '=', ref], ['move_type', '=', 'entry'], ['state', '!=', 'cancel']]], { fields: ['name', 'state'], limit: 1 });
+  return found ? { id: found.id, name: found.name, state: found.state } : null;
+}
+
+export async function postEntry(moveId, { write = callKw, read = callKwReadWithRetry, auth = ensureAuth } = {}) {
+  await auth();
+  await write('account.move', 'action_post', [[moveId]]);
+  const [m] = await read('account.move', 'read', [[moveId]], { fields: ['name', 'state'] });
+  return { id: moveId, name: m.name, state: m.state };
+}
+
+export async function createPostedEntry({ journalId, date, ref, lines }, io = {}) {
+  const { write = callKw, auth = ensureAuth } = io;
+  await auth();
+  const created = await write('account.move', 'create', [{
+    move_type: 'entry', journal_id: journalId, date, ref,
+    line_ids: lines.map((l) => [0, 0, { account_id: l.accountId, name: l.name, debit: l.debit, credit: l.credit }]),
+  }]);
+  const moveId = Array.isArray(created) ? created[0] : created;
+  return postEntry(moveId, { ...io, write, auth });
+}
