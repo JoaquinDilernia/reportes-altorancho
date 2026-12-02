@@ -6,7 +6,7 @@
 // factura) no deshace la venta: queda un aviso para resolverlo.
 import {
   getLocale, getLocales, getSettings, getPaymentMethodsById, originLocationId, resolveOdooPaymentName, paymentJournalId,
-  internalInvoiceJournalIdOf,
+  internalInvoiceJournalIdOf, isInternalJournal,
 } from './posConfig.mjs';
 import { principalPayment, isDirectorio, round2 } from './posPricing.mjs';
 import { shouldAutoRetry, isConfirming, CONFIRMING_MESSAGE, webTransferItems } from './posLines.mjs';
@@ -17,7 +17,7 @@ import { withOrderLock } from './feriaDelivery.mjs';
 import { getDb } from './firestore.mjs';
 import { confirmReturnOrder, defaultReturnDeps, applyCreditNotesStep } from './posReturnsConfirm.mjs';
 import { listCustomerCredits } from './posCredits.mjs';
-import { paymentsOf } from './posCash.mjs';
+import { paymentsOf, addSessionMovementOnce } from './posCash.mjs';
 import { todayArg } from './posReturnsOdoo.mjs';
 
 const RETRY_EVERY_MS = 3 * 60 * 1000;
@@ -115,7 +115,7 @@ function defaultDeps() {
     clearPostConfirmPending: orders.clearPostConfirmPending,
     invoice: (order, locale, options) => invoicePosOrder(order, locale, undefined, options),
     readInvoiceResidual: odoo.readInvoiceResidual, registerInvoicePayment: odoo.registerInvoicePayment,
-    findDirectPaymentMethodLineId: odoo.findDirectPaymentMethodLineId,
+    findDirectPaymentMethodLineId: odoo.findDirectPaymentMethodLineId, addSessionMovementOnce,
     saveOdooPayments: orders.saveOdooPayments,
     claimOrderForConfirm: orders.claimOrderForConfirm, markOrderError: orders.markOrderError, loadCtx,
   };
@@ -372,6 +372,26 @@ export async function runPostConfirmSteps(order, user, ctx, deps = defaultDeps()
       }
     }
   }
+  // 7b. Cambio de una compra sin factura que se factura: la plata de la compra
+  // original está en la caja sin factura y ahora respalda una venta facturada.
+  if (invoiceId && deps.addSessionMovementOnce && order.cashSessionId) {
+    const amount = cambioTransferAmount(order, ctx);
+    if (amount > 0) {
+      try {
+        await deps.addSessionMovementOnce(order.cashSessionId, {
+          id: `cambio-${order.id}`, type: 'traspaso', direction: 'a_fiscal', amount,
+          concept: `Cambio ${order.number}: compra sin factura pasada a factura`, at: new Date(), by: user,
+        });
+      } catch (err) {
+        warnings.push(`No se pudo registrar el movimiento de caja sin factura a con factura (${err.message}): cargalo a mano en la caja`);
+        try {
+          await deps.setOrderWarning(order.id, warnings.join(' · '));
+        } catch (e) {
+          console.error('[pos] no se pudo guardar el aviso del movimiento entre cajas:', e.message);
+        }
+      }
+    }
+  }
   // 8. Cobro registrado en la factura (queda paga). Después de las NC: lo
   // abierto ya es solo lo que se cobró.
   if (invoiceId && deps.registerInvoicePayment) {
@@ -385,6 +405,19 @@ export async function runPostConfirmSteps(order, user, ctx, deps = defaultDeps()
     }
   }
   await deps.clearPostConfirmPending(order.id);
+}
+
+// Cambio que se confirma con factura y devuelve algo comprado sin factura: lo
+// que vuelve de compras sin factura, hasta lo que se aplica a la factura nueva
+// (total = lo que vuelve + el neto). Aprobado por administración el 02/12. Puro.
+export function cambioTransferAmount(order, { locales, settings }) {
+  if (!order.wantsInvoice || isInternal(order)) return 0;
+  const internalValue = round2((order.returnLines ?? [])
+    .filter((l) => l.invoiceId && isInternalJournal(l.invoiceJournalId, locales, settings))
+    .reduce((s, l) => s + l.qty * l.unitValue, 0));
+  if (internalValue <= 0) return 0;
+  const invoiceTotal = round2((order.totals?.returnValue ?? 0) + (order.totals?.net ?? 0));
+  return round2(Math.max(0, Math.min(internalValue, invoiceTotal)));
 }
 
 // Cobros a registrar en la factura: uno por medio real (el saldo a favor ya
