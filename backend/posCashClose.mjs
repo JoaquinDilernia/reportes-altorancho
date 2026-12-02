@@ -27,7 +27,10 @@ export function planCashClose(session, orders, { locale, settings, decisions = {
   const { expenseCategories, withdrawalJournalIds, lossAccountCode, gainAccountCode, sweepBoxes = [] } = settings.cashClose;
   // La caja que elige administración para un gasto o retiro sin caja cuenta para el saldo de cada caja.
   const movements = (session.movements ?? []).map((m) => (decisions.boxes?.[m.id] ? { ...m, box: decisions.boxes[m.id] } : m));
-  const summary = computeCashSummary(orders, { openingCash: session.openingCash ?? 0, countedCash: session.countedCash ?? null, movements });
+  const summary = computeCashSummary(orders, {
+    openingCash: session.openingCash ?? 0, openingByBox: session.openingByBox ?? null,
+    countedCash: session.countedCash ?? null, countedByBox: session.countedByBox ?? null, sentByBox: session.sentByBox ?? null, movements,
+  });
   const journalOf = { fiscal: locale?.cashJournalId ?? null, internal: locale?.internalCashJournalId ?? null };
   const date = argDay(session.closedAt);
   const errors = [];
@@ -87,7 +90,28 @@ export function planCashClose(session, orders, { locale, settings, decisions = {
     if (back > 0) manual.push(`Reintegro en efectivo de ${o.number}: ${pesos(back)}`);
   }
 
-  // Diferencia del cierre: faltante siempre; sobrante solo si administración lo confirma.
+  // Cierre por caja (cada caja contada por separado): la diferencia va en su
+  // caja y lo que el cajero manda a administración, a la central de esa caja
+  // (sin factura → Caja Interna central, con factura → Caja Mayorista Pesos).
+  // Lo que queda es el fondo del día siguiente: no se mueve.
+  if (session.countedByBox) {
+    let surplus = 0;
+    for (const box of CASH_BOXES) {
+      const { difference } = summary.byBox[box];
+      if (difference < 0) add(`diferencia:${box}`, box, `Faltante de la ${BOX_TEXT[box].toLowerCase()}`, -difference, { code: lossAccountCode }, { journalId: journalOf[box] });
+      else if (difference > 0 && decisions.registerSurplus) add(`diferencia:${box}`, box, `Sobrante de la ${BOX_TEXT[box].toLowerCase()}`, difference, { journalId: journalOf[box] }, { code: gainAccountCode });
+      else if (difference > 0) surplus = round2(surplus + difference);
+    }
+    for (const box of CASH_BOXES) {
+      const { sent } = summary.byBox[box];
+      if (sent > 0) add(`envio:${box}`, box, `Envío a administración: ${BOX_TEXT[box].toLowerCase()} a ${WITHDRAWAL_TEXT[box]}`, sent, { journalId: withdrawalJournalIds[box] }, { journalId: journalOf[box] });
+    }
+    for (const box of missingJournal) errors.push(`El local no tiene la ${BOX_TEXT[box].toLowerCase()} configurada (Admin → Locales)`);
+    return { summary, entries: errors.length ? [] : entries, errors, manual, surplus };
+  }
+
+  // Cajas cerradas con un solo conteo (antes del 02/12): diferencia en la caja
+  // que elige administración y cierre de la caja sin factura a la central.
   const diff = summary.difference ?? 0;
   let surplus = 0;
   if (diff > 0 && !decisions.registerSurplus) surplus = diff;
