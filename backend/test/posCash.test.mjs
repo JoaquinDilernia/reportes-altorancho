@@ -1,7 +1,7 @@
 // test/posCash.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeCashSummary, paymentsOf, buildPosCashMovement, appendMovementOnce } from '../posCash.mjs';
+import { computeCashSummary, paymentsOf, buildPosCashMovement, appendMovementOnce, cleanBoxAmounts, carryOverOf } from '../posCash.mjs';
 
 const order = (payments, total, over = {}) => ({ status: 'confirmado', payments, totals: { total }, ...over });
 
@@ -145,4 +145,39 @@ test('buildPosCashMovement: con lista de gastos, el tipo es obligatorio y el det
   assert.equal(buildPosCashMovement({ type: 'gasto', amount: 100, box: 'internal', category: 'otro', concept: 'Comida' }, meta).concept, 'Comida');
   // Retiro: no lleva tipo.
   assert.equal(buildPosCashMovement({ type: 'retiro', amount: 100, box: 'fiscal' }, meta).category, undefined);
+});
+
+const cashSale = (amount, invoiceMode) => ({ status: 'confirmado', invoiceMode, payments: [{ methodId: 'efectivo' }], totals: { total: amount, collect: amount } });
+
+test('computeCashSummary: cada caja con su fondo, lo esperado, lo contado, la diferencia, lo que se manda y lo que queda', () => {
+  const s = computeCashSummary([cashSale(1000, 'fiscal'), cashSale(500, 'internal')], {
+    openingCash: 300, openingByBox: { fiscal: 200, internal: 100 },
+    countedCash: 1780, countedByBox: { fiscal: 1150, internal: 630 }, sentByBox: { fiscal: 1000, internal: 600 },
+    movements: [{ id: 'g', type: 'gasto', amount: 50, box: 'fiscal' }],
+  });
+  assert.deepEqual(s.byBox, {
+    fiscal: { opening: 200, expected: 1150, counted: 1150, difference: 0, sent: 1000, remaining: 150 },
+    internal: { opening: 100, expected: 600, counted: 630, difference: 30, sent: 600, remaining: 30 },
+  });
+  assert.equal(s.difference, 30);
+});
+
+test('computeCashSummary: caja abierta o vieja (un solo fondo y un solo conteo) → fondo en la caja con factura, sin conteo por caja', () => {
+  const s = computeCashSummary([cashSale(100, 'internal')], { openingCash: 50, movements: [] });
+  assert.deepEqual(s.byBox.fiscal, { opening: 50, expected: 50, counted: null, difference: null, sent: null, remaining: null });
+  assert.deepEqual(s.byBox.internal, { opening: 0, expected: 100, counted: null, difference: null, sent: null, remaining: null });
+});
+
+test('cleanBoxAmounts: un monto por caja, no negativo; lo enviado no puede superar lo contado', () => {
+  assert.deepEqual(cleanBoxAmounts({ fiscal: 1000, internal: '0' }, 'Contado'), { fiscal: 1000, internal: 0 });
+  assert.throws(() => cleanBoxAmounts({ fiscal: 10 }, 'Contado'), /Contado.*caja sin factura/);
+  assert.throws(() => cleanBoxAmounts({ fiscal: -1, internal: 0 }, 'Contado'), /Contado.*caja con factura/);
+  assert.throws(() => cleanBoxAmounts({ fiscal: 20, internal: 0 }, 'Enviado', { fiscal: 10, internal: 0 }), /más de lo que contaste en la caja con factura/);
+});
+
+test('carryOverOf: el fondo de cada caja es lo que quedó en el último cierre (contado − enviado)', () => {
+  assert.deepEqual(carryOverOf({ status: 'cerrada', countedByBox: { fiscal: 1150, internal: 630 }, sentByBox: { fiscal: 1000, internal: 600 } }), { fiscal: 150, internal: 30 });
+  // Cierre viejo (un solo conteo) o sin cierre: no hay fondo automático.
+  assert.equal(carryOverOf({ status: 'cerrada', countedCash: 500 }), null);
+  assert.equal(carryOverOf(null), null);
 });

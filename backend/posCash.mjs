@@ -34,7 +34,7 @@ export function paymentsOf(order) {
   return payments.map((p) => withOperation({ methodId: p.methodId, detailId: p.detailId ?? null, amount: p.amount }, p));
 }
 
-export function computeCashSummary(orders, { openingCash, countedCash = null, movements = [] }) {
+export function computeCashSummary(orders, { openingCash, openingByBox = null, countedCash = null, countedByBox = null, sentByBox = null, movements = [] }) {
   const sold = orders.filter((o) => o.status === 'confirmado');
   const byMethod = {};
   const byDetail = {};
@@ -76,6 +76,19 @@ export function computeCashSummary(orders, { openingCash, countedCash = null, mo
     internal: round2(cashByBox.internal + toInternal - toFiscal - outOf('internal')),
     toInternal, toFiscal, unassigned: outOf(null),
   };
+  // Cada caja por separado: fondo, lo que tiene que haber, lo contado, la
+  // diferencia, lo que se manda a administración y lo que queda (fondo de
+  // mañana). Cajas viejas con un solo fondo: el fondo cuenta en la con factura.
+  const byBox = Object.fromEntries(CASH_BOXES.map((box) => {
+    const opening = round2(openingByBox?.[box] ?? (box === 'fiscal' ? openingCash ?? 0 : 0));
+    const expected = round2(opening + boxes[box]);
+    const counted = countedByBox?.[box] ?? null;
+    const sent = counted == null ? null : sentByBox?.[box] ?? 0;
+    return [box, {
+      opening, expected, counted, difference: counted == null ? null : round2(counted - expected),
+      sent, remaining: counted == null ? null : round2(counted - sent),
+    }];
+  }));
   const total = round2(Object.values(byMethod).reduce((s, v) => s + v, 0));
   const refundsTotal = round2(Object.values(refundsByMethod).reduce((s, v) => s + v, 0));
   const expectedCash = round2(openingCash + (byMethod[CASH_METHOD_ID] ?? 0) - (refundsByMethod[CASH_METHOD_ID] ?? 0) - expenses - withdrawals);
@@ -84,7 +97,7 @@ export function computeCashSummary(orders, { openingCash, countedCash = null, mo
     returns: sold.filter((o) => o.kind === 'devolucion' || o.kind === 'cambio').length,
     annulled: orders.filter((o) => o.status === 'anulado' && o.odooOrderId).length,
     byMethod, byDetail, total, refundsByMethod, refundsTotal, creditsIssued, creditsUsed,
-    openingCash, expenses, withdrawals, usd, expectedCash, boxes,
+    openingCash, expenses, withdrawals, usd, expectedCash, boxes, byBox,
     countedCash, difference: countedCash == null ? null : round2(countedCash - expectedCash),
   };
 }
@@ -136,26 +149,63 @@ export async function getCurrentCash(localId) {
   const lastClosed = (await listCashSessions(localId, 5)).find((s) => s.status === 'cerrada') ?? null;
   if (!id) return { session: null, summary: null, lastClosed };
   const session = withId(await db.collection(SESSIONS).doc(id).get());
-  const summary = computeCashSummary(await sessionOrders(id), { openingCash: session.openingCash, movements: session.movements });
+  const summary = computeCashSummary(await sessionOrders(id), { openingCash: session.openingCash, openingByBox: session.openingByBox ?? null, movements: session.movements });
   return { session, summary, lastClosed };
 }
 
-export async function openCashSession({ localId, openingCash, user }) {
-  const amount = parseAmount(openingCash);
+const BOX_NAMES = { fiscal: 'caja con factura', internal: 'caja sin factura' };
+
+// Un monto por caja (con y sin factura), no negativo. `max`: tope por caja
+// (lo enviado a administración no puede superar lo contado). Puro.
+export function cleanBoxAmounts(input, what, max = null) {
+  return Object.fromEntries(CASH_BOXES.map((box) => {
+    let value;
+    try {
+      value = parseAmount(input?.[box]);
+    } catch {
+      throw new Error(`${what}: monto inválido en la ${BOX_NAMES[box]}`);
+    }
+    if (max && value > max[box]) throw new Error(`No podés mandar más de lo que contaste en la ${BOX_NAMES[box]}`);
+    return [box, value];
+  }));
+}
+const sumBoxes = (byBox) => round2(CASH_BOXES.reduce((s, box) => s + byBox[box], 0));
+
+// Fondo automático: lo que quedó en cada caja en el último cierre por caja
+// (contado − enviado a administración). null si no hay. Puro.
+export function carryOverOf(lastClosed) {
+  if (!lastClosed?.countedByBox) return null;
+  return Object.fromEntries(CASH_BOXES.map((box) => [box, round2((lastClosed.countedByBox[box] ?? 0) - (lastClosed.sentByBox?.[box] ?? 0))]));
+}
+
+export async function openCashSession({ localId, openingCash = null, openingByBox = null, user }) {
+  // Fondo por caja (con y sin factura); el total sigue en openingCash. Sin
+  // fondo escrito: lo que quedó en el último cierre de cada caja.
+  let byBox = openingByBox ? cleanBoxAmounts(openingByBox, 'Fondo') : null;
+  if (!byBox && openingCash == null) {
+    byBox = carryOverOf((await listCashSessions(localId, 5)).find((s) => s.status === 'cerrada'));
+    if (!byBox) throw new Error('Escribí el fondo de cada caja');
+  }
+  const amount = byBox ? sumBoxes(byBox) : parseAmount(openingCash);
   const db = getDb();
   return db.runTransaction(async (tx) => {
     const pointer = await tx.get(cashPointerRef(db, localId));
     if (pointer.data()?.openSessionId) throw new Error('Ya hay una caja abierta en este local: cerrala antes de abrir otra');
     const ref = db.collection(SESSIONS).doc();
-    const session = { localId, status: 'abierta', openingCash: amount, openedAt: new Date(), openedBy: user, movements: [], notes: '' };
+    const session = { localId, status: 'abierta', openingCash: amount, ...(byBox ? { openingByBox: byBox } : {}), openedAt: new Date(), openedBy: user, movements: [], notes: '' };
     tx.set(ref, session);
     tx.set(cashPointerRef(db, localId), { openSessionId: ref.id, updatedAt: new Date() });
     return { id: ref.id, ...session };
   });
 }
 
-export async function closeCashSession({ localId, countedCash, notes, user }) {
-  const counted = parseAmount(countedCash);
+export async function closeCashSession({ localId, countedCash, countedByBox = null, sentByBox = null, notes, user }) {
+  // Cada caja se cuenta por separado y el cajero dice cuánto manda a
+  // administración de cada una (no siempre todo); lo que queda es el fondo.
+  const countedBoxes = countedByBox ? cleanBoxAmounts(countedByBox, 'Contado') : null;
+  const sentBoxes = countedBoxes ? cleanBoxAmounts(sentByBox ?? {}, 'Enviado a administración', countedBoxes) : null;
+  const counted = countedBoxes ? sumBoxes(countedBoxes) : parseAmount(countedCash);
+  const byBox = countedBoxes ? { countedByBox: countedBoxes, sentByBox: sentBoxes } : {};
   const db = getDb();
   return db.runTransaction(async (tx) => {
     const id = (await tx.get(cashPointerRef(db, localId))).data()?.openSessionId;
@@ -164,8 +214,8 @@ export async function closeCashSession({ localId, countedCash, notes, user }) {
     const session = withId(await tx.get(ref));
     const orders = await sessionOrders(id, tx);
     if (orders.some((o) => isConfirming(o))) throw new Error('Hay una venta confirmándose: esperá unos segundos y volvé a cerrar');
-    const summary = computeCashSummary(orders, { openingCash: session.openingCash, countedCash: counted, movements: session.movements });
-    const closed = { status: 'cerrada', closedAt: new Date(), closedBy: user, countedCash: counted, notes: cleanNotes(notes ?? session.notes), summary };
+    const summary = computeCashSummary(orders, { openingCash: session.openingCash, openingByBox: session.openingByBox ?? null, countedCash: counted, ...byBox, movements: session.movements });
+    const closed = { status: 'cerrada', closedAt: new Date(), closedBy: user, countedCash: counted, ...byBox, notes: cleanNotes(notes ?? session.notes), summary };
     tx.update(ref, closed);
     tx.set(cashPointerRef(db, localId), { openSessionId: null, updatedAt: new Date() });
     return { ...session, ...closed };

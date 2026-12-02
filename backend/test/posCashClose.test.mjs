@@ -265,3 +265,29 @@ test('planCashClose: el cierre a Caja Interna descuenta el faltante de esa caja 
   // La caja con factura no se cierra sola (configurable).
   assert.equal(plan(session({ countedCash: 50 }), [sale(50, 'fiscal')]).entries.length, 0);
 });
+
+test('planCashClose: cierre por caja → diferencia en su caja y envío a administración de lo que se manda (no todo)', () => {
+  // Con factura: fondo 0 + 1000 vendidos; contado 990 (faltan 10); mandan 900. Sin factura: 500; contado 500; mandan 450.
+  const s = session({
+    openingCash: 0, openingByBox: { fiscal: 0, internal: 0 },
+    countedCash: 1490, countedByBox: { fiscal: 990, internal: 500 }, sentByBox: { fiscal: 900, internal: 450 },
+  });
+  const p = plan(s, [sale(1000, 'fiscal'), sale(500)]);
+  assert.deepEqual(p.errors, []);
+  assert.deepEqual(p.entries.map(brief), [
+    ['diferencia:fiscal', 67, { code: '999000000001' }, { journalId: 67 }, 10],
+    ['envio:fiscal', 67, { journalId: 44 }, { journalId: 67 }, 900],
+    ['envio:internal', 66, { journalId: 52 }, { journalId: 66 }, 450],
+  ]);
+  assert.match(p.entries[2].label, /Envío a administración/);
+});
+
+test('planCashClose: cierre por caja con sobrante → solo con confirmación; sin enviar nada no hay envío', () => {
+  const s = session({ countedCash: 520, countedByBox: { fiscal: 0, internal: 520 }, sentByBox: { fiscal: 0, internal: 0 } });
+  const p = plan(s, [sale(500)]);
+  assert.deepEqual(p.entries, []);
+  assert.equal(p.surplus, 20);
+  assert.deepEqual(plan(s, [sale(500)], { registerSurplus: true }).entries.map(brief), [
+    ['diferencia:internal', 66, { journalId: 66 }, { code: '999000000002' }, 20],
+  ]);
+});

@@ -348,8 +348,8 @@ const cashLocal = (req) => {
   return localId;
 };
 router.get('/cash/current', ...cajas, handle((req) => cash.getCurrentCash(cashLocal(req))));
-router.post('/cash/open', ...cajas, handle((req) => cash.openCashSession({ localId: cashLocal(req), openingCash: req.body?.openingCash, user: req.posUser.name })));
-router.post('/cash/close', ...cajas, handle((req) => cash.closeCashSession({ localId: cashLocal(req), countedCash: req.body?.countedCash, notes: req.body?.notes, user: req.posUser.name })));
+router.post('/cash/open', ...cajas, handle((req) => cash.openCashSession({ localId: cashLocal(req), openingCash: req.body?.openingCash, openingByBox: req.body?.openingByBox ?? null, user: req.posUser.name })));
+router.post('/cash/close', ...cajas, handle((req) => cash.closeCashSession({ localId: cashLocal(req), countedCash: req.body?.countedCash, countedByBox: req.body?.countedByBox ?? null, sentByBox: req.body?.sentByBox ?? null, notes: req.body?.notes, user: req.posUser.name })));
 router.post('/cash/movements', ...cajas, handle((req) => cash.addCashMovement(cashLocal(req), req.body ?? {}, req.posUser.name)));
 router.post('/cash/movements/:movementId/void', ...cajas, handle((req) => cash.voidOpenCashMovement(cashLocal(req), req.params.movementId, req.posUser.name)));
 router.patch('/cash/notes', ...cajas, handle((req) => cash.updateCashNotes(cashLocal(req), req.body?.notes)));
