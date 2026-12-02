@@ -628,3 +628,27 @@ test('payInvoiceStep: Mercado Pago no es caja: sin línea directa no avisa', asy
   assert.deepEqual(await payInvoiceStep(order, 400, payCtx(), deps), []);
   assert.equal(calls[0].journalId, 35);
 });
+
+test('planInvoicePayments: lleva el n° de operación de cada pago', () => {
+  const order = { totals: { total: 1000 }, payments: [{ methodId: 'credito', detailId: '3', amount: null, operationNumber: '188985161099' }] };
+  assert.equal(planInvoicePayments(order, payCtx().methodsById, DEFAULT_LOCALES[1])[0].operationNumber, '188985161099');
+});
+
+test('payInvoiceStep: pago dividido → efectivo directo a la caja sin op; crédito a MP con su n° en el memo', async () => {
+  const { calls, deps } = directDeps(async (j) => (j === 54 ? 140 : null));
+  const order = { ...cashOrder(), number: 'LL-0021', payments: [
+    { methodId: 'efectivo', amount: 400 }, { methodId: 'credito', detailId: '3', amount: 600, operationNumber: '188985161099' },
+  ] };
+  assert.deepEqual(await payInvoiceStep(order, 400, payCtx(), deps), []);
+  assert.deepEqual(calls.map((c) => [c.journalId, c.paymentMethodLineId ?? null, c.amount, c.memo]), [
+    [54, 140, 400, 'LL-0021 · Efectivo'],
+    [35, null, 600, 'LL-0021 · Tarjeta crédito · op 188985161099'],
+  ]);
+});
+
+test('payInvoiceStep: reintento con un pago con n° ya registrado → no repite', async () => {
+  const { calls, deps } = directDeps(async () => null);
+  const order = { ...cashOrder(), payments: [{ methodId: 'debito', amount: null, operationNumber: '77' }], odooPayments: { 'debito:': { amount: 1000 } } };
+  assert.deepEqual(await payInvoiceStep(order, 400, payCtx(), deps), []);
+  assert.equal(calls.length, 0);
+});

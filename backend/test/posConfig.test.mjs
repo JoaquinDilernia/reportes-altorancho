@@ -245,3 +245,14 @@ test('saveSettings con webReturns parcial: mezcla un nivel sobre lo guardado y l
   await assert.rejects(saveSettings({ ...panelSettings, webReturns: null }, db), /Cambios web: configuración inválida/);
   assert.deepEqual((await storedOf(db)).webReturns.holidays, ['2026-12-25'], 'si no valida no se guarda');
 });
+
+test('validatePaymentMethod: pedido de n° de operación: required, optional o nada', () => {
+  const m = { id: 'transferencia', label: 'Transferencia', discountPct: 0, odooName: 'Transferencia', details: [] };
+  assert.deepEqual(validatePaymentMethod({ ...m, operation: 'quizas' }), ['Pedido de n° de operación inválido']);
+  for (const operation of ['required', 'optional', null, undefined]) assert.deepEqual(validatePaymentMethod({ ...m, operation }), []);
+});
+
+test('DEFAULT_PAYMENT_METHODS: transferencia pide n° de operación; tarjetas opcional; efectivo y GoCuotas no', () => {
+  const op = Object.fromEntries(DEFAULT_PAYMENT_METHODS.map((m) => [m.id, m.operation ?? null]));
+  assert.deepEqual(op, { efectivo: null, transferencia: 'required', debito: 'optional', credito: 'optional', gocuotas: null });
+});

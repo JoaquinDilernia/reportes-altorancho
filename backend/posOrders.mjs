@@ -74,18 +74,34 @@ export function validateCustomer(c, { wantsInvoice }) {
 export function validatePayments(payments, methodsById) {
   if (!Array.isArray(payments) || !payments.length) throw new Error('Cargá al menos un medio de pago');
   const seen = new Set();
-  return payments.map(({ methodId, detailId = null, amount = null }) => {
+  return payments.map(({ methodId, detailId = null, amount = null, operationNumber = null }) => {
     const method = methodsById.get(methodId);
     if (!method || method.active === false) throw new Error(`Medio de pago inválido: ${methodId}`);
     resolveOdooPaymentName(method, detailId); // tira si falta el detalle (cuotas)
     const key = `${methodId}:${detailId ?? ''}`;
     if (seen.has(key)) throw new Error(`${method.label} está repetido: sumá los montos en uno solo`);
     seen.add(key);
-    if (payments.length === 1) return { methodId, detailId, amount: null };
+    const op = operationNumberFor(method, operationNumber);
+    const withOp = (p) => (op ? { ...p, operationNumber: op } : p);
+    if (payments.length === 1) return withOp({ methodId, detailId, amount: null });
     const n = typeof amount === 'string' && amount.trim() !== '' ? Number(amount) : amount;
     if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) throw new Error(`Monto inválido para ${method.label}`);
-    return { methodId, detailId, amount: round2(n) };
+    return withOp({ methodId, detailId, amount: round2(n) });
   });
+}
+
+// N° de operación de Mercado Pago (ticket del posnet o comprobante de la
+// transferencia): solo dígitos. El medio dice si se pide (`operation`).
+const MAX_OPERATION_DIGITS = 20;
+function operationNumberFor(method, raw) {
+  if (!method.operation) return null;
+  const digits = String(raw ?? '').replace(/\D/g, '');
+  if (!digits) {
+    if (method.operation === 'required') throw new Error(`Falta el n° de operación de ${method.label}`);
+    return null;
+  }
+  if (digits.length > MAX_OPERATION_DIGITS) throw new Error(`N° de operación inválido para ${method.label}`);
+  return digits;
 }
 
 export function assertPaymentsMatchTotal(payments, total) {

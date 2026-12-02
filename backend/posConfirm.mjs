@@ -396,6 +396,7 @@ export function planInvoicePayments(order, methodsById, locale) {
       key: `${p.methodId}:${p.detailId ?? ''}`, label: method?.label ?? p.methodId,
       // Venta interna: todo a la Caja Interna del local.
       journalId: isInternal(order) ? locale?.internalCashJournalId ?? null : paymentJournalId(method, locale), amount: round2(p.amount),
+      ...(p.operationNumber ? { operationNumber: p.operationNumber } : {}),
     };
   });
 }
@@ -403,6 +404,10 @@ export function planInvoicePayments(order, methodsById, locale) {
 // Registra los cobros que falten (`odooPayments` del pedido: un reintento no
 // los repite). Nunca pasa de lo abierto de la factura; el último cubre una
 // diferencia de redondeo de hasta $ 1. Nunca tira: devuelve avisos.
+// Memo del pago en Odoo: venta, medio y, si hay, n° de operación de Mercado
+// Pago (para encontrarlo contra la línea "Cobro <n°>" del extracto).
+const paymentMemo = (order, p) => `${order.number} · ${p.label}${p.operationNumber ? ` · op ${p.operationNumber}` : ''}`;
+
 // Cobro directo a la caja (sin Recibos pendientes). Si una caja del local no lo
 // tiene configurado en Odoo, o no se pudo leer, el cobro se registra como antes
 // y se avisa. Nunca tira.
@@ -435,7 +440,7 @@ export async function payInvoiceStep(order, invoiceId, ctx, deps) {
       const last = i === plan.length - 1;
       const amount = last && Math.abs(residual - p.amount) <= 1 ? residual : Math.min(p.amount, residual);
       const paymentMethodLineId = await directLineFor(p, ctx.locale, deps, warnings);
-      await deps.registerInvoicePayment(invoiceId, { journalId: p.journalId, amount, date: todayArg(), memo: `${order.number} · ${p.label}`, paymentMethodLineId });
+      await deps.registerInvoicePayment(invoiceId, { journalId: p.journalId, amount, date: todayArg(), memo: paymentMemo(order, p), paymentMethodLineId });
       done[p.key] = { journalId: p.journalId, amount };
       await deps.saveOdooPayments(order.id, done);
       residual = round2(residual - amount);

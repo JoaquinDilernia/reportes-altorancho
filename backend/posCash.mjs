@@ -18,13 +18,16 @@ export const TRANSFER_DIRECTIONS = {
   a_fiscal: 'De caja sin factura a caja con factura',
 };
 
+// El n° de operación (Mercado Pago) viaja solo si se cargó.
+const withOperation = (payment, source) => (source.operationNumber ? { ...payment, operationNumber: source.operationNumber } : payment);
+
 export function paymentsOf(order) {
   const payments = order.payments ?? [];
   if (!payments.length) return [];
   if (payments.length === 1 || payments.every((p) => p.amount == null)) {
-    return [{ methodId: payments[0].methodId, detailId: payments[0].detailId ?? null, amount: collectOf(order.totals) }];
+    return [withOperation({ methodId: payments[0].methodId, detailId: payments[0].detailId ?? null, amount: collectOf(order.totals) }, payments[0])];
   }
-  return payments.map((p) => ({ methodId: p.methodId, detailId: p.detailId ?? null, amount: p.amount }));
+  return payments.map((p) => withOperation({ methodId: p.methodId, detailId: p.detailId ?? null, amount: p.amount }, p));
 }
 
 export function computeCashSummary(orders, { openingCash, countedCash = null, movements = [] }) {
