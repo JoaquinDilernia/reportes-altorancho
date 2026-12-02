@@ -230,3 +230,13 @@ test('planCashClose: cada asiento dice en palabras el diario y las cuentas (para
     ['Caja Interna Belgrano (sin factura)', 'Pérdida por diferencia de efectivo (999000000001)', 'Caja Interna Belgrano (sin factura)'],
   ]);
 });
+
+test('previewCashClose: no escribe nada y trae los tipos de gasto que tienen cuenta', async () => {
+  const db = createFakeFirestore();
+  await seed(db);
+  const { previewCashClose } = await import('../posCashClose.mjs');
+  const p = await previewCashClose('S1', {}, { db, ...ctxFor() });
+  assert.deepEqual(p.expenseCategories.map((c) => c.id), ['libreria', 'almacen', 'mantenimiento']);
+  assert.equal(p.entries.length, 1);
+  assert.equal((await db.collection('pos_cash_sessions').doc('S1').get()).data().approval, undefined);
+});

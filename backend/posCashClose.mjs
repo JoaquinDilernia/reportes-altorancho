@@ -160,13 +160,15 @@ async function loadSessionPlan(sessionId, decisions, { db, loadContext }) {
   const session = { id: snap.id, ...snap.data() };
   const orders = (await db.collection(ORDERS).where('cashSessionId', '==', sessionId).get()).docs.map((d) => ({ id: d.id, ...d.data() }));
   const { locale, settings } = await loadContext(session.localId);
-  return { ref, session, plan: planCashClose(session, orders, { locale, settings, decisions }) };
+  return { ref, session, settings, plan: planCashClose(session, orders, { locale, settings, decisions }) };
 }
 
-// Lo que se mandaría a Odoo con estas decisiones (sin escribir nada).
+// Lo que se mandaría a Odoo con estas decisiones (sin escribir nada), con los
+// tipos de gasto que administración puede elegir (los que tienen cuenta).
 export async function previewCashClose(sessionId, decisions, opts = {}) {
-  const { session, plan } = await loadSessionPlan(sessionId, cleanDecisions(decisions), withDefaults(opts));
-  return { sessionId, status: session.status, approval: session.approval ?? null, ...plan };
+  const { session, settings, plan } = await loadSessionPlan(sessionId, cleanDecisions(decisions), withDefaults(opts));
+  const expenseCategories = settings.cashClose.expenseCategories.filter((c) => c.accountCode).map(({ id, label }) => ({ id, label }));
+  return { sessionId, status: session.status, approval: session.approval ?? null, expenseCategories, ...plan };
 }
 
 export async function approveCashSession(sessionId, rawDecisions, user, opts = {}) {
