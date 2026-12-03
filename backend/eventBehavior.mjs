@@ -139,13 +139,15 @@ function itemsSummary(itemRows, byName) {
   const categories = [...cats.values()].filter(c => c.views || c.prevViews).map(withRates).sort((a, b) => b.views - a.views);
   const list = [...items.values()].map(withRates);
   const MIN_VIEWS = 2000;
+  // Long lists: the web panel shows the first 10 and expands with "ver más".
+  const MAX_ITEMS = 50;
   return {
     categories,
-    topViewed: [...list].sort((a, b) => b.views - a.views).slice(0, 15),
+    topViewed: [...list].sort((a, b) => b.views - a.views).slice(0, MAX_ITEMS),
     // Lots of people looked, few bought: the cheapest wins (price, photos,
     // stock, the ad sending people there).
-    lowConversion: list.filter(i => i.views >= MIN_VIEWS).sort((a, b) => a.buyRate - b.buyRate).slice(0, 10),
-    bestConversion: list.filter(i => i.views >= MIN_VIEWS / 2).sort((a, b) => b.buyRate - a.buyRate).slice(0, 10),
+    lowConversion: list.filter(i => i.views >= MIN_VIEWS).sort((a, b) => a.buyRate - b.buyRate).slice(0, MAX_ITEMS),
+    bestConversion: list.filter(i => i.views >= MIN_VIEWS / 2).sort((a, b) => b.buyRate - a.buyRate).slice(0, MAX_ITEMS),
     matchedViewShare: rate(matched, views),
   };
 }

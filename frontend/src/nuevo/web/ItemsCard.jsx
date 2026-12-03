@@ -8,9 +8,14 @@ const VIEWS = [
   ['bestConversion', 'Mejor conversión', 'más de 1.000 vistas y la mejor tasa de compra'],
 ];
 
+const SHOWN = 10;
+
 export default function ItemsCard({ items, onOpenSku }) {
   const [view, setView] = useState('topViewed');
-  const rows = items[view] || [];
+  const [all, setAll] = useState(false);
+  const list = items[view] || [];
+  const rows = all ? list : list.slice(0, SHOWN);
+  const pick = (id) => { setView(id); setAll(false); };
   const hint = VIEWS.find(v => v[0] === view)[2];
   return (
     <section className="nv-card nv-sec">
@@ -18,11 +23,11 @@ export default function ItemsCard({ items, onOpenSku }) {
         <div className="nv-h"><h2>Productos en la web</h2><span>{hint}</span></div>
         <div className="nv-seg" role="group" aria-label="Lista de productos">
           {VIEWS.map(([id, label]) => (
-            <button key={id} type="button" className={view === id ? 'on' : ''} aria-pressed={view === id} onClick={() => setView(id)}>{label}</button>
+            <button key={id} type="button" className={view === id ? 'on' : ''} aria-pressed={view === id} onClick={() => pick(id)}>{label}</button>
           ))}
         </div>
       </div>
-      {rows.length === 0 ? <p className="nv-empty">Ningún producto llega al mínimo de vistas en este período.</p> : (
+      {list.length === 0 ? <p className="nv-empty">Ningún producto llega al mínimo de vistas en este período.</p> : (
         <div className="nv-tscroll">
           <table className="nv-table nv-compact">
             <thead>
@@ -45,6 +50,9 @@ export default function ItemsCard({ items, onOpenSku }) {
             </tbody>
           </table>
         </div>
+      )}
+      {list.length > SHOWN && (
+        <button type="button" className="nv-link nv-more" onClick={() => setAll(a => !a)}>{all ? 'Ver menos' : `Ver los ${list.length}`}</button>
       )}
     </section>
   );

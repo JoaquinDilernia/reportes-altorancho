@@ -355,7 +355,7 @@ export default function WebBehavior({ eventId, onLogout }) {
       <div className="ev-grid2">
         <div className="ev-panel ev-tscroll">
           <div className="ev-l" style={{ marginBottom: 8 }}>Mucho interés, poca venta</div>
-          <ItemTable rows={b.items.lowConversion} showStock />
+          <ItemTable rows={b.items.lowConversion.slice(0, 10)} showStock />
           <div className="ev-note">Productos con 2.000 vistas o más, ordenados de menor a mayor % de compra. Stock web de Tienda Nube (en rojo, 3 o menos): ahí puede estar la explicación, o en el precio o el anuncio.</div>
         </div>
         <div className="ev-panel ev-tscroll">
@@ -366,7 +366,7 @@ export default function WebBehavior({ eventId, onLogout }) {
       <div className="ev-grid2" style={{ marginTop: 18 }}>
         <div className="ev-panel ev-tscroll">
           <div className="ev-l" style={{ marginBottom: 8 }}>Los que mejor convierten (1.000 vistas o más)</div>
-          <ItemTable rows={b.items.bestConversion} showStock />
+          <ItemTable rows={b.items.bestConversion.slice(0, 10)} showStock />
         </div>
         <Searches b={b} />
       </div>
