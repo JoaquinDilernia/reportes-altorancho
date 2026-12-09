@@ -413,3 +413,10 @@ export async function createPostedEntry({ journalId, date, ref, lines }, io = {}
   const moveId = Array.isArray(created) ? created[0] : created;
   return postEntry(moveId, { ...io, write, auth });
 }
+
+// Productos de gift card (SKU GFT...): uno por monto.
+export async function findGiftCardProducts() {
+  return callKwReadWithRetry('product.product', 'search_read', [[['default_code', '=like', 'GFT%'], ['active', '=', true]]], {
+    fields: ['id', 'default_code', 'lst_price'],
+  });
+}

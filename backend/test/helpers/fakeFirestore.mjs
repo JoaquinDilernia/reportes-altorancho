@@ -36,6 +36,7 @@ export function createFakeFirestore() {
         const cur = colMap(name).get(id);
         colMap(name).set(id, opts?.merge && cur ? { ...cur, ...clone(data) } : clone(data));
       },
+      async delete() { colMap(name).delete(id); },
       async update(patch) {
         const cur = colMap(name).get(id);
         if (cur === undefined) throw new Error(`NOT_FOUND: ${name}/${id}`);
@@ -87,6 +88,7 @@ export function createFakeFirestore() {
         get: (ref) => ref.get(),
         set: (ref, data, opts) => ref.set(data, opts),
         update: (ref, patch) => ref.update(patch),
+        delete: (ref) => ref.delete(),
       }));
       chain = run.catch(() => {});
       return run;

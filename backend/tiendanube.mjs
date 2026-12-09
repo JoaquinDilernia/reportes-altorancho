@@ -37,6 +37,33 @@ async function request(url) {
   return { data: await res.json(), next: parseNextLink(res.headers.get('link')) };
 }
 
+// Escritura con cuerpo JSON: mismas credenciales y manejo de 429 que `request`.
+async function writeRequest(url, method, body) {
+  const res = await fetch(url, {
+    method,
+    headers: {
+      'Authentication': `bearer ${TOKEN}`,
+      'User-Agent': USER_AGENT,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+  });
+
+  if (res.status === 429) {
+    const retryAfterSec = Number(res.headers.get('retry-after') || 2);
+    console.log(`[tiendanube] rate limited, waiting ${retryAfterSec}s`);
+    await new Promise(r => setTimeout(r, retryAfterSec * 1000));
+    return writeRequest(url, method, body);
+  }
+
+  if (!res.ok) {
+    throw new Error(`Tiendanube API error ${res.status}: ${await res.text()}`);
+  }
+
+  return { data: await res.json() };
+}
+
 export async function fetchAllPages(resource, params = {}) {
   const query = new URLSearchParams({ per_page: '200', ...params }).toString();
   let url = `${BASE_URL}/${STORE_ID}/${resource}?${query}`;
@@ -96,4 +123,23 @@ export async function findOrderByNumber(number, req = request) {
     },
     shippingAddress: shippingAddressString(o.shipping_address),
   };
+}
+
+// Cupón por código exacto (el filtro q= busca por substring, sin distinguir mayúsculas).
+export async function findCouponByCode(code, req = request) {
+  const c = String(code ?? '').trim().toUpperCase();
+  if (!c) return null;
+  let data;
+  try {
+    ({ data } = await req(`${BASE_URL}/${STORE_ID}/coupons?q=${encodeURIComponent(c)}&per_page=50`));
+  } catch (e) {
+    if (/error 404/.test(e?.message ?? '')) return null;
+    throw e;
+  }
+  return (Array.isArray(data) ? data : []).find((x) => String(x.code).toUpperCase() === c) ?? null;
+}
+
+// Activa o desactiva un cupón (una gift card desactivada no se puede usar en la tienda).
+export async function setCouponValid(couponId, valid, write = writeRequest) {
+  await write(`${BASE_URL}/${STORE_ID}/coupons/${encodeURIComponent(couponId)}`, 'PUT', { valid: Boolean(valid) });
 }

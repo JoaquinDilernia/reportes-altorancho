@@ -1,0 +1,139 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createFakeFirestore } from './helpers/fakeFirestore.mjs';
+import { addGiftCard, removeGiftCard } from '../posGiftCardsService.mjs';
+
+const CODE = 'GF0423E6FDA0';
+const user = { id: 'c1', role: 'caja', localId: 'LL' };
+const coupon = { id: 555, code: CODE, type: 'absolute', valid: true, value: '250000.00', used: 0, max_uses: 1, start_date: null, end_date: null };
+// lst_price sin IVA: 250000 / 1.21
+const products = [{ id: 7, default_code: 'GFT014AN', lst_price: 250000 / 1.21 }, { id: 8, default_code: 'GFT100', lst_price: 1000 }];
+
+function setup({ order = {}, couponValue = coupon } = {}) {
+  const db = createFakeFirestore();
+  const calls = { coupon: 0, products: 0 };
+  const deps = {
+    db,
+    today: '2026-12-09',
+    findCouponByCode: async () => { calls.coupon += 1; return couponValue; },
+    findGiftCardProducts: async () => { calls.products += 1; return products; },
+  };
+  const base = { number: 'LL-0001', localId: 'LL', status: 'pendiente', priceList: 'normal', lines: [], returnLines: [], giftCards: [], ...order };
+  return db.collection('pos_orders').doc('o1').set(base).then(() => ({ db, deps, calls }));
+}
+const reservation = (db, code = CODE) => db.collection('pos_gift_cards').doc(code).get().then((s) => (s.exists ? s.data() : null));
+const stored = (db, id = 'o1') => db.collection('pos_orders').doc(id).get().then((s) => s.data());
+
+test('addGiftCard: carga la gift card y la reserva', async () => {
+  const { db, deps } = await setup();
+  const order = await addGiftCard('o1', user, ' gf0423-e6fda0 ', deps);
+  assert.deepEqual(order.giftCards, [{ code: CODE, couponId: 555, amount: 250000, productId: 7, sku: 'GFT014AN' }]);
+  assert.deepEqual((await stored(db)).giftCards, order.giftCards);
+  const r = await reservation(db);
+  assert.equal(r.state, 'reservado');
+  assert.equal(r.orderId, 'o1');
+  assert.equal(r.orderNumber, 'LL-0001');
+  assert.equal(r.couponId, 555);
+  assert.equal(r.amount, 250000);
+});
+
+test('addGiftCard: el mismo código en otra orden se rechaza', async () => {
+  const { db, deps } = await setup();
+  await db.collection('pos_orders').doc('o2').set({ number: 'LL-0002', localId: 'LL', status: 'pendiente', priceList: 'normal', lines: [], returnLines: [], giftCards: [] });
+  await addGiftCard('o1', user, CODE, deps);
+  await assert.rejects(addGiftCard('o2', user, CODE, deps), /Esta gift card está en otra venta \(LL-0001\)/);
+  assert.deepEqual((await stored(db, 'o2')).giftCards, []);
+});
+
+test('addGiftCard: cargarla dos veces en la misma orden', async () => {
+  const { deps } = await setup();
+  await addGiftCard('o1', user, CODE, deps);
+  await assert.rejects(addGiftCard('o1', user, CODE, deps), /ya está cargada/);
+});
+
+test('addGiftCard: formato inválido, sin llamar a Tiendanube', async () => {
+  const { deps, calls } = await setup();
+  await assert.rejects(addGiftCard('o1', user, 'BN015GFZ', deps), /^Error: El código no es de una gift card$/);
+  assert.equal(calls.coupon, 0);
+});
+
+test('addGiftCard: cupón inexistente, vencido o de otro tipo', async () => {
+  let s = await setup({ couponValue: null });
+  await assert.rejects(addGiftCard('o1', user, CODE, s.deps), /No existe una gift card/);
+  s = await setup({ couponValue: { ...coupon, end_date: '2026-12-01' } });
+  await assert.rejects(addGiftCard('o1', user, CODE, s.deps), /vencida/);
+  s = await setup({ couponValue: { ...coupon, type: 'percentage' } });
+  await assert.rejects(addGiftCard('o1', user, CODE, s.deps), /No es una gift card/);
+  assert.equal(await reservation(s.db), null);
+});
+
+test('addGiftCard: valor inválido del cupón', async () => {
+  const s = await setup({ couponValue: { ...coupon, value: 'abc' } });
+  await assert.rejects(addGiftCard('o1', user, CODE, s.deps), /valor inválido/);
+  const z = await setup({ couponValue: { ...coupon, value: '0' } });
+  await assert.rejects(addGiftCard('o1', user, CODE, z.deps), /valor inválido/);
+});
+
+test('addGiftCard: sin SKU para el monto', async () => {
+  const { db, deps } = await setup({ couponValue: { ...coupon, value: '123456.00' } });
+  await assert.rejects(addGiftCard('o1', user, CODE, deps), /No hay SKU de gift card para \$/);
+  assert.equal(await reservation(db), null);
+});
+
+test('addGiftCard: Directorio, cambios o estado que no admite, sin reservar', async () => {
+  for (const order of [
+    { priceList: 'directorio' },
+    { returnLines: [{ id: 'r1' }] },
+    { status: 'confirmado' },
+    { status: 'carrito' },
+  ]) {
+    const { db, deps } = await setup({ order });
+    await assert.rejects(addGiftCard('o1', user, CODE, deps));
+    assert.equal(await reservation(db), null);
+  }
+  const ok = await setup({ order: { status: 'error' } });
+  await addGiftCard('o1', user, CODE, ok.deps);
+});
+
+test('addGiftCard: otro local no puede', async () => {
+  const { deps } = await setup();
+  await assert.rejects(addGiftCard('o1', { ...user, localId: 'OTRO' }, CODE, deps), /No tenés acceso a ese local/);
+});
+
+test('removeGiftCard: la saca de la orden y borra la reserva', async () => {
+  const { db, deps } = await setup();
+  await addGiftCard('o1', user, CODE, deps);
+  const order = await removeGiftCard('o1', user, CODE.toLowerCase(), deps);
+  assert.deepEqual(order.giftCards, []);
+  assert.deepEqual((await stored(db)).giftCards, []);
+  assert.equal(await reservation(db), null);
+  // y se puede cargar de nuevo
+  await addGiftCard('o1', user, CODE, deps);
+});
+
+test('removeGiftCard: si ya se desactivó, hay que anular la venta', async () => {
+  const { db, deps } = await setup();
+  await addGiftCard('o1', user, CODE, deps);
+  await db.collection('pos_gift_cards').doc(CODE).update({ state: 'desactivado' });
+  await assert.rejects(removeGiftCard('o1', user, CODE, deps), /Esta gift card ya se desactivó: anulá la venta/);
+  assert.equal((await stored(db)).giftCards.length, 1);
+});
+
+test('removeGiftCard: código que no está en la orden', async () => {
+  const { deps } = await setup();
+  await assert.rejects(removeGiftCard('o1', user, CODE, deps), /no está cargada/);
+});
+
+test('tiendanube: findCouponByCode exige código exacto; setCouponValid hace PUT { valid }', async () => {
+  const { findCouponByCode, setCouponValid } = await import('../tiendanube.mjs');
+  const seen = [];
+  const req = async (url) => { seen.push(url); return { data: [{ code: 'XGF0423E6FDA0Y' }, { code: CODE, id: 9 }] }; };
+  assert.equal((await findCouponByCode('gf0423e6fda0', req)).id, 9);
+  assert.match(seen[0], /\/coupons\?q=GF0423E6FDA0&per_page=50$/);
+  assert.equal(await findCouponByCode(CODE, async () => ({ data: [{ code: 'XGF0423E6FDA0Y' }] })), null);
+  assert.equal(await findCouponByCode(CODE, async () => { throw new Error('Tiendanube API error 404: Last page is 0'); }), null);
+  const puts = [];
+  await setCouponValid(9, false, async (...a) => { puts.push(a); return {}; });
+  assert.match(puts[0][0], /\/coupons\/9$/);
+  assert.deepEqual(puts[0].slice(1), ['PUT', { valid: false }]);
+});
