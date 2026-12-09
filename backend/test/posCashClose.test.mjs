@@ -241,7 +241,7 @@ test('previewCashClose: no escribe nada y trae los tipos de gasto que tienen cue
   await seed(db);
   const { previewCashClose } = await import('../posCashClose.mjs');
   const p = await previewCashClose('S1', {}, { db, ...ctxFor() });
-  assert.deepEqual(p.expenseCategories.map((c) => c.id), ['libreria', 'almacen', 'mantenimiento']);
+  assert.deepEqual(p.expenseCategories.map((c) => c.id), ['mantenimiento', 'envios', 'libreria', 'almacen']);
   assert.equal(p.entries.length, 2);
   assert.equal((await db.collection('pos_cash_sessions').doc('S1').get()).data().approval, undefined);
 });
