@@ -1,5 +1,5 @@
 // posGiftCards.mjs — lógica pura de gift cards de Tiendanube como medio de pago (sin I/O).
-import { round2, withIva, netOfIva } from './posPricing.mjs';
+import { round2, netOfIva } from './posPricing.mjs';
 import { pesos } from './posFormat.mjs';
 
 export const normalizeGiftCode = (raw) => String(raw ?? '').toUpperCase().replace(/[\s-]+/g, '');
@@ -22,7 +22,7 @@ export const giftAmountOf = (coupon) => round2(Number(coupon.value));
 
 export function pickGiftProduct(products, amount) {
   const p = (products || []).find((x) =>
-    String(x.default_code || '').startsWith('GFT') && Math.abs(withIva(Number(x.lst_price)) - amount) < 1);
+    String(x.default_code || '').startsWith('GFT') && Math.abs(Number(x.lst_price) - amount) < 1); // lst_price de los GFT = valor de la gift (con IVA)
   return p ? { productId: p.id, sku: p.default_code } : null;
 }
 

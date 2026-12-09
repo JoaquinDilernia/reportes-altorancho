@@ -6,8 +6,8 @@ import { addGiftCard, removeGiftCard, deactivateGiftCards, markGiftCardsUsed, re
 const CODE = 'GF0423E6FDA0';
 const user = { id: 'c1', role: 'caja', localId: 'LL' };
 const coupon = { id: 555, code: CODE, type: 'absolute', valid: true, value: '250000.00', used: 0, max_uses: 1, start_date: null, end_date: null };
-// lst_price sin IVA: 250000 / 1.21
-const products = [{ id: 7, default_code: 'GFT014AN', lst_price: 250000 / 1.21 }, { id: 8, default_code: 'GFT100', lst_price: 1000 }];
+// lst_price = valor de la gift (como en Odoo)
+const products = [{ id: 7, default_code: 'GFT014AN', lst_price: 250000 }, { id: 8, default_code: 'GFT100', lst_price: 1000 }];
 
 function setup({ order = {}, couponValue = coupon } = {}) {
   const db = createFakeFirestore();
