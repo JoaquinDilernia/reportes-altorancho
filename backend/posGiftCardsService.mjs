@@ -1,7 +1,7 @@
 // posGiftCardsService.mjs — cargar y quitar gift cards (cupones de Tiendanube) en una orden de caja.
 // Tiendanube y Odoo se consultan fuera de la transacción; adentro se relee la orden y la reserva.
 import { getDb } from './firestore.mjs';
-import { findCouponByCode as tnFindCouponByCode } from './tiendanube.mjs';
+import { findCouponByCode as tnFindCouponByCode, setCouponValid as tnSetCouponValid } from './tiendanube.mjs';
 import { findGiftCardProducts as odooFindGiftCardProducts } from './posOdoo.mjs';
 import { isDirectorio } from './posPricing.mjs';
 import { assertDraftEditable, COLLECTION } from './posOrders.mjs';
@@ -16,6 +16,7 @@ export const todayAr = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Ameri
 
 const defaultDeps = () => ({
   db: getDb(), findCouponByCode: tnFindCouponByCode, findGiftCardProducts: odooFindGiftCardProducts, today: todayAr(),
+  setCouponValid: tnSetCouponValid,
 });
 
 function assertOrderTakesGifts(order, user) {
@@ -90,4 +91,64 @@ export async function removeGiftCard(orderId, user, rawCode, deps = {}) {
     tx.update(orderRef, { giftCards, updatedAt: now });
     return { ...order, giftCards, updatedAt: now };
   });
+}
+
+// ---- Confirmación ----
+
+// Antes de crear nada en Odoo: cada gift de la orden se desactiva en
+// Tiendanube (así no se puede usar en la tienda) y su reserva pasa a
+// `desactivado`. Reintentable: las que ya quedaron desactivadas para esta
+// orden en un intento anterior se saltean (el cupón ya está valid:false). Si
+// algo falla, se reactivan solo las desactivadas en ESTE intento y la venta no
+// se confirma.
+export async function deactivateGiftCards(order, deps = {}) {
+  const { db, findCouponByCode, setCouponValid, today } = { ...defaultDeps(), ...deps };
+  const done = [];
+  for (const gift of order.giftCards ?? []) {
+    const ref = db.collection(GIFT_COLLECTION).doc(gift.code);
+    try {
+      const snap = await ref.get();
+      const res = snap.exists ? snap.data() : null;
+      if (!res) throw new Error('no está reservada para esta venta');
+      if (res.orderId !== order.id) throw new Error(`está reservada en otra venta (${res.orderNumber ?? res.orderId})`);
+      if (res.state === 'desactivado') continue;
+      if (res.state !== 'reservado') throw new Error('ya figura como usada');
+      const coupon = await findCouponByCode(gift.code);
+      const couponError = giftCouponError(coupon, today);
+      if (couponError) throw new Error(couponError);
+      if (String(coupon.id) !== String(gift.couponId)) throw new Error('el cupón no coincide con el cargado: sacala y volvé a cargarla');
+      if (Math.abs(giftAmountOf(coupon) - Number(gift.amount)) >= 0.01) throw new Error('el valor cambió: sacala y volvé a cargarla');
+      // Se anota antes del PUT: si la respuesta se pierde, igual se intenta reactivar.
+      done.push({ gift, ref });
+      await setCouponValid(gift.couponId, false);
+      await ref.update({ state: 'desactivado', updatedAt: new Date() });
+    } catch (err) {
+      await reactivate(done, setCouponValid);
+      throw new Error(`No se pudo desactivar la gift card ${gift.code} en Tiendanube: ${err.message}. La venta no se confirmó`);
+    }
+  }
+}
+
+// Deshace las desactivaciones de un intento. Si la reactivación falla, la
+// reserva queda `desactivado` (es como está en Tiendanube) y el reintento la saltea.
+async function reactivate(done, setCouponValid) {
+  for (const { gift, ref } of done) {
+    try {
+      await setCouponValid(gift.couponId, true);
+      await ref.update({ state: 'reservado', updatedAt: new Date() });
+    } catch (err) {
+      console.warn(`[giftcards] no se pudo reactivar ${gift.code}: ${err.message}`);
+    }
+  }
+}
+
+// Venta confirmada en Odoo: las reservas de la orden pasan a `usado`.
+export async function markGiftCardsUsed(order, deps = {}) {
+  const { db } = { ...defaultDeps(), ...deps };
+  for (const gift of order.giftCards ?? []) {
+    const ref = db.collection(GIFT_COLLECTION).doc(gift.code);
+    const snap = await ref.get();
+    if (!snap.exists || snap.data().orderId !== order.id) continue;
+    await ref.update({ state: 'usado', updatedAt: new Date() });
+  }
 }

@@ -794,3 +794,95 @@ test('runPostConfirmSteps: cambio con reintegro en efectivo → después de apli
     if (prev === undefined) delete process.env.POS_INVOICING_ENABLED; else process.env.POS_INVOICING_ENABLED = prev;
   }
 });
+
+// ---- Gift cards ----
+
+const GIFT = { code: 'GF0423E6FDA0', couponId: 555, amount: 1000, productId: 900, sku: 'GFT1' };
+const giftOrder = () => ({
+  ...baseOrder(),
+  giftCards: [GIFT],
+  lines: [
+    { lineId: 'L1', productId: 10, sku: 'A', qty: 1, basePrice: 1210, origin: 'stock', delivery: 'ahora', status: 'activo' },
+    { lineId: 'L2', productId: 11, sku: 'B', qty: 2, basePrice: 1210, origin: 'rolon', delivery: 'retira_local', status: 'activo' },
+  ],
+});
+
+test('pairOdooLineIds: con la línea de gift al final (Odoo devuelve más ids que líneas activas)', () => {
+  const lines = [{ lineId: 'L2', status: 'activo' }];
+  assert.deepEqual(pairOdooLineIds(lines, [72, 73]).map((l) => l.odooLineId), [72]);
+});
+
+test('confirmPosOrder: la gift va como última línea del pedido con más lugar y después se marca usada', async () => {
+  const { deps, calls } = fakeDeps({
+    markGiftCardsUsed: async (...a) => { calls.push(['markGiftCardsUsed', ...structuredClone(a)]); },
+  });
+  await confirmPosOrder(giftOrder(), 'Caja', ctx, deps);
+  const payloads = named(calls, 'createSaleOrder').map((c) => c[1]);
+  assert.equal(payloads[0].order_line.length, 1);
+  assert.deepEqual(payloads[1].order_line.at(-1)[2], { product_id: 900, product_uom_qty: -1, price_unit: 826.45, discount: 0, name: 'GIFT CARD GF0423E6FDA0' });
+  assert.deepEqual(named(calls, 'saveOdooLineIds')[0][2].map((l) => [l.lineId, l.odooLineId]), [['L1', 71], ['L2', 72]]);
+  assert.equal(named(calls, 'markGiftCardsUsed').length, 1);
+  assert.deepEqual(named(calls, 'markGiftCardsUsed')[0][1].giftCards, [GIFT]);
+  assert.ok(indexOf(calls, 'markOrderConfirmed') < indexOf(calls, 'markGiftCardsUsed'));
+});
+
+test('confirmPosOrder: si no se pueden marcar usadas, la venta igual queda confirmada', async () => {
+  const { deps, calls } = fakeDeps({ markGiftCardsUsed: async () => { throw new Error('firestore caído'); } });
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    await confirmPosOrder(giftOrder(), 'Caja', ctx, deps);
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(named(calls, 'markOrderConfirmed').length, 1);
+});
+
+test('claimAndConfirmPos: desactiva las gift antes de crear en Odoo', async () => {
+  const order = giftOrder();
+  const { deps, calls } = fakeDeps({
+    claimOrderForConfirm: async () => ({ order, alreadyConfirmed: false }),
+    loadCtx: async () => ctx,
+    deactivateGiftCards: async (o) => { calls.push(['deactivate', o.id]); },
+    markGiftCardsUsed: async () => {},
+  });
+  await claimAndConfirmPos('o1', { name: 'Caja', localId: 'LL' }, deps);
+  assert.equal(named(calls, 'deactivate').length, 1);
+  assert.ok(indexOf(calls, 'deactivate') < indexOf(calls, 'createSaleOrder'));
+});
+
+test('claimAndConfirmPos: sin gift cards no se llama a deactivateGiftCards', async () => {
+  const { deps, calls } = fakeDeps({
+    claimOrderForConfirm: async () => ({ order: baseOrder(), alreadyConfirmed: false }),
+    loadCtx: async () => ctx,
+    deactivateGiftCards: async () => { calls.push(['deactivate']); },
+  });
+  await claimAndConfirmPos('o1', { name: 'Caja', localId: 'LL' }, deps);
+  assert.equal(named(calls, 'deactivate').length, 0);
+});
+
+test('claimAndConfirmPos: si falla la desactivación, no se crea nada en Odoo y la orden queda en error', async () => {
+  const msg = 'No se pudo desactivar la gift card GF0423E6FDA0 en Tiendanube: boom. La venta no se confirmó';
+  const { deps, calls } = fakeDeps({
+    claimOrderForConfirm: async () => ({ order: giftOrder(), alreadyConfirmed: false }),
+    loadCtx: async () => ctx,
+    deactivateGiftCards: async () => { throw new Error(msg); },
+    markOrderError: async (...a) => { calls.push(['markOrderError', ...a]); },
+  });
+  const err = await claimAndConfirmPos('o1', { name: 'Caja', localId: 'LL' }, deps).catch((e) => e);
+  assert.equal(err.message, msg);
+  assert.equal(err.stage, 'giftcards');
+  assert.equal(named(calls, 'createSaleOrder').length, 0);
+  assert.equal(named(calls, 'partner').length, 0);
+  assert.deepEqual(named(calls, 'markOrderError'), [['markOrderError', 'o1', msg]]);
+});
+
+test('claimAndConfirmPos: ya confirmada con gift cards → no se vuelven a desactivar', async () => {
+  const { deps, calls } = fakeDeps({
+    claimOrderForConfirm: async () => ({ order: confirmedForClaim({ postConfirmPending: false, giftCards: [GIFT] }), alreadyConfirmed: true }),
+    loadCtx: async () => ctx,
+    deactivateGiftCards: async () => { calls.push(['deactivate']); },
+  });
+  await claimAndConfirmPos('o1', { name: 'Caja', localId: 'LL' }, deps);
+  assert.equal(named(calls, 'deactivate').length, 0);
+});

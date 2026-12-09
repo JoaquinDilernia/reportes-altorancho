@@ -331,3 +331,44 @@ test('pickDirectMethodLine: saliente → la línea saliente con la cuenta de la 
   const outboundPending = { id: 119, payment_type: 'outbound', payment_account_id: [999, 'Pagos pendientes'] };
   assert.equal(pickDirectMethodLine(cajaInternaBelgrano, [directLine(140), outboundPending, outbound], 'outbound'), 154);
 });
+
+// ---- planOdooOrders con gift cards ----
+
+const GIFT = { code: 'GF0423E6FDA0', couponId: 555, amount: 100000, productId: 900, sku: 'GFT100' };
+
+test('planOdooOrders: la gift va entera al grupo con más lugar, como última línea', () => {
+  const plan = planOdooOrders({
+    lines: [line('L1', 'stock', 'ahora', { basePrice: 20000 }), line('L2', 'rolon', 'retira_rolon', { basePrice: 200000 })],
+    totals: { lineDiscountPct: 0, shipping: 0 }, locale: lomas, settings: DEFAULT_SETTINGS, shippingProductId: null,
+    giftCards: [GIFT],
+  });
+  assert.deepEqual(plan.map((g) => g.group), ['local', 'rolon']);
+  assert.equal(plan[0].odooLines.some((l) => l.qty < 0), false);
+  assert.deepEqual(plan[1].odooLines.at(-1), { productId: 900, qty: -1, unitPrice: 82644.63, discountPct: 0, name: 'GIFT CARD GF0423E6FDA0' });
+  assert.equal(plan[1].odooLines.length, 2);
+});
+
+test('planOdooOrders: el monto del grupo lleva el descuento de línea y el envío (va después del envío)', () => {
+  // local: 2 × 100.000 con 50% = 100.000; Rolón: 90.000 + envío 20.000 = 110.000 → la gift va a Rolón.
+  const plan = planOdooOrders({
+    lines: [line('L1', 'stock', 'ahora', { basePrice: 100000, qty: 2 }), line('L2', 'rolon', 'envio', { basePrice: 180000 })],
+    totals: { lineDiscountPct: 50, shipping: 20000 }, locale: lomas, settings: DEFAULT_SETTINGS, shippingProductId: 45870,
+    giftCards: [{ ...GIFT, amount: 105000 }],
+  });
+  assert.deepEqual(plan[1].odooLines.map((l) => l.productId), [102, 45870, 900]);
+  assert.equal(plan[0].odooLines.length, 1);
+  // Sin el envío en la cuenta, Rolón (90.000) no tendría lugar: el monto es el mismo aunque falte el producto de envío.
+  const sinProducto = planOdooOrders({
+    lines: [line('L1', 'stock', 'ahora', { basePrice: 100000, qty: 2 }), line('L2', 'rolon', 'envio', { basePrice: 180000 })],
+    totals: { lineDiscountPct: 50, shipping: 20000 }, locale: lomas, settings: DEFAULT_SETTINGS, shippingProductId: null,
+    giftCards: [{ ...GIFT, amount: 105000 }],
+  });
+  assert.equal(sinProducto[1].odooLines.at(-1).productId, 900);
+});
+
+test('planOdooOrders: gift que no entra en ningún pedido → error', () => {
+  assert.throws(() => planOdooOrders({
+    lines: [line('L1', 'stock', 'ahora', { basePrice: 20000 })], totals: { lineDiscountPct: 0, shipping: 0 },
+    locale: lomas, settings: DEFAULT_SETTINGS, shippingProductId: null, giftCards: [GIFT],
+  }), /no entra en ningún pedido/);
+});

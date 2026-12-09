@@ -19,6 +19,7 @@ import { confirmReturnOrder, defaultReturnDeps, applyCreditNotesStep } from './p
 import { listCustomerCredits } from './posCredits.mjs';
 import { paymentsOf, addSessionMovementOnce } from './posCash.mjs';
 import { todayArg } from './posReturnsOdoo.mjs';
+import { deactivateGiftCards, markGiftCardsUsed } from './posGiftCardsService.mjs';
 
 const RETRY_EVERY_MS = 3 * 60 * 1000;
 
@@ -118,6 +119,7 @@ function defaultDeps() {
     findDirectPaymentMethodLineId: odoo.findDirectPaymentMethodLineId, addSessionMovementOnce,
     saveOdooPayments: orders.saveOdooPayments, saveOdooRefund: orders.saveOdooRefund,
     claimOrderForConfirm: orders.claimOrderForConfirm, markOrderError: orders.markOrderError, loadCtx,
+    deactivateGiftCards: (order) => deactivateGiftCards(order), markGiftCardsUsed: (order) => markGiftCardsUsed(order),
   };
 }
 
@@ -206,7 +208,7 @@ export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
 
   await moveWebStockToRolon(order, ctx, deps);
   const partnerId = await deps.findOrCreatePosPartner(order.customer);
-  const pending = odoo.planOdooOrders({ lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId: null, internal: isInternal(order) })
+  const pending = odoo.planOdooOrders({ lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId: null, internal: isInternal(order), giftCards: order.giftCards })
     .filter((g) => !existingFor(g.group));
   let paymentMethodId = null;
   let shippingProductId = null;
@@ -226,7 +228,7 @@ export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
       if (!homeServiceProductId) throw new Error(`Producto de subida al domicilio no encontrado en Odoo: ${ctx.settings.homeServiceSku}`);
     }
   }
-  const plan = odoo.planOdooOrders({ lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId, homeServiceProductId, internal: isInternal(order) });
+  const plan = odoo.planOdooOrders({ lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId, homeServiceProductId, internal: isInternal(order), giftCards: order.giftCards });
 
   // 1. Un pedido por grupo, en orden; cada uno se guarda ANTES de seguir.
   // Antes de crear se busca en Odoo (solo lectura) por referencia + depósito
@@ -282,6 +284,14 @@ export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
   // markOrderConfirmed deja postConfirmPending: true hasta que terminen los
   // pasos de después (si el proceso se corta, el próximo reclamo los corre).
   await deps.markOrderConfirmed(order.id, { odooOrders: odooOrders.map((o) => ({ ...o })), user });
+  // Gift cards: la reserva pasa a usada. Si falla, la venta igual queda (el cupón ya está desactivado).
+  if (order.giftCards?.length) {
+    try {
+      await deps.markGiftCardsUsed(order);
+    } catch (err) {
+      console.warn(`[pos] ${order.number}: no se pudieron marcar como usadas las gift cards: ${err.message}`);
+    }
+  }
   await runPostConfirmSteps({ ...order, lines, odooOrders, odooOrderId: odooOrders[0].odooOrderId }, user, ctx, deps);
   return deps.getOrder(order.id);
 }
@@ -588,6 +598,21 @@ export async function claimAndConfirmPos(orderId, user, deps = defaultDeps()) {
       return await deps.getOrder(order.id);
     } catch (err) {
       err.stage = 'post';
+      throw err;
+    }
+  }
+  // Gift cards: se desactivan en Tiendanube antes de crear nada en Odoo. Si
+  // falla, la orden queda en error y no se crea nada.
+  if (order.giftCards?.length) {
+    try {
+      await deps.deactivateGiftCards(order);
+    } catch (err) {
+      try {
+        await deps.markOrderError(order.id, err.message);
+      } catch (markErr) {
+        console.error('[pos] no se pudo marcar el pedido como error:', markErr.message);
+      }
+      err.stage = 'giftcards';
       throw err;
     }
   }

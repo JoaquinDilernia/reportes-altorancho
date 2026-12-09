@@ -61,7 +61,9 @@ async function writeRequest(url, method, body) {
     throw new Error(`Tiendanube API error ${res.status}: ${await res.text()}`);
   }
 
-  return { data: await res.json() };
+  // Un PUT puede responder sin cuerpo: no es un error.
+  const text = await res.text();
+  return { data: text ? JSON.parse(text) : null };
 }
 
 export async function fetchAllPages(resource, params = {}) {
