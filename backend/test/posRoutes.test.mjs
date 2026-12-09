@@ -126,3 +126,13 @@ test('publicLocale: invoices depende de POS_INVOICING_ENABLED y del diario', () 
     if (prev === undefined) delete process.env.POS_INVOICING_ENABLED; else process.env.POS_INVOICING_ENABLED = prev;
   }
 });
+
+test('gift cards: las rutas existen y piden rol caja', async () => {
+  await withServer(async (base) => {
+    const sellerHeaders = { Authorization: `Bearer ${generateToken({ id: 'v1', role: 'vendedor', localId: 'LL', name: 'Ana' })}`, 'Content-Type': 'application/json' };
+    assert.equal((await fetch(`${base}/orders/o1/gift-cards`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 401);
+    assert.equal((await fetch(`${base}/orders/o1/gift-cards`, { method: 'POST', headers: sellerHeaders, body: '{"code":"GF0423E6FDA0"}' })).status, 403);
+    assert.equal((await fetch(`${base}/orders/o1/gift-cards/GF0423E6FDA0`, { method: 'DELETE', headers: sellerHeaders })).status, 403);
+    assert.equal((await fetch(`${base}/orders/o1/gift-cards/GF0423E6FDA0`, { method: 'DELETE' })).status, 401);
+  });
+});

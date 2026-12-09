@@ -19,6 +19,7 @@ import { confirmReturnOrder, defaultReturnDeps, applyCreditNotesStep } from './p
 import { listCustomerCredits } from './posCredits.mjs';
 import { paymentsOf, addSessionMovementOnce } from './posCash.mjs';
 import { todayArg } from './posReturnsOdoo.mjs';
+import { deactivateGiftCards, markGiftCardsUsed, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
 
 const RETRY_EVERY_MS = 3 * 60 * 1000;
 
@@ -118,6 +119,7 @@ function defaultDeps() {
     findDirectPaymentMethodLineId: odoo.findDirectPaymentMethodLineId, addSessionMovementOnce,
     saveOdooPayments: orders.saveOdooPayments, saveOdooRefund: orders.saveOdooRefund,
     claimOrderForConfirm: orders.claimOrderForConfirm, markOrderError: orders.markOrderError, loadCtx,
+    deactivateGiftCards: (order) => deactivateGiftCards(order), markGiftCardsUsed: (order) => markGiftCardsUsed(order),
   };
 }
 
@@ -195,6 +197,14 @@ export async function moveWebStockToRolon(order, ctx, deps) {
   return saved;
 }
 
+// Los pedidos de Odoo de la venta, con las gift cards. Puro. Sin los ids de
+// producto de envío/subida el reparto de las gift es el mismo: sirve de
+// prueba en seco antes de desactivarlas en Tiendanube.
+export const planOrdersFor = (order, ctx, { shippingProductId = null, homeServiceProductId = null } = {}) => odoo.planOdooOrders({
+  lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId, homeServiceProductId,
+  internal: isInternal(order), giftCards: order.giftCards,
+});
+
 export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
   const odooOrders = (order.odooOrders ?? []).map((o) => ({ ...o }));
   // Un pedido en Odoo sin el detalle por grupo no se sabe a qué grupo
@@ -206,7 +216,7 @@ export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
 
   await moveWebStockToRolon(order, ctx, deps);
   const partnerId = await deps.findOrCreatePosPartner(order.customer);
-  const pending = odoo.planOdooOrders({ lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId: null, internal: isInternal(order) })
+  const pending = planOrdersFor(order, ctx)
     .filter((g) => !existingFor(g.group));
   let paymentMethodId = null;
   let shippingProductId = null;
@@ -226,7 +236,7 @@ export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
       if (!homeServiceProductId) throw new Error(`Producto de subida al domicilio no encontrado en Odoo: ${ctx.settings.homeServiceSku}`);
     }
   }
-  const plan = odoo.planOdooOrders({ lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId, homeServiceProductId, internal: isInternal(order) });
+  const plan = planOrdersFor(order, ctx, { shippingProductId, homeServiceProductId });
 
   // 1. Un pedido por grupo, en orden; cada uno se guarda ANTES de seguir.
   // Antes de crear se busca en Odoo (solo lectura) por referencia + depósito
@@ -282,6 +292,14 @@ export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
   // markOrderConfirmed deja postConfirmPending: true hasta que terminen los
   // pasos de después (si el proceso se corta, el próximo reclamo los corre).
   await deps.markOrderConfirmed(order.id, { odooOrders: odooOrders.map((o) => ({ ...o })), user });
+  // Gift cards: la reserva pasa a usada. Si falla, la venta igual queda (el cupón ya está desactivado).
+  if (order.giftCards?.length) {
+    try {
+      await deps.markGiftCardsUsed(order);
+    } catch (err) {
+      console.warn(`[pos] ${order.number}: no se pudieron marcar como usadas las gift cards: ${err.message}`);
+    }
+  }
   await runPostConfirmSteps({ ...order, lines, odooOrders, odooOrderId: odooOrders[0].odooOrderId }, user, ctx, deps);
   return deps.getOrder(order.id);
 }
@@ -591,8 +609,28 @@ export async function claimAndConfirmPos(orderId, user, deps = defaultDeps()) {
       throw err;
     }
   }
+  // Gift cards: se desactivan en Tiendanube antes de crear nada en Odoo. Antes,
+  // una prueba en seco del reparto: si una gift no entra en ningún pedido, no
+  // se toca Tiendanube (y la gift se puede sacar). Si algo falla, la orden
+  // queda en error y no se crea nada.
+  let ctx = null;
+  if (order.giftCards?.length) {
+    try {
+      ctx = await deps.loadCtx(order.localId);
+      planOrdersFor(order, ctx);
+      await deps.deactivateGiftCards(order);
+    } catch (err) {
+      try {
+        await deps.markOrderError(order.id, err.message);
+      } catch (markErr) {
+        console.error('[pos] no se pudo marcar el pedido como error:', markErr.message);
+      }
+      err.stage = 'giftcards';
+      throw err;
+    }
+  }
   try {
-    const ctx = await deps.loadCtx(order.localId);
+    ctx ??= await deps.loadCtx(order.localId);
     if (order.returnLines?.length) {
       return await confirmReturnOrder(order, user.name, ctx, { ...deps, confirmPosOrder: (o, u, c) => confirmPosOrder(o, u, c, deps), refundCashStep: deps.saveOdooRefund ? refundCashStep : null });
     }
@@ -636,10 +674,10 @@ export function startPosAutoRetry() {
 
 // ---- Anulación ----
 
-const annulDeps = () => ({
+export const annulDeps = () => ({
   getOrder: orders.getOrder, hasDeliveredMoves: odoo.hasDeliveredMoves, hasDoneTransfers: odoo.hasDoneTransfers,
   findOrderInvoices: odoo.findOrderInvoices, readOrderStates: odoo.readOrderStates,
-  cancelSaleOrder: odoo.cancelSaleOrder, markOrderAnnulled: orders.markOrderAnnulled,
+  cancelSaleOrder: odoo.cancelSaleOrder, markOrderAnnulled: annulOrderReleasingGifts,
 });
 
 // Anular una venta confirmada sin factura y sin nada movido. Con factura hace

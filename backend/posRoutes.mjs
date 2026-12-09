@@ -16,6 +16,7 @@ import { listPromotions, listActivePromotions, savePromotion } from './posPromot
 import { searchCatalog, fetchFreeStock, groupStock, stockLocationIds } from './posCatalog.mjs';
 import { readReservationsFor, appReservedFor } from './posStock.mjs';
 import * as orders from './posOrders.mjs';
+import { addGiftCard, removeGiftCard, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
 import { claimAndConfirmPos, annulPosOrder, invoicePosOrder, invoicingEnabledFor, payInvoiceAfterRetry, isInternal } from './posConfirm.mjs';
 import { findPartnerForLookup, listOdooOptions } from './posOdoo.mjs';
 import { lookupArca } from './posArca.mjs';
@@ -285,8 +286,8 @@ router.get('/orders/queue', ...cajas, handle((req) => {
   return orders.listQueue(localId);
 }));
 
-router.get('/orders/:id', ...auth, handle(async (req) => {
-  const order = await orderFor(req);
+// { order, preview } de una orden: lo que devuelve GET /orders/:id y las rutas de gift cards.
+async function orderWithPreview(order) {
   if (!['pendiente', 'error', 'carrito'].includes(order.status)) return { order, preview: null };
   const [methodsById, promotions] = await Promise.all([getPaymentMethodsById(), listActivePromotions()]);
   let preview;
@@ -296,6 +297,18 @@ router.get('/orders/:id', ...auth, handle(async (req) => {
     preview = { error: err.message };
   }
   return { order, preview };
+}
+
+router.get('/orders/:id', ...auth, handle(async (req) => orderWithPreview(await orderFor(req))));
+
+router.post('/orders/:id/gift-cards', ...cajas, handle(async (req) => {
+  const order = await orderFor(req);
+  return orderWithPreview(await addGiftCard(req.params.id, actingUser(req, order.localId), req.body?.code));
+}));
+
+router.delete('/orders/:id/gift-cards/:code', ...cajas, handle(async (req) => {
+  const order = await orderFor(req);
+  return orderWithPreview(await removeGiftCard(req.params.id, actingUser(req, order.localId), req.params.code));
 }));
 
 router.patch('/orders/:id', ...cajas, handle(async (req) => {
@@ -330,7 +343,7 @@ router.post('/orders/:id/annul', ...cajas, handle(async (req) => {
   if (!['pendiente', 'error'].includes(order.status) || inOdoo) {
     throw new Error('El pedido ya existe en Odoo: resolvelo en Odoo');
   }
-  return orders.markOrderAnnulled(order.id, user.name, req.body?.reason);
+  return annulOrderReleasingGifts(order.id, user.name, req.body?.reason);
 }));
 
 router.get('/history', ...cajas, handle(async (req) => {
