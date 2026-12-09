@@ -20,6 +20,7 @@ import { listCustomerCredits } from './posCredits.mjs';
 import { paymentsOf, addSessionMovementOnce } from './posCash.mjs';
 import { todayArg } from './posReturnsOdoo.mjs';
 import { deactivateGiftCards, markGiftCardsUsed, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
+import { giftNoteFor } from './posGiftCards.mjs';
 
 const RETRY_EVERY_MS = 3 * 60 * 1000;
 
@@ -197,12 +198,11 @@ export async function moveWebStockToRolon(order, ctx, deps) {
   return saved;
 }
 
-// Los pedidos de Odoo de la venta, con las gift cards. Puro. Sin los ids de
-// producto de envío/subida el reparto de las gift es el mismo: sirve de
-// prueba en seco antes de desactivarlas en Tiendanube.
+// Los pedidos de Odoo de la venta. Puro. Las gift cards ya están en el % de
+// descuento de línea de totals.
 export const planOrdersFor = (order, ctx, { shippingProductId = null, homeServiceProductId = null } = {}) => odoo.planOdooOrders({
   lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId, homeServiceProductId,
-  internal: isInternal(order), giftCards: order.giftCards,
+  internal: isInternal(order),
 });
 
 export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
@@ -254,7 +254,7 @@ export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
       const vals = odoo.buildSaleOrderPayload({
         partnerId, pricelistId: odooPricelistId(order, ctx.settings), teamId: ctx.locale.teamId, paymentMethodId,
         warehouseId: group.warehouseId, partnerShippingId: partnerShippingId ?? partnerId, clientOrderRef: order.number, lines: group.odooLines,
-        note: odoo.orderNoteFor(group.lines, order, ctx.locale, ctx.locales),
+        note: [odoo.orderNoteFor(group.lines, order, ctx.locale, ctx.locales), giftNoteFor(order.giftCards)].filter(Boolean).join(' · ') || null,
       });
       if (!vals.pricelist_id) delete vals.pricelist_id;
       odooOrderId = await deps.createSaleOrder(vals);
@@ -609,15 +609,12 @@ export async function claimAndConfirmPos(orderId, user, deps = defaultDeps()) {
       throw err;
     }
   }
-  // Gift cards: se desactivan en Tiendanube antes de crear nada en Odoo. Antes,
-  // una prueba en seco del reparto: si una gift no entra en ningún pedido, no
-  // se toca Tiendanube (y la gift se puede sacar). Si algo falla, la orden
-  // queda en error y no se crea nada.
+  // Gift cards: se desactivan en Tiendanube antes de crear nada en Odoo. Si
+  // algo falla, la orden queda en error y no se crea nada.
   let ctx = null;
   if (order.giftCards?.length) {
     try {
       ctx = await deps.loadCtx(order.localId);
-      planOrdersFor(order, ctx);
       await deps.deactivateGiftCards(order);
     } catch (err) {
       try {

@@ -327,7 +327,7 @@ const gnow = () => Date.now();
 test('priceOrder: con gift card cobra el resto, con el descuento solo sobre lo que no cubre la gift', () => {
   const { totals } = priceOrder(giftOrder(), { methodsById, promotions: [], now: gnow() });
   assert.equal(totals.giftValue, 100000);
-  assert.equal(totals.collect, 42500);
+  assert.equal(totals.collect, 42495);
 });
 
 test('priceOrder: gift card mayor que la compra tira error', () => {
@@ -346,7 +346,7 @@ test('claimPricing: gift que no cubre todo sigue pidiendo pago', () => {
   assert.throws(() => claimPricing(giftOrder({ payments: [] }), { methodsById, promotions: [], now: gnow() }));
   const { payments, totals } = claimPricing(giftOrder(), { methodsById, promotions: [], now: gnow() });
   assert.equal(payments.length, 1);
-  assert.equal(totals.collect, 42500);
+  assert.equal(totals.collect, 42495);
 });
 
 test('giftCardErrors: Directorio, venta sin factura y cambio no admiten gift card; con factura sí', () => {
@@ -361,5 +361,5 @@ test('saldoAmount: saldo + gift, pago único con saldo cubre todo lo que se cobr
   const order = giftOrder({ payments: [{ methodId: 'saldo' }] });
   const { totals } = priceOrder(order, { methodsById: new Map([...methodsById, ['saldo', { id: 'saldo', label: 'Saldo', discountPct: 0, details: [] }]]), promotions: [], now: gnow() });
   assert.equal(saldoAmount(order.payments, totals), totals.collect);
-  assert.equal(totals.collect, 50000);
+  assert.equal(totals.collect, 49995); // 66,67 % en Odoo
 });

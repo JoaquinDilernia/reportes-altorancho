@@ -210,21 +210,35 @@ test('priceListTagError: cada lista pide su etiqueta de Odoo', () => {
 test('gift: 15 % solo sobre la diferencia', () => {
   const t = computeTotals({ lines: [{ qty: 1, basePrice: 150000 }], payments: [{ methodId: 'efectivo' }], methodsById, giftValue: 100000 });
   assert.equal(t.paymentDiscount, 7500);
-  assert.equal(t.total, 142500);
+  // (100.000 + 7.500) / 150.000 = 71,666…% → 71,67 en Odoo (para arriba): paga 42.495.
+  assert.equal(t.lineDiscountPct, 71.67);
   assert.equal(t.giftValue, 100000);
-  assert.equal(t.collect, 42500);
+  assert.equal(t.collect, 42495);
+  assert.equal(t.extraDiscount, 0);
+  assert.equal(t.giftRounding, 5);
+  assert.equal(t.total, 142495);
 });
 test('gift que cubre todo: collect 0 sin descuento', () => {
   const t = computeTotals({ lines: [{ qty: 1, basePrice: 100000 }], payments: [], methodsById, giftValue: 100000 });
   assert.equal(t.paymentDiscount, 0);
+  assert.equal(t.lineDiscountPct, 100);
   assert.equal(t.collect, 0);
+  assert.equal(t.giftRounding, 0);
 });
 test('gift mayor que la compra: error', () => {
   assert.throws(() => computeTotals({ lines: [{ qty: 1, basePrice: 70000 }], payments: [], methodsById, giftValue: 100000 }), /agregá productos o quitá una gift card/);
 });
-test('gift puede cubrir parte del envío', () => {
-  const t = computeTotals({ lines: [{ qty: 1, basePrice: 90000 }], payments: [], methodsById, giftValue: 100000, shippingAmount: 15000 });
-  assert.equal(t.collect, 5000);
+test('gift: no paga el envío (va como descuento de los productos)', () => {
+  assert.throws(() => computeTotals({ lines: [{ qty: 1, basePrice: 90000 }], payments: [], methodsById, giftValue: 100000, shippingAmount: 15000 }), /el envío no se paga con gift card/);
+  const t = computeTotals({ lines: [{ qty: 1, basePrice: 90000 }], payments: [], methodsById, giftValue: 90000, shippingAmount: 15000 });
+  assert.equal(t.lineDiscountPct, 100);
+  assert.equal(t.collect, 15000);
+});
+test('gift exacta en %: sin redondeo', () => {
+  const t = computeTotals({ lines: [{ qty: 2, basePrice: 100000 }], payments: [], methodsById, giftValue: 50000 });
+  assert.equal(t.lineDiscountPct, 25);
+  assert.equal(t.collect, 150000);
+  assert.equal(t.giftRounding, 0);
 });
 test('sin gift: computeTotals no agrega campos', () => {
   const t = computeTotals({ lines: [{ qty: 1, basePrice: 1000 }], payments: [], methodsById });
