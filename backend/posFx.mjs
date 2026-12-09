@@ -2,6 +2,7 @@
 // Se guarda una vez por día en Firestore (pos_fx/<YYYY-MM-DD>) y se pasa a Odoo.
 import { getDb } from './firestore.mjs';
 import { httpError } from './posHttp.mjs';
+import { round2 } from './posPricing.mjs';
 
 const BLUE_URL = 'https://dolarapi.com/v1/dolares/blue';
 const COLLECTION = 'pos_fx';
@@ -9,10 +10,10 @@ const NO_RATE_MSG = 'No hay cotización del dólar de hoy: probá de nuevo en un
 
 const isPositive = (n) => typeof n === 'number' && Number.isFinite(n) && n > 0;
 
-// Promedio entre compra y venta.
+// Promedio entre compra y venta, redondeado a centavos.
 export function fxRateOf({ compra, venta }) {
   if (!isPositive(compra) || !isPositive(venta)) throw new Error('Cotización inválida');
-  return (compra + venta) / 2;
+  return round2((compra + venta) / 2);
 }
 
 // Fecha de hoy en Argentina (UTC-3); misma cuenta que todayArg de posReturnsOdoo.

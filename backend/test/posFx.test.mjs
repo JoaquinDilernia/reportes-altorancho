@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { round2 } from '../posPricing.mjs';
 import { fxRateOf, fxDateOf, ensureDailyRate, getDailyRate } from '../posFx.mjs';
 
 // Firestore falso mínimo: colección -> doc -> { get, create, update }.
@@ -31,6 +32,8 @@ const blueFetch = (compra = 1655, venta = 1675) => async () => ({ ok: true, json
 test('fxRateOf: promedio de compra y venta', () => {
   assert.equal(fxRateOf({ compra: 1655, venta: 1675 }), 1665);
   assert.equal(fxRateOf({ compra: 1655.5, venta: 1675 }), 1665.25);
+  assert.equal(fxRateOf({ compra: 1655.55, venta: 1675 }), round2((1655.55 + 1675) / 2));
+  assert.equal(fxRateOf({ compra: 1655.55, venta: 1675 }), 1665.28);
   assert.throws(() => fxRateOf({ compra: 0, venta: 1675 }), /Cotización inválida/);
   assert.throws(() => fxRateOf({ compra: 'x', venta: 1675 }), /Cotización inválida/);
 });

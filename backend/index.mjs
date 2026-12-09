@@ -623,12 +623,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && reportesJobs) {
       snap();
     }
     cron.schedule('30 */6 * * *', () => runPickSync().catch((err) => console.error('[pick] sync programado falló:', err.message)));
+    // Cotización blue del día para ventas en USD: 9:00 ART (si falla, /pos/fx/today la reintenta)
+    cron.schedule('0 9 * * *', () => ensureDailyRate().catch((err) => console.error('[fx]', err.message)), { timezone: 'America/Argentina/Buenos_Aires' });
     startPosAutoRetry();
   } else {
     console.log('[server] modo dev: crons apagados, escrituras Odoo simuladas');
   }
-  // Cotización blue del día para ventas en USD: 9:00 ART (si falla, /pos/fx/today la reintenta)
-  cron.schedule('0 9 * * *', () => ensureDailyRate().catch((err) => console.error('[fx]', err.message)), { timezone: 'America/Argentina/Buenos_Aires' });
   seedPosConfigIfNeeded().catch(err => console.error('[pos] Error cargando configuración inicial:', err.message));
   seedSuperadminIfNeeded().catch(err => console.error('[pos] Error creando superadmin:', err.message));
 }
