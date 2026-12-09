@@ -197,6 +197,14 @@ export async function moveWebStockToRolon(order, ctx, deps) {
   return saved;
 }
 
+// Los pedidos de Odoo de la venta, con las gift cards. Puro. Sin los ids de
+// producto de envío/subida el reparto de las gift es el mismo: sirve de
+// prueba en seco antes de desactivarlas en Tiendanube.
+export const planOrdersFor = (order, ctx, { shippingProductId = null, homeServiceProductId = null } = {}) => odoo.planOdooOrders({
+  lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId, homeServiceProductId,
+  internal: isInternal(order), giftCards: order.giftCards,
+});
+
 export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
   const odooOrders = (order.odooOrders ?? []).map((o) => ({ ...o }));
   // Un pedido en Odoo sin el detalle por grupo no se sabe a qué grupo
@@ -208,7 +216,7 @@ export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
 
   await moveWebStockToRolon(order, ctx, deps);
   const partnerId = await deps.findOrCreatePosPartner(order.customer);
-  const pending = odoo.planOdooOrders({ lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId: null, internal: isInternal(order), giftCards: order.giftCards })
+  const pending = planOrdersFor(order, ctx)
     .filter((g) => !existingFor(g.group));
   let paymentMethodId = null;
   let shippingProductId = null;
@@ -228,7 +236,7 @@ export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
       if (!homeServiceProductId) throw new Error(`Producto de subida al domicilio no encontrado en Odoo: ${ctx.settings.homeServiceSku}`);
     }
   }
-  const plan = odoo.planOdooOrders({ lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId, homeServiceProductId, internal: isInternal(order), giftCards: order.giftCards });
+  const plan = planOrdersFor(order, ctx, { shippingProductId, homeServiceProductId });
 
   // 1. Un pedido por grupo, en orden; cada uno se guarda ANTES de seguir.
   // Antes de crear se busca en Odoo (solo lectura) por referencia + depósito
@@ -601,10 +609,15 @@ export async function claimAndConfirmPos(orderId, user, deps = defaultDeps()) {
       throw err;
     }
   }
-  // Gift cards: se desactivan en Tiendanube antes de crear nada en Odoo. Si
-  // falla, la orden queda en error y no se crea nada.
+  // Gift cards: se desactivan en Tiendanube antes de crear nada en Odoo. Antes,
+  // una prueba en seco del reparto: si una gift no entra en ningún pedido, no
+  // se toca Tiendanube (y la gift se puede sacar). Si algo falla, la orden
+  // queda en error y no se crea nada.
+  let ctx = null;
   if (order.giftCards?.length) {
     try {
+      ctx = await deps.loadCtx(order.localId);
+      planOrdersFor(order, ctx);
       await deps.deactivateGiftCards(order);
     } catch (err) {
       try {
@@ -617,7 +630,7 @@ export async function claimAndConfirmPos(orderId, user, deps = defaultDeps()) {
     }
   }
   try {
-    const ctx = await deps.loadCtx(order.localId);
+    ctx ??= await deps.loadCtx(order.localId);
     if (order.returnLines?.length) {
       return await confirmReturnOrder(order, user.name, ctx, { ...deps, confirmPosOrder: (o, u, c) => confirmPosOrder(o, u, c, deps), refundCashStep: deps.saveOdooRefund ? refundCashStep : null });
     }

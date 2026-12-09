@@ -886,3 +886,23 @@ test('claimAndConfirmPos: ya confirmada con gift cards → no se vuelven a desac
   await claimAndConfirmPos('o1', { name: 'Caja', localId: 'LL' }, deps);
   assert.equal(named(calls, 'deactivate').length, 0);
 });
+
+test('claimAndConfirmPos: gift que no entra en ningún pedido → error antes de tocar Tiendanube', async () => {
+  // local 1028,50 y Rolón 2057 (con 15%): una gift de $2.500 no entra entera en ninguno.
+  const order = { ...giftOrder(), giftCards: [{ ...GIFT, amount: 2500 }] };
+  const valid = [];
+  const { deps, calls } = fakeDeps({
+    claimOrderForConfirm: async () => ({ order, alreadyConfirmed: false }),
+    loadCtx: async () => ctx,
+    // La real llamaría a setCouponValid: acá se registra si se llega a invocar.
+    deactivateGiftCards: async () => { valid.push('setCouponValid'); },
+    markOrderError: async (...a) => { calls.push(['markOrderError', ...a]); },
+  });
+  const err = await claimAndConfirmPos('o1', { name: 'Caja', localId: 'LL' }, deps).catch((e) => e);
+  assert.match(err.message, /La gift card GF0423E6FDA0 \(\$2500\) no entra en ningún pedido/);
+  assert.equal(err.stage, 'giftcards');
+  assert.deepEqual(valid, []);
+  assert.equal(named(calls, 'createSaleOrder').length, 0);
+  assert.equal(named(calls, 'partner').length, 0);
+  assert.deepEqual(named(calls, 'markOrderError'), [['markOrderError', 'o1', err.message]]);
+});
