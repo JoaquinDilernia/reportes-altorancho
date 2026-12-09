@@ -64,11 +64,25 @@ export function paymentDiscountPct(payments, methodsById) {
   return Math.min(...payments.map((p) => methodOf(methodsById, p.methodId).discountPct));
 }
 
+// Costo de financiación para desempatar medios con el mismo descuento (como
+// en la feria): crédito con más cuotas > menos cuotas > GoCuotas > débito > el resto.
+function financingRank({ methodId, detailId }) {
+  if (methodId === 'credito') return 100 + (Number.parseInt(detailId, 10) || 1);
+  if (methodId === 'gocuotas') return 50;
+  if (methodId === 'debito') return 10;
+  return 0;
+}
+
+// Pago dividido: a Odoo va un solo medio, el de mayor costo: primero el de
+// menor descuento y, a igual descuento, el de mayor costo de financiación
+// (efectivo + débito + crédito 3 cuotas → crédito 3 cuotas).
 export function principalPayment(payments, methodsById) {
   if (!payments?.length) throw new Error('Cargá al menos un medio de pago');
   let best = payments[0];
   for (const p of payments) {
-    if (methodOf(methodsById, p.methodId).discountPct < methodOf(methodsById, best.methodId).discountPct) best = p;
+    const pct = methodOf(methodsById, p.methodId).discountPct;
+    const bestPct = methodOf(methodsById, best.methodId).discountPct;
+    if (pct < bestPct || (pct === bestPct && financingRank(p) > financingRank(best))) best = p;
   }
   return { methodId: best.methodId, detailId: best.detailId ?? null };
 }

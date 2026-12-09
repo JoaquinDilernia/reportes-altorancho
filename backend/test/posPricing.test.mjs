@@ -37,6 +37,15 @@ test('principalPayment: el de menor descuento va a Odoo', () => {
   assert.deepEqual(p, { methodId: 'credito', detailId: '6' });
 });
 
+test('principalPayment: a igual descuento va el de mayor costo de financiación', () => {
+  const m = new Map([...methodsById, ['debito', { id: 'debito', discountPct: 0 }], ['gocuotas', { id: 'gocuotas', discountPct: 0 }]]);
+  // BL-0018: efectivo + débito + crédito 3 cuotas → crédito 3 cuotas.
+  assert.deepEqual(principalPayment([{ methodId: 'efectivo' }, { methodId: 'debito' }, { methodId: 'credito', detailId: '3' }], m), { methodId: 'credito', detailId: '3' });
+  assert.deepEqual(principalPayment([{ methodId: 'credito', detailId: '3' }, { methodId: 'credito', detailId: '12' }], m), { methodId: 'credito', detailId: '12' });
+  assert.deepEqual(principalPayment([{ methodId: 'debito' }, { methodId: 'gocuotas' }], m), { methodId: 'gocuotas', detailId: null });
+  assert.deepEqual(principalPayment([{ methodId: 'gocuotas' }, { methodId: 'credito', detailId: '1' }], m), { methodId: 'credito', detailId: '1' });
+});
+
 test('computeTotals: ejemplo del spec (100.000, efectivo 15 %, extra 10 %)', () => {
   const t = computeTotals({
     lines: [{ qty: 1, basePrice: 60000 }, { qty: 2, basePrice: 20000 }, { qty: 5, basePrice: 999, status: 'eliminado' }],
