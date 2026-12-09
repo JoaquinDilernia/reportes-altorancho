@@ -51,15 +51,15 @@ export const DEFAULT_SETTINGS = {
   returnWindowDays: 30, // pasado este plazo la devolución se hace igual pero queda "fuera de plazo"
   creditOdooPaymentName: null, // payment.method de Odoo si se paga todo con saldo
   // Cierre de caja a Odoo (cobros etapa 2; cuentas y diarios verificados el 2026-12-02).
-  // Gastos: lista de ejemplo hasta que administración pase la real; "Otro" no
-  // tiene cuenta y se reclasifica al aprobar. Retiro: de la caja sin factura a
-  // CAIN Caja Interna (52), de la con factura a EFEPE Caja Mayorista Pesos (44).
+  // Gastos que puede sacar cada local (lista de administración, 2026-12-09;
+  // cuentas verificadas en Odoo). Retiro: de la caja sin factura a CAIN Caja
+  // Interna (52), de la con factura a EFEPE Caja Mayorista Pesos (44).
   cashClose: {
     expenseCategories: [
+      { id: 'mantenimiento', label: 'Mantenimiento y limpieza', accountCode: '5.1.2.01.120' },
+      { id: 'envios', label: 'Envíos', accountCode: '5.2.1.01.110' },
       { id: 'libreria', label: 'Librería', accountCode: '5.3.1.01.120' },
       { id: 'almacen', label: 'Almacén', accountCode: '5.2.1.01.140' },
-      { id: 'mantenimiento', label: 'Mantenimiento y limpieza', accountCode: '5.1.2.01.120' },
-      { id: 'otro', label: 'Otro', accountCode: null },
     ],
     withdrawalJournalIds: { internal: 52, fiscal: 44 },
     lossAccountCode: '999000000001',
