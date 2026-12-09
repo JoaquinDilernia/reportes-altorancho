@@ -363,3 +363,7 @@ test('saldoAmount: saldo + gift, pago único con saldo cubre todo lo que se cobr
   assert.equal(saldoAmount(order.payments, totals), totals.collect);
   assert.equal(totals.collect, 49995); // 66,67 % en Odoo
 });
+
+test('noInvoicePaymentError: Efectivo USD también puede ir sin factura', () => {
+  assert.equal(noInvoicePaymentError([{ methodId: 'efectivo_usd' }], false), null);
+});

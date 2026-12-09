@@ -254,7 +254,7 @@ test('validatePaymentMethod: pedido de n° de operación: required, optional o n
 
 test('DEFAULT_PAYMENT_METHODS: transferencia pide n° de operación; tarjetas opcional; efectivo y GoCuotas no', () => {
   const op = Object.fromEntries(DEFAULT_PAYMENT_METHODS.map((m) => [m.id, m.operation ?? null]));
-  assert.deepEqual(op, { efectivo: null, transferencia: 'required', debito: 'optional', credito: 'optional', gocuotas: null });
+  assert.deepEqual(op, { efectivo: null, efectivo_usd: null, transferencia: 'required', debito: 'optional', credito: 'optional', gocuotas: null });
 });
 
 test('withSettingsDefaults: cierre de caja con la lista de gastos, retiros a CAIN/EFEPE y cuentas de diferencia', () => {
@@ -269,4 +269,38 @@ test('withSettingsDefaults: cierre de caja con la lista de gastos, retiros a CAI
   const saved = withSettingsDefaults({ cashClose: { lossAccountCode: '1' } });
   assert.equal(saved.cashClose.lossAccountCode, '1');
   assert.deepEqual(saved.cashClose.withdrawalJournalIds, { internal: 52, fiscal: 44 });
+});
+
+import { USD_METHOD_ID, isUsdMethod, usdJournalId, paymentJournalId } from '../posConfig.mjs';
+
+test('Efectivo USD: medio inactivo en dólares, junto a Efectivo, que valida', () => {
+  const m = DEFAULT_PAYMENT_METHODS.find((x) => x.id === USD_METHOD_ID);
+  assert.equal(USD_METHOD_ID, 'efectivo_usd');
+  assert.equal(m.currency, 'USD');
+  assert.equal(m.active, false);
+  assert.equal(m.order, 1.5);
+  assert.equal(m.odooJournal, null);
+  assert.equal(isUsdMethod(m), true);
+  assert.equal(isUsdMethod(DEFAULT_PAYMENT_METHODS[0]), false);
+  assert.equal(isUsdMethod(null), false);
+  assert.deepEqual(validatePaymentMethod(m), []);
+  assert.equal(paymentJournalId(m, { cashJournalId: 9 }), null);
+});
+
+test('validatePaymentMethod: la moneda es ARS, USD o ninguna', () => {
+  const m = DEFAULT_PAYMENT_METHODS.find((x) => x.id === USD_METHOD_ID);
+  assert.ok(validatePaymentMethod({ ...m, currency: 'EUR' }).includes('Moneda inválida'));
+  assert.deepEqual(validatePaymentMethod({ ...m, currency: 'ARS' }), []);
+  assert.deepEqual(validatePaymentMethod({ ...m, currency: undefined }), []);
+});
+
+test('usdJournals: diarios de dólares por defecto, validados y elegidos según la factura', () => {
+  const s = withSettingsDefaults({});
+  assert.deepEqual(s.usdJournals, { internal: 45, fiscal: 71 });
+  assert.equal(usdJournalId({ invoiceMode: 'internal' }, s), 45);
+  assert.equal(usdJournalId({ invoiceMode: 'fiscal' }, s), 71);
+  assert.equal(usdJournalId({}, s), 71);
+  assert.ok(!validateSettings({ ...s }).some((e) => /dólares/.test(e)));
+  assert.ok(validateSettings({ ...s, usdJournals: { internal: 0, fiscal: 71 } }).some((e) => /dólares/.test(e)));
+  assert.ok(validateSettings({ ...s, usdJournals: { internal: 45, fiscal: 'x' } }).some((e) => /dólares/.test(e)));
 });

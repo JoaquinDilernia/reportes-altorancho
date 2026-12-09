@@ -197,7 +197,7 @@ export function exchangeInvoiceError(order, wantsInvoice, { locales, settings })
 }
 
 // Sin factura (venta interna o cambio sin factura) se cobra solo en efectivo.
-export const NO_INVOICE_METHODS = ['efectivo'];
+export const NO_INVOICE_METHODS = ['efectivo', 'efectivo_usd'];
 export function noInvoicePaymentError(payments, wantsInvoice) {
   if (wantsInvoice || !(payments ?? []).some((p) => !NO_INVOICE_METHODS.includes(p.methodId))) return null;
   return 'Sin factura se cobra solo en efectivo: cambiá el medio de pago o confirmá con factura';
