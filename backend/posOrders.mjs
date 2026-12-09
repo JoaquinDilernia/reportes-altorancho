@@ -25,6 +25,7 @@ import {
 } from './posLines.mjs';
 import { readReservations, checkAvailability, writeReservations } from './posStock.mjs';
 import { isValidCuit } from './feriaOdoo.mjs';
+import { giftTotal } from './posGiftCards.mjs';
 
 export const COLLECTION = 'pos_orders';
 const COUNTERS = 'pos_counters';
@@ -132,6 +133,7 @@ export function priceOrder(order, { methodsById, promotions, now }) {
     lines: order.lines, payments, methodsById, extraDiscount,
     shippingAmount: needsShipping(order.lines) ? (order.shipping?.amount ?? 0) : 0,
     homeServiceAmount: needsShipping(order.lines) ? (order.shipping?.homeServiceAmount ?? 0) : 0,
+    giftValue: giftTotal(order.giftCards ?? []),
   };
   const totals = order.returnLines?.length
     ? computeExchangeTotals({ ...args, returnValue: returnTotal(order.returnLines) })
@@ -152,6 +154,11 @@ export function claimPricing(order, { methodsById, promotions, now }) {
   }
   // Cambio/devolución sin nada para cobrar: no lleva medio de pago.
   if (exchange) {
+    const draft = priceOrder({ ...order, payments: [] }, { methodsById, promotions, now });
+    if (collectOf(draft.totals) === 0) return { payments: [], extraDiscount: draft.extraDiscount, totals: draft.totals };
+  }
+  // Gift cards que cubren toda la compra: no lleva medio de pago.
+  if (giftTotal(order.giftCards ?? []) > 0) {
     const draft = priceOrder({ ...order, payments: [] }, { methodsById, promotions, now });
     if (collectOf(draft.totals) === 0) return { payments: [], extraDiscount: draft.extraDiscount, totals: draft.totals };
   }
@@ -204,6 +211,16 @@ export function priceListErrors(order, settings) {
   const tagError = priceListTagError(priceList, order.customer, settings);
   if (tagError) errors.push(tagError);
   return errors;
+}
+
+// Gift cards: solo en ventas con factura, sin Directorio ni cambios. `invoiceMode`
+// es el que va a usar el reclamo (ya con el override de Directorio).
+export function giftCardErrors(order, invoiceMode) {
+  if (!giftTotal(order.giftCards ?? [])) return [];
+  if (isDirectorio(order)) return ['Las ventas a Directorio no admiten gift card'];
+  if ((order.returnLines ?? []).length) return ['Un cambio no admite gift card'];
+  if (invoiceMode === 'internal') return ['Con gift card la venta se confirma con factura'];
+  return [];
 }
 
 // La NC y el saldo son del cliente de la compra original (spec §5.3).
@@ -413,6 +430,7 @@ export async function setPriceList(orderId, user, priceList) {
     });
     const update = { priceList, lines, updatedAt: new Date() };
     if (priceList === 'directorio') {
+      if (giftTotal(order.giftCards ?? []) > 0) throw new Error('Quitá las gift cards antes de pasar a Directorio');
       assertPaymentsEditable(order, { payments: [] });
       Object.assign(update, { payments: [], discountChoice: null, wantsInvoice: false });
     }
@@ -660,6 +678,7 @@ export async function claimOrderForConfirm(orderId, user) {
     const wantsInvoice = directorio ? false : Boolean(order.wantsInvoice);
     const errors = validateCustomer(order.customer, { wantsInvoice });
     errors.push(...priceListErrors(order, settings));
+    errors.push(...giftCardErrors(order, invoiceModeOf({ ...order, wantsInvoice })));
     if (needsShipping(order.lines)) errors.push(...validateShipping(order.shipping));
     const exchange = Boolean(order.returnLines?.length);
     if (!activeLines(order.lines).length && !exchange) errors.push('El pedido no tiene productos');

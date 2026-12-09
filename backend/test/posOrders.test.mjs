@@ -314,3 +314,52 @@ test('validatePayments: opcional vacío o medio que no lo pide → sin número',
 test('validatePayments: n° de operación de más de 20 dígitos → inválido', () => {
   assert.throws(() => validatePayments([{ methodId: 'debito', operationNumber: '1'.repeat(21) }], opMethods), /N° de operación inválido para Tarjeta débito/);
 });
+
+import { giftCardErrors } from '../posOrders.mjs';
+
+const giftLines = [{ lineId: 'L1', qty: 1, basePrice: 150000, status: 'activo', delivery: 'ahora' }];
+const giftOrder = (extra = {}) => ({
+  lines: giftLines, payments: [{ methodId: 'efectivo' }], discountChoice: null, shipping: null, customer: { tagIds: [] },
+  giftCards: [{ code: 'GF0123456789', amount: 100000 }], ...extra,
+});
+const gnow = () => Date.now();
+
+test('priceOrder: con gift card cobra el resto, con el descuento solo sobre lo que no cubre la gift', () => {
+  const { totals } = priceOrder(giftOrder(), { methodsById, promotions: [], now: gnow() });
+  assert.equal(totals.giftValue, 100000);
+  assert.equal(totals.collect, 42500);
+});
+
+test('priceOrder: gift card mayor que la compra tira error', () => {
+  const order = giftOrder({ giftCards: [{ code: 'GF0123456789', amount: 200000 }] });
+  assert.throws(() => priceOrder(order, { methodsById, promotions: [], now: gnow() }), /gift cards suman/);
+});
+
+test('claimPricing: gift que cubre todo no pide medio de pago', () => {
+  const order = giftOrder({ payments: [], giftCards: [{ code: 'GF0123456789', amount: 150000 }] });
+  const { payments, totals } = claimPricing(order, { methodsById, promotions: [], now: gnow() });
+  assert.deepEqual(payments, []);
+  assert.equal(totals.collect, 0);
+});
+
+test('claimPricing: gift que no cubre todo sigue pidiendo pago', () => {
+  assert.throws(() => claimPricing(giftOrder({ payments: [] }), { methodsById, promotions: [], now: gnow() }));
+  const { payments, totals } = claimPricing(giftOrder(), { methodsById, promotions: [], now: gnow() });
+  assert.equal(payments.length, 1);
+  assert.equal(totals.collect, 42500);
+});
+
+test('giftCardErrors: Directorio, venta sin factura y cambio no admiten gift card; con factura sí', () => {
+  assert.deepEqual(giftCardErrors(giftOrder(), 'fiscal'), []);
+  assert.deepEqual(giftCardErrors(giftOrder({ giftCards: [] }), 'internal'), []);
+  assert.deepEqual(giftCardErrors(giftOrder({ priceList: 'directorio' }), 'internal'), ['Las ventas a Directorio no admiten gift card']);
+  assert.deepEqual(giftCardErrors(giftOrder(), 'internal'), ['Con gift card la venta se confirma con factura']);
+  assert.deepEqual(giftCardErrors(giftOrder({ returnLines: [{ rlId: 'R1' }] }), 'fiscal'), ['Un cambio no admite gift card']);
+});
+
+test('saldoAmount: saldo + gift, pago único con saldo cubre todo lo que se cobra', () => {
+  const order = giftOrder({ payments: [{ methodId: 'saldo' }] });
+  const { totals } = priceOrder(order, { methodsById: new Map([...methodsById, ['saldo', { id: 'saldo', label: 'Saldo', discountPct: 0, details: [] }]]), promotions: [], now: gnow() });
+  assert.equal(saldoAmount(order.payments, totals), totals.collect);
+  assert.equal(totals.collect, 50000);
+});
