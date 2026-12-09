@@ -7,6 +7,7 @@ import { ensureAuth, callKwReadWithRetry, docIdentityType, findIdentificationTyp
 import { planMoveLocations } from './feriaPlacement.mjs';
 import { netOfIva, round2 } from './posPricing.mjs';
 import { activeLines, shipsFromRolon, pickWebLots } from './posLines.mjs';
+import { giftNoteFor } from './posGiftCards.mjs';
 
 // Acceso a Odoo inyectable (los tests pasan uno falso): lecturas con
 // reintento de sesión, escrituras sin reintento (ver callKwReadWithRetry).
@@ -184,9 +185,9 @@ export function splitByOrigin(lines) {
 // Un pedido de Odoo por depósito de origen (spike S1b): primero el del local,
 // después el de Rolón; los grupos vacíos no van. El costo de envío va como
 // última línea del primer grupo que tiene una línea con envío (si ninguna lo
-// tiene, del primer grupo). Las gift cards no van como línea: ya están en
-// totals.lineDiscountPct. Puro.
-export function planOdooOrders({ lines, totals, locale, settings, shippingProductId, homeServiceProductId = null, internal = false }) {
+// tiene, del primer grupo). Las gift cards ya están en totals.lineDiscountPct:
+// solo van como línea de nota (sin precio) al final del primer pedido. Puro.
+export function planOdooOrders({ lines, totals, locale, settings, shippingProductId, homeServiceProductId = null, internal = false, giftCards = [] }) {
   const { local, rolon } = splitByOrigin(lines);
   const groups = [
     { group: 'local', warehouseId: locale.warehouseId, lines: local },
@@ -201,6 +202,8 @@ export function planOdooOrders({ lines, totals, locale, settings, shippingProduc
   if (homeServiceProductId && totals.homeService > 0 && target) {
     target.odooLines.push({ productId: homeServiceProductId, qty: 1, unitPrice: priceOf(totals.homeService, internal), discountPct: 0, ...noTaxes(internal) });
   }
+  const giftNote = giftNoteFor(giftCards);
+  if (giftNote && groups[0]) groups[0].odooLines.push({ displayType: 'line_note', name: giftNote });
   return groups;
 }
 

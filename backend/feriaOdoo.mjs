@@ -183,7 +183,8 @@ export function buildSaleOrderPayload({ partnerId, pricelistId, teamId, paymentM
   const payload = {
     partner_id: partnerId,
     pricelist_id: pricelistId,
-    order_line: lines.map(l => [0, 0, {
+    // Línea de nota (display_type 'line_note'): solo texto, sin producto ni precio.
+    order_line: lines.map(l => (l.displayType ? [0, 0, { display_type: l.displayType, name: l.name }] : [0, 0, {
       product_id: l.productId,
       product_uom_qty: l.qty,
       price_unit: l.unitPrice,
@@ -191,7 +192,7 @@ export function buildSaleOrderPayload({ partnerId, pricelistId, teamId, paymentM
       ...(l.name ? { name: l.name } : {}),
       // Venta interna: sin impuestos (el precio ya trae el IVA).
       ...(Array.isArray(l.taxIds) ? { tax_id: [[6, 0, l.taxIds]] } : {}),
-    }]),
+    }])),
   };
   if (teamId) payload.team_id = teamId;
   // payment_method_ids es un many2one (a pesar del sufijo _ids) a
