@@ -442,3 +442,34 @@ export async function findGiftCardProducts() {
     fields: ['id', 'default_code', 'lst_price'],
   });
 }
+
+// ---- Cotización del dólar en Odoo ----
+export const USD_CURRENCY_ID = 2;
+const FX_COMPANY_ID = 1;
+
+const usdRateDomain = (date) => [['currency_id', '=', USD_CURRENCY_ID], ['name', '=', date], ['company_id', '=', FX_COMPANY_ID]];
+
+async function readUsdRateRow(date, read) {
+  const rows = await read('res.currency.rate', 'search_read', [usdRateDomain(date)], { fields: ['inverse_company_rate'], limit: 1 });
+  return rows?.[0] ?? null;
+}
+
+// Pesos por dólar que Odoo tiene para `date`, o null si no hay cotización.
+export async function readOdooUsdRate(date, read = callKwReadWithRetry) {
+  const row = await readUsdRateRow(date, read);
+  return row ? row.inverse_company_rate : null;
+}
+
+// Escribe la cotización USD del día sin pisar una existente: si ya hay una igual
+// devuelve su id; si hay otra distinta tira error. Devuelve el id del registro.
+export async function writeOdooUsdRate(date, rate, { read = callKwReadWithRetry, write = callKw, auth = ensureAuth } = {}) {
+  const row = await readUsdRateRow(date, read);
+  if (row) {
+    if (Math.abs(row.inverse_company_rate - rate) < 0.005) return row.id;
+    throw new Error(`Odoo ya tiene otra cotización USD para ${date}: ${row.inverse_company_rate}`);
+  }
+  await auth();
+  return write('res.currency.rate', 'create', [{
+    currency_id: USD_CURRENCY_ID, name: date, company_id: FX_COMPANY_ID, inverse_company_rate: rate,
+  }]);
+}

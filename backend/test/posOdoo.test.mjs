@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildPartnerVals, partnerUpdate, buildOdooOrderLines, splitByOrigin, pickupLabelFor, deliveryNoteFor, orderNoteFor,
   planOdooOrders, shippingPartnerKindFor, firstLegMoves, alignFirstLegMoves, findSaleOrdersByRef, readOrderStates, pickDirectMethodLine, findDirectPaymentMethodLineId,
+  USD_CURRENCY_ID, readOdooUsdRate, writeOdooUsdRate,
 } from '../posOdoo.mjs';
 import { DEFAULT_LOCALES, DEFAULT_SETTINGS } from '../posConfig.mjs';
 
@@ -332,3 +333,48 @@ test('pickDirectMethodLine: saliente → la línea saliente con la cuenta de la 
   assert.equal(pickDirectMethodLine(cajaInternaBelgrano, [directLine(140), outboundPending, outbound], 'outbound'), 154);
 });
 
+
+// ---- Cotización USD en Odoo ----
+const noAuth = async () => {};
+const fakeRates = (rows) => {
+  const calls = { read: [], write: [] };
+  return {
+    calls,
+    read: async (model, method, args, kw) => { calls.read.push({ model, method, args, kw }); return rows; },
+    write: async (model, method, args) => { calls.write.push({ model, method, args }); return 77; },
+    auth: noAuth,
+  };
+};
+
+test('readOdooUsdRate: sin resultados devuelve null', async () => {
+  const io = fakeRates([]);
+  assert.equal(await readOdooUsdRate('2026-12-09', io.read), null);
+  assert.equal(USD_CURRENCY_ID, 2);
+  assert.deepEqual(io.calls.read[0].args[0], [['currency_id', '=', 2], ['name', '=', '2026-12-09'], ['company_id', '=', 1]]);
+});
+
+test('readOdooUsdRate: devuelve inverse_company_rate', async () => {
+  const io = fakeRates([{ id: 5, inverse_company_rate: 1665 }]);
+  assert.equal(await readOdooUsdRate('2026-12-09', io.read), 1665);
+});
+
+test('writeOdooUsdRate: sin cotización del día crea con los valores exactos y devuelve el id', async () => {
+  const io = fakeRates([]);
+  assert.equal(await writeOdooUsdRate('2026-12-09', 1665, io), 77);
+  assert.deepEqual(io.calls.write, [{
+    model: 'res.currency.rate', method: 'create',
+    args: [{ currency_id: 2, name: '2026-12-09', company_id: 1, inverse_company_rate: 1665 }],
+  }]);
+});
+
+test('writeOdooUsdRate: si ya hay una igual no crea y devuelve su id', async () => {
+  const io = fakeRates([{ id: 5, inverse_company_rate: 1665 }]);
+  assert.equal(await writeOdooUsdRate('2026-12-09', 1665, io), 5);
+  assert.equal(io.calls.write.length, 0);
+});
+
+test('writeOdooUsdRate: si hay una distinta tira y nunca la pisa', async () => {
+  const io = fakeRates([{ id: 5, inverse_company_rate: 1600 }]);
+  await assert.rejects(() => writeOdooUsdRate('2026-12-09', 1665, io), /ya tiene otra cotización USD/);
+  assert.equal(io.calls.write.length, 0);
+});

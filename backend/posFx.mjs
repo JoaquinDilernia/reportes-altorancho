@@ -3,6 +3,7 @@
 import { getDb } from './firestore.mjs';
 import { httpError } from './posHttp.mjs';
 import { round2 } from './posPricing.mjs';
+import { writeOdooUsdRate } from './posOdoo.mjs';
 
 const BLUE_URL = 'https://dolarapi.com/v1/dolares/blue';
 const COLLECTION = 'pos_fx';
@@ -33,8 +34,8 @@ export async function getDailyRate(date = fxDateOf(), db = getDb()) {
 }
 
 // Devuelve la cotización del día; si no está, la trae, la guarda y la escribe en Odoo.
-// writeOdooRate(date, rate) es opcional: un fallo de Odoo queda en odooError y no tira.
-export async function ensureDailyRate({ date = fxDateOf(), db = getDb(), fetchImpl, writeOdooRate } = {}) {
+// writeOdooRate(date, rate) por defecto escribe en Odoo (writeOdooUsdRate); pasar null lo omite: un fallo de Odoo queda en odooError y no tira.
+export async function ensureDailyRate({ date = fxDateOf(), db = getDb(), fetchImpl, writeOdooRate = writeOdooUsdRate } = {}) {
   const existing = await getDailyRate(date, db);
   if (existing) return existing;
 

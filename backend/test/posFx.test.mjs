@@ -92,7 +92,7 @@ test('ensureDailyRate: si otro la creó antes devuelve la existente', async () =
       throw Object.assign(new Error('ALREADY_EXISTS'), { code: 6 });
     } }) };
   };
-  const r = await ensureDailyRate({ date: '2026-12-09', db, fetchImpl: blueFetch() });
+  const r = await ensureDailyRate({ date: '2026-12-09', db, fetchImpl: blueFetch(), writeOdooRate: null });
   assert.equal(r.rate, 1700);
 });
 
