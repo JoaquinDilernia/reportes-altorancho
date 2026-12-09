@@ -20,6 +20,7 @@ import { listCustomerCredits } from './posCredits.mjs';
 import { paymentsOf, addSessionMovementOnce } from './posCash.mjs';
 import { todayArg } from './posReturnsOdoo.mjs';
 import { deactivateGiftCards, markGiftCardsUsed, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
+import { receiveGiftStock } from './posGiftStock.mjs';
 
 const RETRY_EVERY_MS = 3 * 60 * 1000;
 
@@ -120,6 +121,7 @@ function defaultDeps() {
     saveOdooPayments: orders.saveOdooPayments, saveOdooRefund: orders.saveOdooRefund,
     claimOrderForConfirm: orders.claimOrderForConfirm, markOrderError: orders.markOrderError, loadCtx,
     deactivateGiftCards: (order) => deactivateGiftCards(order), markGiftCardsUsed: (order) => markGiftCardsUsed(order),
+    receiveGiftStock: (odooOrderId, productIds) => receiveGiftStock(odooOrderId, productIds),
   };
 }
 
@@ -198,7 +200,7 @@ export async function moveWebStockToRolon(order, ctx, deps) {
 }
 
 // Los pedidos de Odoo de la venta. Puro. Las gift cards ya están en el % de
-// descuento de línea de totals; van además como línea de nota.
+// descuento de línea de totals; van además como línea GFT en −1 a $0.
 export const planOrdersFor = (order, ctx, { shippingProductId = null, homeServiceProductId = null } = {}) => odoo.planOdooOrders({
   lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId, homeServiceProductId,
   internal: isInternal(order), giftCards: order.giftCards,
@@ -358,6 +360,16 @@ export async function runPostConfirmSteps(order, user, ctx, deps = defaultDeps()
       await deps.markLinesDelivered(order.id, ahora.map((l) => l.lineId), user);
     } catch (err) {
       warnings.push(`Venta confirmada, pero no se pudo validar la entrega en el acto (${err.message}): validá PICK y OUT en Odoo`);
+    }
+  }
+  // Gift cards: la línea GFT en −1 las devuelve al stock del local (primer pedido). Reintentable.
+  const giftProductIds = [...new Set((order.giftCards ?? []).map((g) => g.productId).filter(Boolean))];
+  const giftOrderId = odooOrders[0]?.odooOrderId;
+  if (giftProductIds.length && giftOrderId && deps.receiveGiftStock) {
+    try {
+      await deps.receiveGiftStock(giftOrderId, giftProductIds);
+    } catch (err) {
+      warnings.push(`No se pudo ingresar la gift card al stock (${err.message}): validá la devolución en Odoo`);
     }
   }
   if (warnings.length) await deps.setOrderWarning(order.id, warnings.join(' · '));
