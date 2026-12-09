@@ -19,7 +19,7 @@ import { confirmReturnOrder, defaultReturnDeps, applyCreditNotesStep } from './p
 import { listCustomerCredits } from './posCredits.mjs';
 import { paymentsOf, addSessionMovementOnce } from './posCash.mjs';
 import { todayArg } from './posReturnsOdoo.mjs';
-import { deactivateGiftCards, markGiftCardsUsed } from './posGiftCardsService.mjs';
+import { deactivateGiftCards, markGiftCardsUsed, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
 
 const RETRY_EVERY_MS = 3 * 60 * 1000;
 

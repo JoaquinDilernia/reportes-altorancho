@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakeFirestore } from './helpers/fakeFirestore.mjs';
-import { addGiftCard, removeGiftCard, deactivateGiftCards, markGiftCardsUsed } from '../posGiftCardsService.mjs';
+import { addGiftCard, removeGiftCard, deactivateGiftCards, markGiftCardsUsed, releaseGiftCards } from '../posGiftCardsService.mjs';
 
 const CODE = 'GF0423E6FDA0';
 const user = { id: 'c1', role: 'caja', localId: 'LL' };
@@ -111,12 +111,35 @@ test('removeGiftCard: la saca de la orden y borra la reserva', async () => {
   await addGiftCard('o1', user, CODE, deps);
 });
 
-test('removeGiftCard: si ya se desactivó, hay que anular la venta', async () => {
+test('removeGiftCard: si ya figura usada, hay que anular la venta', async () => {
   const { db, deps } = await setup();
   await addGiftCard('o1', user, CODE, deps);
-  await db.collection('pos_gift_cards').doc(CODE).update({ state: 'desactivado' });
+  await db.collection('pos_gift_cards').doc(CODE).update({ state: 'usado' });
   await assert.rejects(removeGiftCard('o1', user, CODE, deps), /Esta gift card ya se desactivó: anulá la venta/);
   assert.equal((await stored(db)).giftCards.length, 1);
+});
+
+test('removeGiftCard: desactivada en Tiendanube → la reactiva, la saca y borra la reserva', async () => {
+  const { db, deps } = await setup({ order: { status: 'error' } });
+  await addGiftCard('o1', user, CODE, deps);
+  await db.collection('pos_gift_cards').doc(CODE).update({ state: 'desactivado' });
+  const valid = [];
+  const order = await removeGiftCard('o1', user, CODE, { ...deps, setCouponValid: async (id, v) => { valid.push([id, v]); } });
+  assert.deepEqual(valid, [[555, true]]);
+  assert.deepEqual(order.giftCards, []);
+  assert.deepEqual((await stored(db)).giftCards, []);
+  assert.equal(await reservation(db), null);
+});
+
+test('removeGiftCard: desactivada y Tiendanube falla → no cambia nada', async () => {
+  const { db, deps } = await setup({ order: { status: 'error' } });
+  await addGiftCard('o1', user, CODE, deps);
+  await db.collection('pos_gift_cards').doc(CODE).update({ state: 'desactivado' });
+  const fail = async () => { throw new Error('Tiendanube API error 500: boom'); };
+  await assert.rejects(removeGiftCard('o1', user, CODE, { ...deps, setCouponValid: fail }),
+    /^Error: No se pudo reactivar GF0423E6FDA0 en Tiendanube: Tiendanube API error 500: boom\. Probá de nuevo$/);
+  assert.equal((await stored(db)).giftCards.length, 1);
+  assert.equal((await reservation(db)).state, 'desactivado');
 });
 
 test('removeGiftCard: código que no está en la orden', async () => {
@@ -256,4 +279,42 @@ test('markGiftCardsUsed: las reservas de la orden pasan a usado; las de otra ven
   await markGiftCardsUsed(order, deps);
   assert.equal((await reservation(db, CODE)).state, 'usado');
   assert.equal((await reservation(db, CODE2)).state, 'desactivado');
+});
+
+// ---- Anulación: liberar y reactivar ----
+
+test('releaseGiftCards: desactivada o usada → reactiva en Tiendanube y borra la reserva', async () => {
+  const { db, deps, order, valid } = await setupConfirm({ reservations: { [CODE]: { state: 'desactivado' }, [CODE2]: { state: 'usado' } } });
+  const { warnings } = await releaseGiftCards(order, deps);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(valid, [[555, true], [777, true]]);
+  assert.equal(await reservation(db, CODE), null);
+  assert.equal(await reservation(db, CODE2), null);
+});
+
+test('releaseGiftCards: reservada → no toca Tiendanube y borra la reserva', async () => {
+  const { db, deps, order, valid } = await setupConfirm();
+  const { warnings } = await releaseGiftCards(order, deps);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(valid, []);
+  assert.equal(await reservation(db, CODE), null);
+  assert.equal(await reservation(db, CODE2), null);
+});
+
+test('releaseGiftCards: Tiendanube falla → aviso, la reserva queda y sigue con las demás', async () => {
+  const { db, deps, order } = await setupConfirm({
+    reservations: { [CODE]: { state: 'desactivado' }, [CODE2]: { state: 'desactivado' } },
+    failValid: (id) => id === 555,
+  });
+  const { warnings } = await releaseGiftCards(order, deps);
+  assert.deepEqual(warnings, ['No se pudo reactivar GF0423E6FDA0 en Tiendanube: reactivala a mano']);
+  assert.equal((await reservation(db, CODE)).state, 'desactivado');
+  assert.equal(await reservation(db, CODE2), null);
+});
+
+test('releaseGiftCards: no toca reservas de otra orden', async () => {
+  const { db, deps, order, valid } = await setupConfirm({ reservations: { [CODE]: { state: 'desactivado', orderId: 'otra' } } });
+  await releaseGiftCards(order, deps);
+  assert.deepEqual(valid, []);
+  assert.equal((await reservation(db, CODE)).orderId, 'otra');
 });

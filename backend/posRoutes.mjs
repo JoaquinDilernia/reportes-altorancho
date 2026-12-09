@@ -16,7 +16,7 @@ import { listPromotions, listActivePromotions, savePromotion } from './posPromot
 import { searchCatalog, fetchFreeStock, groupStock, stockLocationIds } from './posCatalog.mjs';
 import { readReservationsFor, appReservedFor } from './posStock.mjs';
 import * as orders from './posOrders.mjs';
-import { addGiftCard, removeGiftCard } from './posGiftCardsService.mjs';
+import { addGiftCard, removeGiftCard, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
 import { claimAndConfirmPos, annulPosOrder, invoicePosOrder, invoicingEnabledFor, payInvoiceAfterRetry, isInternal } from './posConfirm.mjs';
 import { findPartnerForLookup, listOdooOptions } from './posOdoo.mjs';
 import { lookupArca } from './posArca.mjs';
@@ -343,7 +343,7 @@ router.post('/orders/:id/annul', ...cajas, handle(async (req) => {
   if (!['pendiente', 'error'].includes(order.status) || inOdoo) {
     throw new Error('El pedido ya existe en Odoo: resolvelo en Odoo');
   }
-  return orders.markOrderAnnulled(order.id, user.name, req.body?.reason);
+  return annulOrderReleasingGifts(order.id, user.name, req.body?.reason);
 }));
 
 router.get('/history', ...cajas, handle(async (req) => {

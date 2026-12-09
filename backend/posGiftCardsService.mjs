@@ -4,7 +4,7 @@ import { getDb } from './firestore.mjs';
 import { findCouponByCode as tnFindCouponByCode, setCouponValid as tnSetCouponValid } from './tiendanube.mjs';
 import { findGiftCardProducts as odooFindGiftCardProducts } from './posOdoo.mjs';
 import { isDirectorio } from './posPricing.mjs';
-import { assertDraftEditable, COLLECTION } from './posOrders.mjs';
+import { assertDraftEditable, COLLECTION, markOrderAnnulled, setOrderWarning } from './posOrders.mjs';
 import { normalizeGiftCode, isGiftCode, giftCouponError, giftAmountOf, pickGiftProduct } from './posGiftCards.mjs';
 
 export const GIFT_COLLECTION = 'pos_gift_cards';
@@ -72,10 +72,24 @@ export async function addGiftCard(orderId, user, rawCode, deps = {}) {
 }
 
 export async function removeGiftCard(orderId, user, rawCode, deps = {}) {
-  const { db } = { ...defaultDeps(), ...deps };
+  const { db, setCouponValid } = { ...defaultDeps(), ...deps };
   const code = normalizeGiftCode(rawCode);
   const orderRef = db.collection(COLLECTION).doc(orderId);
   const giftRef = db.collection(GIFT_COLLECTION).doc(code);
+  // Una orden en error sin Odoo sigue editable y sus gifts pueden estar ya
+  // desactivadas en Tiendanube: se reactivan (fuera de la transacción) antes de sacarlas.
+  const first = await readOrder(db, orderId);
+  if (first.localId !== user.localId) throw forbidden();
+  assertDraftEditable(first);
+  const firstRes = (await giftRef.get()).data?.() ?? null;
+  const gift = (first.giftCards ?? []).find((g) => g.code === code);
+  if (gift && firstRes && firstRes.orderId === orderId && firstRes.state === 'desactivado') {
+    try {
+      await setCouponValid(gift.couponId, true);
+    } catch (err) {
+      throw new Error(`No se pudo reactivar ${code} en Tiendanube: ${err.message}. Probá de nuevo`);
+    }
+  }
   return db.runTransaction(async (tx) => {
     const [orderSnap, giftSnap] = await Promise.all([tx.get(orderRef), tx.get(giftRef)]);
     if (!orderSnap.exists) throw new Error('Pedido no encontrado');
@@ -84,7 +98,7 @@ export async function removeGiftCard(orderId, user, rawCode, deps = {}) {
     assertDraftEditable(order);
     if (!(order.giftCards ?? []).some((g) => g.code === code)) throw new Error('Esa gift card no está cargada en esta venta');
     const res = giftSnap.exists ? giftSnap.data() : null;
-    if (res && res.orderId === orderId && res.state !== 'reservado') throw new Error('Esta gift card ya se desactivó: anulá la venta');
+    if (res && res.orderId === orderId && res.state === 'usado') throw new Error('Esta gift card ya se desactivó: anulá la venta');
     const giftCards = order.giftCards.filter((g) => g.code !== code);
     const now = new Date();
     if (res && res.orderId === orderId) tx.delete(giftRef);
@@ -151,4 +165,53 @@ export async function markGiftCardsUsed(order, deps = {}) {
     if (!snap.exists || snap.data().orderId !== order.id) continue;
     await ref.update({ state: 'usado', updatedAt: new Date() });
   }
+}
+
+// ---- Anulación ----
+
+// La venta se anuló (la transacción ya hizo commit): cada reserva de la orden
+// se libera. Las desactivadas/usadas se reactivan en Tiendanube primero; si eso
+// falla la reserva queda y se devuelve un aviso. Nunca tira.
+export async function releaseGiftCards(order, deps = {}) {
+  const warnings = [];
+  try {
+    const { db, setCouponValid } = { ...defaultDeps(), ...deps };
+    for (const gift of order.giftCards ?? []) {
+      try {
+        const ref = db.collection(GIFT_COLLECTION).doc(gift.code);
+        const snap = await ref.get();
+        if (!snap.exists) continue;
+        const res = snap.data();
+        if (res.orderId !== order.id) continue;
+        if (res.state === 'desactivado' || res.state === 'usado') {
+          try {
+            await setCouponValid(gift.couponId, true);
+          } catch (err) {
+            console.warn(`[giftcards] no se pudo reactivar ${gift.code}: ${err.message}`);
+            warnings.push(`No se pudo reactivar ${gift.code} en Tiendanube: reactivala a mano`);
+            continue;
+          }
+        }
+        await ref.delete();
+      } catch (err) {
+        console.warn(`[giftcards] no se pudo liberar ${gift.code}: ${err.message}`);
+        warnings.push(`No se pudo liberar ${gift.code}: revisala a mano`);
+      }
+    }
+  } catch (err) {
+    console.warn(`[giftcards] release falló: ${err.message}`);
+    warnings.push('No se pudieron liberar las gift cards: revisalas a mano');
+  }
+  return { warnings };
+}
+
+// Anula la orden en la app y libera sus gift cards; los avisos quedan en la orden.
+export async function annulOrderReleasingGifts(id, user, reason) {
+  const annulled = await markOrderAnnulled(id, user, reason);
+  if (!(annulled.giftCards ?? []).length) return annulled;
+  const { warnings } = await releaseGiftCards(annulled);
+  if (!warnings.length) return annulled;
+  const warning = [annulled.warning, ...warnings].filter(Boolean).join(' · ');
+  try { await setOrderWarning(id, warning); } catch (err) { console.warn(`[giftcards] no se pudo guardar el aviso: ${err.message}`); }
+  return { ...annulled, warning };
 }
