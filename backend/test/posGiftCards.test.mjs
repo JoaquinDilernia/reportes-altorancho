@@ -10,6 +10,9 @@ test('normaliza código con espacios y minúsculas', () => {
   assert.equal(normalizeGiftCode(' gf7d f5d4 3414 '), 'GF7DF5D43414');
   assert.equal(normalizeGiftCode('gf7d-f5d4-3414'), 'GF7DF5D43414');
   assert.equal(isGiftCode('GF7DF5D43414'), true);
+  assert.equal(isGiftCode('GF129BB2E0'), true); // gifts viejas: GF + 8
+  assert.equal(isGiftCode('GF129BB2E'), false);
+  assert.equal(isGiftCode('GF129BB2E0A'), false);
   assert.equal(isGiftCode('VERANO10'), false);
 });
 test('giftCouponError', () => {
