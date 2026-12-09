@@ -83,14 +83,17 @@ export async function removeGiftCard(orderId, user, rawCode, deps = {}) {
   assertDraftEditable(first);
   const firstRes = (await giftRef.get()).data?.() ?? null;
   const gift = (first.giftCards ?? []).find((g) => g.code === code);
+  let reactivated = false;
   if (gift && firstRes && firstRes.orderId === orderId && firstRes.state === 'desactivado') {
     try {
       await setCouponValid(gift.couponId, true);
     } catch (err) {
       throw new Error(`No se pudo reactivar ${code} en Tiendanube: ${err.message}. Probá de nuevo`);
     }
+    reactivated = true;
   }
-  return db.runTransaction(async (tx) => {
+  try {
+  return await db.runTransaction(async (tx) => {
     const [orderSnap, giftSnap] = await Promise.all([tx.get(orderRef), tx.get(giftRef)]);
     if (!orderSnap.exists) throw new Error('Pedido no encontrado');
     const order = { id: orderSnap.id, ...orderSnap.data() };
@@ -105,6 +108,15 @@ export async function removeGiftCard(orderId, user, rawCode, deps = {}) {
     tx.update(orderRef, { giftCards, updatedAt: now });
     return { ...order, giftCards, updatedAt: now };
   });
+  } catch (err) {
+    // La reserva sigue 'desactivado': el cupón no puede quedar válido en Tiendanube.
+    if (reactivated) {
+      try { await setCouponValid(gift.couponId, false); } catch (e) {
+        console.warn(`[giftcards] no se pudo volver a desactivar ${code}: ${e.message}`);
+      }
+    }
+    throw err;
+  }
 }
 
 // ---- Confirmación ----
@@ -214,7 +226,7 @@ export async function annulOrderReleasingGifts(id, user, reason, deps = {}) {
   const saveWarning = deps.setOrderWarning ?? setOrderWarning;
   const annulled = await annul(id, user, reason);
   if (!(annulled.giftCards ?? []).length) return annulled;
-  const { warnings } = await release(annulled, deps);
+  const { warnings } = await release(annulled, Object.fromEntries(["db", "setCouponValid"].filter((k) => deps[k]).map((k) => [k, deps[k]])));
   if (!warnings.length) return annulled;
   const warning = [annulled.warning, ...warnings].filter(Boolean).join(' · ');
   try { await saveWarning(id, warning); } catch (err) { console.warn(`[giftcards] no se pudo guardar el aviso: ${err.message}`); }

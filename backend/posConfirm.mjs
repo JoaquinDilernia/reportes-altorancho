@@ -674,10 +674,10 @@ export function startPosAutoRetry() {
 
 // ---- Anulación ----
 
-const annulDeps = () => ({
+export const annulDeps = () => ({
   getOrder: orders.getOrder, hasDeliveredMoves: odoo.hasDeliveredMoves, hasDoneTransfers: odoo.hasDoneTransfers,
   findOrderInvoices: odoo.findOrderInvoices, readOrderStates: odoo.readOrderStates,
-  cancelSaleOrder: odoo.cancelSaleOrder, markOrderAnnulled: orders.markOrderAnnulled,
+  cancelSaleOrder: odoo.cancelSaleOrder, markOrderAnnulled: annulOrderReleasingGifts,
 });
 
 // Anular una venta confirmada sin factura y sin nada movido. Con factura hace

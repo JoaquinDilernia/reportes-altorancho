@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  confirmPosOrder, pairOdooLineIds, invoicingEnabledFor, invoicePosOrder, annulPosOrder, claimAndConfirmPos, runPostConfirmSteps, odooPricelistId, planInvoicePayments, payInvoiceStep, cambioTransferAmount, refundBoxOf, refundCashStep,
+  confirmPosOrder, pairOdooLineIds, invoicingEnabledFor, invoicePosOrder, annulPosOrder, annulDeps as defaultAnnulDeps, claimAndConfirmPos, runPostConfirmSteps, odooPricelistId, planInvoicePayments, payInvoiceStep, cambioTransferAmount, refundBoxOf, refundCashStep,
 } from '../posConfirm.mjs';
 import { DEFAULT_LOCALES, DEFAULT_SETTINGS, DEFAULT_PAYMENT_METHODS, DEFAULT_PAYMENT_JOURNALS } from '../posConfig.mjs';
+import { annulOrderReleasingGifts } from '../posGiftCardsService.mjs';
 
 const ctx = {
   locale: DEFAULT_LOCALES[0], locales: DEFAULT_LOCALES, settings: DEFAULT_SETTINGS,
@@ -905,4 +906,8 @@ test('claimAndConfirmPos: gift que no entra en ningún pedido → error antes de
   assert.equal(named(calls, 'createSaleOrder').length, 0);
   assert.equal(named(calls, 'partner').length, 0);
   assert.deepEqual(named(calls, 'markOrderError'), [['markOrderError', 'o1', err.message]]);
+});
+
+test('annulPosOrder: las deps por defecto anulan liberando las gift cards', () => {
+  assert.equal(defaultAnnulDeps().markOrderAnnulled, annulOrderReleasingGifts);
 });

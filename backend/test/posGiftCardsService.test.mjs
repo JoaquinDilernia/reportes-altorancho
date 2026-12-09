@@ -345,3 +345,14 @@ test('annulOrderReleasingGifts: sin gifts o sin avisos no libera ni guarda; si f
   const r = await annulOrderReleasingGifts('o1', 'Ana', '', { ...base, releaseGiftCards: async () => ({ warnings: ['w'] }), markOrderAnnulled: async () => ({ id: 'o1', giftCards: [{ code: CODE }] }) });
   assert.equal(r.warning, 'w');
 });
+
+test('removeGiftCard: si la transacción falla tras reactivar, vuelve a desactivar y relanza el error', async () => {
+  const { db, deps } = await setup({ order: { status: 'error' } });
+  await addGiftCard('o1', user, CODE, deps);
+  await db.collection('pos_gift_cards').doc(CODE).update({ state: 'desactivado' });
+  const valid = [];
+  const failingDb = { collection: (n) => db.collection(n), runTransaction: async () => { throw new Error('tx boom'); } };
+  await assert.rejects(removeGiftCard('o1', user, CODE, { ...deps, db: failingDb, setCouponValid: async (id, v) => { valid.push([id, v]); } }), /tx boom/);
+  assert.deepEqual(valid, [[555, true], [555, false]]);
+  assert.equal((await reservation(db)).state, 'desactivado');
+});
