@@ -4,6 +4,8 @@ import { getDb } from './firestore.mjs';
 import { httpError } from './posHttp.mjs';
 import { round2 } from './posPricing.mjs';
 import { writeOdooUsdRate } from './posOdoo.mjs';
+import { pesos } from './posFormat.mjs';
+import { USD_METHOD_ID } from './posConfig.mjs';
 
 const BLUE_URL = 'https://dolarapi.com/v1/dolares/blue';
 const COLLECTION = 'pos_fx';
@@ -70,4 +72,35 @@ export async function ensureDailyRate({ date = fxDateOf(), db = getDb(), fetchIm
     return { ...doc, odooError };
   }
   return doc;
+}
+
+const dollars = (n) => `US$ ${n.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+// Cobro en dólares: fija en el pago de Efectivo USD los pesos que aplica
+// (`amount`), los dólares, el vuelto (pesos enteros) y la cotización usada.
+// Tolerancia: un centavo de dólar en pesos. Con más de un medio no hay vuelto.
+export function settleUsdPayments(payments, { rate, due }) {
+  const i = payments.findIndex((p) => p.methodId === USD_METHOD_ID);
+  if (i === -1) return payments;
+  const converted = round2(payments[i].usd * rate);
+  const tol = round2(rate * 0.01);
+  let amount;
+  let change = 0;
+  if (payments.length === 1) {
+    if (converted < due - tol) {
+      // Lo que falta, en centavos de dólar y redondeado para arriba.
+      const missing = Math.ceil(Math.round(((due - converted) / rate) * 1e4) / 100) / 100;
+      throw new Error(`Faltan ${dollars(missing)} para cubrir el total de ${pesos(due)}`);
+    }
+    amount = due;
+    if (converted > due) change = Math.round(converted - due);
+  } else {
+    const others = round2(payments.reduce((sum, p, j) => (j === i ? sum : sum + p.amount), 0));
+    const paid = round2(converted + others);
+    if (Math.abs(paid - due) > tol) {
+      throw new Error(`Los pagos suman ${pesos(paid)} y el total es ${pesos(due)}: corregí los montos del pago dividido`);
+    }
+    amount = round2(due - others);
+  }
+  return payments.map((p, j) => (j === i ? { ...p, amount, change, rate } : p));
 }

@@ -7,8 +7,10 @@
 import { getDb } from './firestore.mjs';
 import {
   getLocale, getLocales, getSettings, getPaymentMethodsById, originLocationId, localeIdsOf, resolveOdooPaymentName,
-  returnDestinationsOf, isInternalJournal,
+  returnDestinationsOf, isInternalJournal, isUsdMethod,
 } from './posConfig.mjs';
+import { ensureDailyRate, settleUsdPayments } from './posFx.mjs';
+import { httpError } from './posHttp.mjs';
 import {
   computeTotals, computeExchangeTotals, collectOf, round2, assertPriceList, isDirectorio, priceListTagError,
 } from './posPricing.mjs';
@@ -76,7 +78,7 @@ export function validateCustomer(c, { wantsInvoice }) {
 export function validatePayments(payments, methodsById) {
   if (!Array.isArray(payments) || !payments.length) throw new Error('Cargá al menos un medio de pago');
   const seen = new Set();
-  return payments.map(({ methodId, detailId = null, amount = null, operationNumber = null }) => {
+  return payments.map(({ methodId, detailId = null, amount = null, operationNumber = null, usd = null }) => {
     const method = methodsById.get(methodId);
     if (!method || method.active === false) throw new Error(`Medio de pago inválido: ${methodId}`);
     resolveOdooPaymentName(method, detailId); // tira si falta el detalle (cuotas)
@@ -85,11 +87,20 @@ export function validatePayments(payments, methodsById) {
     seen.add(key);
     const op = operationNumberFor(method, operationNumber);
     const withOp = (p) => (op ? { ...p, operationNumber: op } : p);
+    // Efectivo USD: la caja carga los dólares; los pesos los calcula el servidor al confirmar.
+    if (isUsdMethod(method)) return withOp({ methodId, detailId, amount: null, usd: usdAmountOf(usd) });
     if (payments.length === 1) return withOp({ methodId, detailId, amount: null });
     const n = typeof amount === 'string' && amount.trim() !== '' ? Number(amount) : amount;
     if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) throw new Error(`Monto inválido para ${method.label}`);
     return withOp({ methodId, detailId, amount: round2(n) });
   });
+}
+
+// Dólares entregados en Efectivo USD: obligatorios y a centavos.
+function usdAmountOf(raw) {
+  const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) throw new Error('Monto en dólares inválido para Efectivo USD');
+  return round2(n);
 }
 
 // N° de operación de Mercado Pago (ticket del posnet o comprobante de la
@@ -142,8 +153,37 @@ export function priceOrder(order, { methodsById, promotions, now }) {
   return { extraDiscount, totals: directorio ? { ...totals, collect: 0 } : totals };
 }
 
+// ---- Ventas en dólares ----
+const USD_NO_GIFT_OR_EXCHANGE = 'Una venta en dólares no admite gift card ni cambio';
+const NO_RATE_CONFIRM = 'No hay cotización del dólar de hoy: no se puede confirmar una venta en dólares';
+
+export const hasUsdPayment = (payments, methodsById) => (payments ?? []).some((p) => isUsdMethod(methodsById.get(p.methodId)));
+
+function assertUsdSale(order) {
+  if (giftTotal(order.giftCards ?? []) > 0 || (order.returnLines ?? []).length) throw new Error(USD_NO_GIFT_OR_EXCHANGE);
+}
+
+// Cotización para confirmar el pedido (antes de la transacción): solo si paga
+// en Efectivo USD. Pedido ya en Odoo: reusa la guardada (sus precios ya quedaron).
+// `ensureRate` se inyecta en los tests.
+export async function orderFx(order, { methodsById, ensureRate = ensureDailyRate }) {
+  if (order.odooOrderId && order.totals) return order.fx ?? null;
+  if (isDirectorio(order) || !hasUsdPayment(order.payments, methodsById)) return null;
+  assertUsdSale(order);
+  let fx;
+  try {
+    fx = await ensureRate();
+  } catch (err) {
+    console.error('[fx] sin cotización para confirmar:', err.message);
+    throw httpError(NO_RATE_CONFIRM, 503);
+  }
+  const { rate, compra, venta, source, date } = fx;
+  return { rate, compra, venta, source, date };
+}
+
 // Pedido que ya existe en Odoo: los precios quedaron fijos, no se recalculan.
-export function claimPricing(order, { methodsById, promotions, now }) {
+// `fx`: cotización del día (orderFx), obligatoria si se paga en Efectivo USD.
+export function claimPricing(order, { methodsById, promotions, now, fx = null }) {
   if (order.odooOrderId && order.totals) {
     return { payments: order.payments, extraDiscount: order.extraDiscount ?? null, totals: order.totals };
   }
@@ -153,6 +193,8 @@ export function claimPricing(order, { methodsById, promotions, now }) {
     const { extraDiscount, totals } = priceOrder(order, { methodsById, promotions, now });
     return { payments: [], extraDiscount, totals };
   }
+  const usd = hasUsdPayment(order.payments, methodsById);
+  if (usd) assertUsdSale(order);
   // Cambio/devolución sin nada para cobrar: no lleva medio de pago.
   if (exchange) {
     const draft = priceOrder({ ...order, payments: [] }, { methodsById, promotions, now });
@@ -165,6 +207,10 @@ export function claimPricing(order, { methodsById, promotions, now }) {
   }
   const payments = validatePayments(order.payments, methodsById);
   const { extraDiscount, totals } = priceOrder({ ...order, payments }, { methodsById, promotions, now });
+  if (usd) {
+    if (!fx?.rate) throw httpError(NO_RATE_CONFIRM, 503);
+    return { payments: settleUsdPayments(payments, { rate: fx.rate, due: collectOf(totals) }), extraDiscount, totals };
+  }
   assertPaymentsMatchTotal(payments, collectOf(totals));
   return { payments, extraDiscount, totals };
 }
@@ -671,6 +717,8 @@ export async function claimOrderForConfirm(orderId, user) {
   const [methodsById, promotions, locale, settings, locales] = await Promise.all([
     getPaymentMethodsById(), listActivePromotions(), getLocale(user.localId), getSettings(), getLocales(),
   ]);
+  // Venta en dólares: la cotización se pide fuera de la transacción (puede ir a dolarapi y Odoo).
+  const fx = await orderFx(await getOrder(orderId), { methodsById });
   const db = getDb();
   const ref = db.collection(COLLECTION).doc(orderId);
   return db.runTransaction(async (tx) => {
@@ -697,7 +745,7 @@ export async function claimOrderForConfirm(orderId, user) {
       for (const l of order.returnLines) errors.push(...validateReturnLine(l, ctx));
     }
     if (errors.length) throw new Error(errors.join('; '));
-    const { payments, extraDiscount, totals } = claimPricing(order, { methodsById, promotions, now: Date.now() });
+    const { payments, extraDiscount, totals } = claimPricing(order, { methodsById, promotions, now: Date.now(), fx });
     const cashOnly = order.odooOrderId ? null : noInvoicePaymentError(payments, wantsInvoice);
     if (cashOnly) throw new Error(cashOnly);
     const missingOperation = order.odooOrderId ? null : missingOperationError(payments, methodsById);
@@ -723,6 +771,7 @@ export async function claimOrderForConfirm(orderId, user) {
     if (creditCommit) creditCommit();
     const update = {
       confirmingSince: new Date(), cashSessionId, payments, extraDiscount, totals, refund, creditAllocation,
+      fx: hasUsdPayment(payments, methodsById) ? fx : null,
       kind: orderKind(order), wantsInvoice, priceList: order.priceList ?? 'normal', lateReturn: hasLateReturn(order.returnLines),
       // Ya en Odoo (reintento): el modo no cambia; los de antes no tenían venta interna.
       invoiceMode: order.odooOrderId ? (order.invoiceMode ?? (wantsInvoice ? 'fiscal' : 'none')) : invoiceModeOf({ ...order, wantsInvoice }),

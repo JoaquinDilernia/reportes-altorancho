@@ -101,3 +101,41 @@ test('getDailyRate: solo lectura, null si no hay', async () => {
   assert.equal((await getDailyRate('2026-12-09', db)).rate, 1600);
   assert.equal(await getDailyRate('2026-12-08', db), null);
 });
+
+// ---- Cobro en dólares ----
+import { settleUsdPayments } from '../posFx.mjs';
+
+const fx = { rate: 1665, due: 50000 };
+const usdPay = (usd) => ({ methodId: 'efectivo_usd', detailId: null, amount: null, usd });
+
+test('settleUsdPayments: único medio, paga de más y el vuelto va en pesos enteros', () => {
+  const [p] = settleUsdPayments([usdPay(40)], fx);
+  assert.equal(p.amount, 50000);
+  assert.equal(p.change, 16600);
+  assert.equal(p.usd, 40);
+  assert.equal(p.rate, 1665);
+});
+
+test('settleUsdPayments: único medio, un centavo de dólar abajo se acepta sin vuelto', () => {
+  const [p] = settleUsdPayments([usdPay(30.03)], fx); // 49.999,95
+  assert.equal(p.amount, 50000);
+  assert.equal(p.change, 0);
+});
+
+test('settleUsdPayments: único medio que no alcanza dice cuántos dólares faltan', () => {
+  assert.throws(() => settleUsdPayments([usdPay(30)], fx), /Faltan US\$ 0,03/); // 49.950
+});
+
+test('settleUsdPayments: pago dividido, el USD cubre el resto (tolerancia de centavos) y no hay vuelto', () => {
+  const credito = { methodId: 'credito', detailId: '6', amount: 20000 };
+  const out = settleUsdPayments([usdPay(18.02), credito], fx); // 30.003,30
+  assert.equal(out[0].amount, 30000);
+  assert.equal(out[0].change, 0);
+  assert.equal(out[0].usd, 18.02);
+  assert.deepEqual(out[1], credito);
+});
+
+test('settleUsdPayments: pago dividido que no suma el total tira como los pagos en pesos', () => {
+  const credito = { methodId: 'credito', detailId: '6', amount: 20000 };
+  assert.throws(() => settleUsdPayments([usdPay(10), credito], fx), /Los pagos suman \$ 36\.650 y el total es \$ 50\.000/);
+});
