@@ -813,16 +813,18 @@ test('pairOdooLineIds: con la línea de gift al final (Odoo devuelve más ids qu
   assert.deepEqual(pairOdooLineIds(lines, [72, 73]).map((l) => l.odooLineId), [72]);
 });
 
-test('confirmPosOrder: la gift va como línea de nota (sin precio) al final del primer pedido y después se marca usada', async () => {
+test('confirmPosOrder: la gift va como SKU GFT en −1 a $0 al final del primer pedido, entra al stock y se marca usada', async () => {
   const { deps, calls } = fakeDeps({
     markGiftCardsUsed: async (...a) => { calls.push(['markGiftCardsUsed', ...structuredClone(a)]); },
+    receiveGiftStock: async (...a) => { calls.push(['receiveGiftStock', ...a]); },
   });
   await confirmPosOrder(giftOrder(), 'Caja', ctx, deps);
   const payloads = named(calls, 'createSaleOrder').map((c) => c[1]);
   assert.deepEqual(payloads.map((p) => p.order_line.length), [2, 1]);
-  assert.equal(payloads.flatMap((p) => p.order_line).some((l) => l[2].product_uom_qty < 0), false);
-  assert.deepEqual(payloads[0].order_line.at(-1), [0, 0, { display_type: 'line_note', name: 'Gift card: GF0423E6FDA0 ($ 1.000)' }]);
-  for (const p of payloads) assert.doesNotMatch(p.note ?? '', /Gift card/);
+  assert.deepEqual(payloads[0].order_line.at(-1)[2], { product_id: 900, product_uom_qty: -1, price_unit: 0, discount: 0, name: 'GIFT CARD GF0423E6FDA0' });
+  assert.equal(payloads[1].order_line.some((l) => l[2].product_uom_qty < 0), false);
+  assert.deepEqual(named(calls, 'receiveGiftStock').map((c) => c.slice(1)), [[9000, [900]]]);
+  assert.deepEqual(named(calls, 'saveOdooLineIds')[0][2].map((l) => [l.lineId, l.odooLineId]), [['L1', 71], ['L2', 72]]);
   assert.equal(named(calls, 'markGiftCardsUsed').length, 1);
   assert.deepEqual(named(calls, 'markGiftCardsUsed')[0][1].giftCards, [GIFT]);
   assert.ok(indexOf(calls, 'markOrderConfirmed') < indexOf(calls, 'markGiftCardsUsed'));

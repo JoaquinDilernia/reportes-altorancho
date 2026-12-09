@@ -7,7 +7,7 @@ import { ensureAuth, callKwReadWithRetry, docIdentityType, findIdentificationTyp
 import { planMoveLocations } from './feriaPlacement.mjs';
 import { netOfIva, round2 } from './posPricing.mjs';
 import { activeLines, shipsFromRolon, pickWebLots } from './posLines.mjs';
-import { giftNoteFor } from './posGiftCards.mjs';
+import { giftOdooLine } from './posGiftCards.mjs';
 
 // Acceso a Odoo inyectable (los tests pasan uno falso): lecturas con
 // reintento de sesión, escrituras sin reintento (ver callKwReadWithRetry).
@@ -186,7 +186,7 @@ export function splitByOrigin(lines) {
 // después el de Rolón; los grupos vacíos no van. El costo de envío va como
 // última línea del primer grupo que tiene una línea con envío (si ninguna lo
 // tiene, del primer grupo). Las gift cards ya están en totals.lineDiscountPct:
-// solo van como línea de nota (sin precio) al final del primer pedido. Puro.
+// van además como línea GFT en −1 a $0 al final del primer pedido. Puro.
 export function planOdooOrders({ lines, totals, locale, settings, shippingProductId, homeServiceProductId = null, internal = false, giftCards = [] }) {
   const { local, rolon } = splitByOrigin(lines);
   const groups = [
@@ -202,8 +202,7 @@ export function planOdooOrders({ lines, totals, locale, settings, shippingProduc
   if (homeServiceProductId && totals.homeService > 0 && target) {
     target.odooLines.push({ productId: homeServiceProductId, qty: 1, unitPrice: priceOf(totals.homeService, internal), discountPct: 0, ...noTaxes(internal) });
   }
-  const giftNote = giftNoteFor(giftCards);
-  if (giftNote && groups[0]) groups[0].odooLines.push({ displayType: 'line_note', name: giftNote });
+  if (groups[0]) for (const gift of giftCards ?? []) groups[0].odooLines.push(giftOdooLine(gift));
   return groups;
 }
 
@@ -418,3 +417,10 @@ export async function createPostedEntry({ journalId, date, ref, lines }, io = {}
   return postEntry(moveId, { ...io, write, auth });
 }
 
+
+// Productos de gift card (SKU GFT...): uno por monto.
+export async function findGiftCardProducts() {
+  return callKwReadWithRetry('product.product', 'search_read', [[['default_code', '=like', 'GFT%'], ['active', '=', true]]], {
+    fields: ['id', 'default_code', 'lst_price'],
+  });
+}

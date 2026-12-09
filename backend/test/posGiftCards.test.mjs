@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  normalizeGiftCode, isGiftCode, giftCouponError, giftAmountOf, giftTotal, giftNoteFor,
+  normalizeGiftCode, isGiftCode, giftCouponError, giftAmountOf, giftTotal, pickGiftProduct, giftOdooLine,
 } from '../posGiftCards.mjs';
 
 test('normaliza código con espacios y minúsculas', () => {
@@ -32,7 +32,13 @@ test('giftTotal suma montos', () => {
   assert.equal(giftTotal([{ amount: 100.5 }, { amount: 200.25 }]), 300.75);
   assert.equal(giftTotal([]), 0);
 });
-test('giftNoteFor: códigos y montos para la nota del pedido', () => {
-  assert.equal(giftNoteFor([]), null);
-  assert.equal(giftNoteFor([{ code: 'GF1234567890', amount: 50000 }, { code: 'GF129BB2E0', amount: 100000 }]), 'Gift card: GF1234567890 ($ 50.000), GF129BB2E0 ($ 100.000)');
+test('pickGiftProduct por valor de la gift (lst_price con IVA)', () => {
+  const ps = [{ id: 7, default_code: 'GFT014AN', lst_price: 250000 }, { id: 8, default_code: 'GFT008AR', lst_price: 100000 }];
+  assert.deepEqual(pickGiftProduct(ps, 100000), { productId: 8, sku: 'GFT008AR' });
+  assert.equal(pickGiftProduct(ps, 121000), null);
+  assert.equal(pickGiftProduct([{ id: 9, default_code: 'XYZ', lst_price: 250000 }], 250000), null);
+});
+test('giftOdooLine: SKU GFT en −1 a $0', () => {
+  assert.deepEqual(giftOdooLine({ code: 'GF1234567890', amount: 50000, productId: 45881 }), { productId: 45881, qty: -1, unitPrice: 0, discountPct: 0, name: 'GIFT CARD GF1234567890' });
+  assert.throws(() => giftOdooLine({ code: 'GF1234567890', amount: 50000 }), /quitala y volvé a cargarla/);
 });
