@@ -719,7 +719,7 @@ test('payInvoiceStep: USD en venta interna → caja 45 y vuelto desde la caja si
 test('payInvoiceStep: Odoo con otra cotización → no registra el cobro USD ni el vuelto y avisa', async () => {
   const { calls, deps } = usdDeps({ odooRate: 1600 });
   const warnings = await payInvoiceStep(usdOrder(), 400, usdCtx(), deps);
-  assert.deepEqual(warnings, ['Efectivo USD: la cotización de Odoo del 09/12/2026 no es la de la venta (1665): registrá el cobro en dólares a mano']);
+  assert.deepEqual(warnings, ['Efectivo USD: la cotización de Odoo del 09/12/2026 no es la de la venta (1665): registrá el cobro en dólares a mano y el vuelto de $ 16.600']);
   assert.deepEqual(only(calls, 'pay'), []);
   assert.deepEqual(only(calls, 'vuelto'), []);
   assert.deepEqual(only(calls, 'save'), []);
@@ -782,8 +782,9 @@ test('payInvoiceStep: USD + crédito → el crédito sigue como hoy (diario 35, 
   ] });
   assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
   const pays = only(calls, 'pay').map((c) => c[2]);
-  assert.deepEqual(pays.map((p) => [p.journalId, p.currencyId ?? null, p.amount, p.writeoff]), [[71, 2, 20, null], [35, null, 16700, undefined]]);
-  assert.equal(pays[1].memo, 'LL-0030 · Tarjeta crédito · op 55');
+  // El cobro USD va siempre último (absorbe los centavos de diferencia).
+  assert.deepEqual(pays.map((p) => [p.journalId, p.currencyId ?? null, p.amount, p.writeoff]), [[35, null, 16700, undefined], [71, 2, 20, null]]);
+  assert.equal(pays[0].memo, 'LL-0030 · Tarjeta crédito · op 55');
   assert.deepEqual(only(calls, 'vuelto'), []);
 });
 
@@ -796,8 +797,43 @@ test('payInvoiceStep: USD primero y después un pago chico en pesos → sin dife
   ] });
   assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
   const pays = only(calls, 'pay').map((c) => c[2]);
-  assert.deepEqual(pays.map((p) => [p.journalId, p.amount, p.writeoff ?? null]), [[71, 20, null], [54, 5, null]]);
+  assert.deepEqual(pays.map((p) => [p.journalId, p.amount, p.writeoff ?? null]), [[54, 5, null], [71, 20, null]]);
   assert.deepEqual(only(calls, 'accounts'), []);
+});
+
+// Factura de $ 50.000: crédito $ 20.000 y el resto en dólares, con el USD cargado primero.
+const usdFirstSplit = (usd) => usdOrder({ payments: [
+  { methodId: 'efectivo_usd', detailId: null, amount: 30000, usd, change: 0, rate: 1665 },
+  { methodId: 'credito', detailId: '3', amount: 20000 },
+] });
+const FX_WRITEOFF = { accountId: 140, label: 'Diferencia de cambio USD' };
+
+test('payInvoiceStep: USD primero y sobran centavos (USD 18,02 = $ 30.003,30) → el crédito entero y el USD último con diferencia de cambio', async () => {
+  const { calls, deps } = usdDeps();
+  assert.deepEqual(await payInvoiceStep(usdFirstSplit(18.02), 400, usdCtx(), deps), []);
+  const pays = only(calls, 'pay').map((c) => c[2]);
+  assert.deepEqual(pays.map((p) => [p.journalId, p.amount, p.writeoff ?? null]), [[35, 20000, null], [71, 18.02, FX_WRITEOFF]]);
+});
+
+test('payInvoiceStep: USD primero y faltan centavos (USD 18,01 = $ 29.986,65) → el crédito entero y el USD último cierra la factura', async () => {
+  const { calls, deps } = usdDeps();
+  assert.deepEqual(await payInvoiceStep(usdFirstSplit(18.01), 400, usdCtx(), deps), []);
+  const pays = only(calls, 'pay').map((c) => c[2]);
+  assert.deepEqual(pays.map((p) => [p.journalId, p.amount, p.writeoff ?? null]), [[35, 20000, null], [71, 18.01, FX_WRITEOFF]]);
+});
+
+test('payInvoiceStep: reintento con el cobro USD en Odoo pero sin guardar (factura cerrada) → no lo repite y registra el vuelto', async () => {
+  const { calls, deps } = usdDeps({ residual: 0 });
+  assert.deepEqual(await payInvoiceStep(usdOrder({ odooPayments: {} }), 400, usdCtx(), deps), []);
+  assert.deepEqual(only(calls, 'pay'), []);
+  assert.deepEqual(only(calls, 'readRate'), []);
+  assert.deepEqual(only(calls, 'vuelto').map((c) => c[1].amount), [16600]);
+});
+
+test('payInvoiceStep: Odoo con otra cotización y sin vuelto → el aviso no habla de vuelto', async () => {
+  const { deps } = usdDeps({ odooRate: 1600 });
+  const order = usdOrder({ payments: [{ methodId: 'efectivo_usd', detailId: null, amount: 50000, usd: 30.03, change: 0, rate: 1665 }] });
+  assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), ['Efectivo USD: la cotización de Odoo del 09/12/2026 no es la de la venta (1665): registrá el cobro en dólares a mano']);
 });
 
 test('payInvoiceStep: USD dividido con monto en pesos 0 → no registra el cobro USD', async () => {
