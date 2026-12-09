@@ -292,6 +292,21 @@ test('validatePaymentMethod: la moneda es ARS, USD o ninguna', () => {
   assert.ok(validatePaymentMethod({ ...m, currency: 'EUR' }).includes('Moneda inválida'));
   assert.deepEqual(validatePaymentMethod({ ...m, currency: 'ARS' }), []);
   assert.deepEqual(validatePaymentMethod({ ...m, currency: undefined }), []);
+  assert.deepEqual(validatePaymentMethod({ ...m, currency: null }), []);
+});
+
+test('validatePaymentMethod: solo Efectivo USD puede ser en dólares', async () => {
+  const efectivo = DEFAULT_PAYMENT_METHODS.find((x) => x.id === 'efectivo');
+  assert.deepEqual(validatePaymentMethod({ ...efectivo, currency: 'USD' }), ['Solo Efectivo USD puede ser en dólares']);
+  const { id: _omit, ...noId } = efectivo;
+  assert.deepEqual(validatePaymentMethod({ ...noId, currency: 'USD' }, 'efectivo'), ['Solo Efectivo USD puede ser en dólares']);
+  assert.deepEqual(validatePaymentMethod({ ...noId, currency: 'ARS' }, 'efectivo'), []);
+  const usd = DEFAULT_PAYMENT_METHODS.find((x) => x.id === USD_METHOD_ID);
+  const { id: _usdId, ...usdNoId } = usd;
+  assert.deepEqual(validatePaymentMethod(usdNoId, USD_METHOD_ID), []);
+  // Guardar valida con el id del documento (antes de tocar la base).
+  const { savePaymentMethod } = await import('../posConfig.mjs');
+  await assert.rejects(savePaymentMethod('efectivo', { ...noId, currency: 'USD' }), /Solo Efectivo USD puede ser en dólares/);
 });
 
 test('usdJournals: diarios de dólares por defecto, validados y elegidos según la factura', () => {

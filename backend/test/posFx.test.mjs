@@ -139,3 +139,28 @@ test('settleUsdPayments: pago dividido que no suma el total tira como los pagos 
   const credito = { methodId: 'credito', detailId: '6', amount: 20000 };
   assert.throws(() => settleUsdPayments([usdPay(10), credito], fx), /Los pagos suman \$ 36\.650 y el total es \$ 50\.000/);
 });
+
+// ---- Cron de las 9:00: solo con Efectivo USD activo ----
+import { shouldFixDailyRate, dailyFxJob } from '../posFx.mjs';
+
+test('shouldFixDailyRate: solo si Efectivo USD está activo', () => {
+  assert.equal(shouldFixDailyRate([{ id: 'efectivo', active: true }, { id: 'efectivo_usd', active: true }]), true);
+  assert.equal(shouldFixDailyRate([{ id: 'efectivo_usd' }]), true);
+  assert.equal(shouldFixDailyRate([{ id: 'efectivo_usd', active: false }]), false);
+  assert.equal(shouldFixDailyRate([{ id: 'efectivo', active: true }]), false);
+  assert.equal(shouldFixDailyRate([]), false);
+  assert.equal(shouldFixDailyRate(null), false);
+});
+
+test('dailyFxJob: con Efectivo USD inactivo no fija cotización; activo, la fija', async () => {
+  let ensured = 0;
+  const logs = [];
+  const ensure = async () => { ensured += 1; };
+  const log = (msg) => logs.push(msg);
+  await dailyFxJob({ loadMethods: async () => [{ id: 'efectivo_usd', active: false }], ensure, log });
+  assert.equal(ensured, 0);
+  assert.deepEqual(logs, ['[fx] Efectivo USD inactivo: no se fija cotización']);
+  await dailyFxJob({ loadMethods: async () => [{ id: 'efectivo_usd', active: true }], ensure, log });
+  assert.equal(ensured, 1);
+  assert.equal(logs.length, 1);
+});

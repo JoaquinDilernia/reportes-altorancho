@@ -36,7 +36,7 @@ import posRoutes from './posRoutes.mjs';
 import { jsonExceptBigBodies } from './posWebReturnsRoutes.mjs';
 import { seedSuperadminIfNeeded } from './posAuth.mjs';
 import { seedPosConfigIfNeeded } from './posConfig.mjs';
-import { ensureDailyRate } from './posFx.mjs';
+import { dailyFxJob } from './posFx.mjs';
 import { startPosAutoRetry } from './posConfirm.mjs';
 import { backgroundJobsEnabled, assertSafeDevEnv } from './runtimeFlags.mjs';
 import { syncProducts } from './sync/products.mjs';
@@ -623,8 +623,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && reportesJobs) {
       snap();
     }
     cron.schedule('30 */6 * * *', () => runPickSync().catch((err) => console.error('[pick] sync programado falló:', err.message)));
-    // Cotización blue del día para ventas en USD: 9:00 ART (si falla, /pos/fx/today la reintenta)
-    cron.schedule('0 9 * * *', () => ensureDailyRate().catch((err) => console.error('[fx]', err.message)), { timezone: 'America/Argentina/Buenos_Aires' });
+    // Cotización blue del día para ventas en USD: 9:00 ART, solo con Efectivo USD activo (si falla, /pos/fx/today la reintenta)
+    cron.schedule('0 9 * * *', () => dailyFxJob().catch((err) => console.error('[fx]', err.message)), { timezone: 'America/Argentina/Buenos_Aires' });
     startPosAutoRetry();
   } else {
     console.log('[server] modo dev: crons apagados, escrituras Odoo simuladas');

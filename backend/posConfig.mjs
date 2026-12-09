@@ -168,13 +168,15 @@ export function validateLocale(input) {
   return errors;
 }
 
-export function validatePaymentMethod(input) {
+// `id`: el del documento al guardar (el input puede no traerlo).
+export function validatePaymentMethod(input, id = input.id) {
   const errors = [];
   if (!String(input.label ?? '').trim()) errors.push('Falta el nombre');
   const pct = input.discountPct;
   if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 0 || pct > 100) errors.push('El descuento tiene que estar entre 0 y 100');
   if (input.odooJournal != null && input.odooJournal !== 'local' && !isId(input.odooJournal)) errors.push('Diario de cobro inválido');
-  if (input.currency !== undefined && !['ARS', 'USD'].includes(input.currency)) errors.push('Moneda inválida');
+  if (input.currency != null && !['ARS', 'USD'].includes(input.currency)) errors.push('Moneda inválida');
+  else if (input.currency === 'USD' && id !== USD_METHOD_ID) errors.push('Solo Efectivo USD puede ser en dólares');
   if (input.operation != null && !['required', 'optional'].includes(input.operation)) errors.push('Pedido de n° de operación inválido');
   const details = input.details ?? [];
   if (!details.length && !String(input.odooName ?? '').trim()) errors.push('Falta el medio de pago de Odoo');
@@ -414,7 +416,7 @@ export async function saveSettings(input, db) {
 }
 
 export async function savePaymentMethod(id, input) {
-  const errors = validatePaymentMethod(input);
+  const errors = validatePaymentMethod(input, id);
   if (errors.length) throw new Error(errors.join('; '));
   const { id: _omit, ...data } = input;
   await getDb().collection(PAYMENT_METHODS).doc(id).set({ ...data, updatedAt: new Date() });

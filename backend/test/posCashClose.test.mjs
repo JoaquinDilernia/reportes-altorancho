@@ -111,6 +111,16 @@ test('planCashClose: dólares y reintegros en efectivo quedan para cargar a mano
   assert.deepEqual(p.manual, ['Dólares: US$ 100 a $ 1.100', 'Reintegro en efectivo de BL-0020: $ 20']);
 });
 
+test('planCashClose: los dólares contados por caja llegan a la vista previa de la aprobación', () => {
+  const usdSale = {
+    id: 'u1', status: 'confirmado', invoiceMode: 'fiscal', totals: { total: 50000, collect: 50000 },
+    payments: [{ methodId: 'efectivo_usd', detailId: null, amount: 50000, usd: 40, change: 16600, rate: 1665 }],
+  };
+  const p = plan(session({ countedUsdByBox: { fiscal: 39, internal: 0 } }), [usdSale]);
+  assert.deepEqual(p.summary.usdByBox.fiscal, { expected: 40, counted: 39, difference: -1 });
+  assert.deepEqual(p.summary.usdByBox.internal, { expected: 0, counted: 0, difference: 0 });
+});
+
 test('planCashClose: local sin caja configurada en Odoo → error, no asiento', () => {
   const s = session({ movements: [mov('g1', 'gasto', 5, { box: 'internal', category: 'libreria' })] });
   const p = planCashClose(s, [], { locale: { ...locale, internalCashJournalId: null }, settings, decisions: {} });

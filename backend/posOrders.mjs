@@ -165,11 +165,15 @@ function assertUsdSale(order) {
 
 // Cotización para confirmar el pedido (antes de la transacción): solo si paga
 // en Efectivo USD. Pedido ya en Odoo: reusa la guardada (sus precios ya quedaron).
-// `ensureRate` se inyecta en los tests.
+// Pedido en error reintentado (aunque sea otro día) con el cobro USD ya fijado
+// con la cotización guardada: también la reusa. `ensureRate` se inyecta en los tests.
 export async function orderFx(order, { methodsById, ensureRate = ensureDailyRate }) {
   if (order.odooOrderId && order.totals) return order.fx ?? null;
   if (isDirectorio(order) || !hasUsdPayment(order.payments, methodsById)) return null;
   assertUsdSale(order);
+  const settled = order.status === 'error' && order.fx?.rate
+    && (order.payments ?? []).some((p) => isUsdMethod(methodsById.get(p.methodId)) && p.rate === order.fx.rate);
+  if (settled) return order.fx;
   let fx;
   try {
     fx = await ensureRate();

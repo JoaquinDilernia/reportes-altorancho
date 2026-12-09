@@ -213,3 +213,17 @@ test('computeCashSummary: dólares esperados por caja; el vuelto resta de los pe
   const sin = computeCashSummary(orders, { openingCash: 0, movements: [] });
   assert.deepEqual(sin.usdByBox.fiscal, { expected: 40, counted: null, difference: null });
 });
+
+test('computeCashSummary: venta mixta Efectivo USD + crédito → los dólares aparte y la caja de pesos no cambia', () => {
+  const mixed = order([
+    { methodId: 'efectivo_usd', detailId: null, amount: 30000, usd: 18.02, change: 0, rate: 1665 },
+    { methodId: 'credito', detailId: '3', amount: 20000 },
+  ], 50000, { invoiceMode: 'fiscal' });
+  const s = computeCashSummary([mixed], { openingCash: 0, movements: [] });
+  assert.deepEqual(s.usdByBox.fiscal, { expected: 18.02, counted: null, difference: null });
+  assert.deepEqual(s.usdByBox.internal, { expected: 0, counted: null, difference: null });
+  assert.equal(s.byBox.fiscal.expected, 0);
+  assert.equal(s.byBox.internal.expected, 0);
+  assert.equal(s.expectedCash, 0);
+  assert.equal(s.byMethod.credito, 20000);
+});

@@ -448,6 +448,19 @@ test('orderFx: pedido ya en Odoo (reintento) reusa la cotización guardada', asy
   assert.equal(calls, 0);
 });
 
+test('orderFx: pedido en error (sin Odoo) reintentado otro día con el cobro USD ya fijado → reusa la cotización guardada', async () => {
+  let calls = 0;
+  const ensureRate = async () => { calls += 1; return { ...fxToday, rate: 1700 }; };
+  const stored = { rate: 1665, compra: 1655, venta: 1675, source: 'blue', date: '2026-12-08' };
+  const settled = [{ methodId: 'efectivo_usd', detailId: null, amount: 50000, usd: 40, change: 16600, rate: 1665 }];
+  assert.deepEqual(await orderFx(usdOrder({ status: 'error', fx: stored, payments: settled }), { methodsById: usdMethods, ensureRate }), stored);
+  assert.equal(calls, 0);
+  // Si el cajero cambió los pagos (sin cotización fijada), pide la de hoy.
+  const fx = await orderFx(usdOrder({ status: 'error', fx: stored }), { methodsById: usdMethods, ensureRate });
+  assert.equal(fx.rate, 1700);
+  assert.equal(calls, 1);
+});
+
 test('priceOrder: Efectivo USD con 25 % da el mismo total que efectivo', () => {
   const pct = new Map([...usdMethods].map(([id, m]) => [id, { ...m, discountPct: id.startsWith('efectivo') ? 25 : m.discountPct }]));
   const usd = priceOrder(usdOrder({ lines: [{ qty: 1, basePrice: 100000, status: 'activo' }] }), { methodsById: pct, promotions: [], now: Date.now() });

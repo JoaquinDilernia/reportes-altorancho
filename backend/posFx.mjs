@@ -5,7 +5,7 @@ import { httpError } from './posHttp.mjs';
 import { round2 } from './posPricing.mjs';
 import { writeOdooUsdRate } from './posOdoo.mjs';
 import { pesos } from './posFormat.mjs';
-import { USD_METHOD_ID } from './posConfig.mjs';
+import { USD_METHOD_ID, getPaymentMethods } from './posConfig.mjs';
 
 const BLUE_URL = 'https://dolarapi.com/v1/dolares/blue';
 const COLLECTION = 'pos_fx';
@@ -72,6 +72,18 @@ export async function ensureDailyRate({ date = fxDateOf(), db = getDb(), fetchIm
     return { ...doc, odooError };
   }
   return doc;
+}
+
+// El cron de las 9:00 fija la cotización (y la escribe en Odoo) solo si el
+// medio Efectivo USD está activo. Puro.
+export const shouldFixDailyRate = (methods) => (methods ?? []).some((m) => m?.id === USD_METHOD_ID && m.active !== false);
+
+export async function dailyFxJob({ loadMethods = getPaymentMethods, ensure = ensureDailyRate, log = console.log } = {}) {
+  if (!shouldFixDailyRate(await loadMethods())) {
+    log('[fx] Efectivo USD inactivo: no se fija cotización');
+    return;
+  }
+  await ensure();
 }
 
 const dollars = (n) => `US$ ${n.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
