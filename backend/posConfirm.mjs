@@ -20,7 +20,6 @@ import { listCustomerCredits } from './posCredits.mjs';
 import { paymentsOf, addSessionMovementOnce } from './posCash.mjs';
 import { todayArg } from './posReturnsOdoo.mjs';
 import { deactivateGiftCards, markGiftCardsUsed, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
-import { giftNoteFor } from './posGiftCards.mjs';
 
 const RETRY_EVERY_MS = 3 * 60 * 1000;
 
@@ -199,10 +198,10 @@ export async function moveWebStockToRolon(order, ctx, deps) {
 }
 
 // Los pedidos de Odoo de la venta. Puro. Las gift cards ya están en el % de
-// descuento de línea de totals.
+// descuento de línea de totals; van además como línea de nota.
 export const planOrdersFor = (order, ctx, { shippingProductId = null, homeServiceProductId = null } = {}) => odoo.planOdooOrders({
   lines: order.lines, totals: order.totals, locale: ctx.locale, settings: ctx.settings, shippingProductId, homeServiceProductId,
-  internal: isInternal(order),
+  internal: isInternal(order), giftCards: order.giftCards,
 });
 
 export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
@@ -254,7 +253,7 @@ export async function confirmPosOrder(order, user, ctx, deps = defaultDeps()) {
       const vals = odoo.buildSaleOrderPayload({
         partnerId, pricelistId: odooPricelistId(order, ctx.settings), teamId: ctx.locale.teamId, paymentMethodId,
         warehouseId: group.warehouseId, partnerShippingId: partnerShippingId ?? partnerId, clientOrderRef: order.number, lines: group.odooLines,
-        note: [odoo.orderNoteFor(group.lines, order, ctx.locale, ctx.locales), giftNoteFor(order.giftCards)].filter(Boolean).join(' · ') || null,
+        note: odoo.orderNoteFor(group.lines, order, ctx.locale, ctx.locales),
       });
       if (!vals.pricelist_id) delete vals.pricelist_id;
       odooOrderId = await deps.createSaleOrder(vals);

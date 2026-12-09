@@ -181,7 +181,8 @@ export async function readSaleOrderPurchase({ source, purchaseId, label, saleOrd
   const [partner, invoice, saleLines] = await Promise.all([
     partnerOf(orders[0].partner_id, odoo),
     postedInvoice([...new Set(orders.flatMap((o) => o.invoice_ids))], odoo),
-    odoo.read('sale.order.line', 'read', [lineIds], { fields: ['id', 'product_id', 'product_uom_qty', 'price_total'] }),
+    odoo.read('sale.order.line', 'read', [lineIds], { fields: ['id', 'product_id', 'product_uom_qty', 'price_total', 'display_type'] })
+      .then((rows) => rows.filter((l) => !l.display_type)), // notas y secciones: sin producto
   ]);
   const allMoves = await odoo.read('stock.move', 'search_read', [[
     ['sale_line_id', 'in', lineIds], ['state', '!=', 'cancel'], ['location_dest_id.usage', '=', 'customer'],
