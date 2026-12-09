@@ -3,10 +3,12 @@
 // ARCA, líneas con la cascada de descuentos, un pedido por depósito de origen
 // (local / Rolón, spike S1b) y una sola factura para todos.
 import { callKw } from './odoo.mjs';
-import { ensureAuth, callKwReadWithRetry, docIdentityType, findIdentificationTypeIds } from './feriaOdoo.mjs';
+import {
+  ensureAuth, callKwReadWithRetry, docIdentityType, findIdentificationTypeIds, findProductIdBySku as findIdBySku,
+} from './feriaOdoo.mjs';
 import { planMoveLocations } from './feriaPlacement.mjs';
 import { netOfIva, round2 } from './posPricing.mjs';
-import { activeLines, shipsFromRolon, pickWebLots } from './posLines.mjs';
+import { activeLines, shipsFromRolon, pickWebLots, isCustomLine, VARIOS_SKU } from './posLines.mjs';
 import { giftOdooLine } from './posGiftCards.mjs';
 
 // Acceso a Odoo inyectable (los tests pasan uno falso): lecturas con
@@ -167,14 +169,30 @@ export async function writePickingNotes(odooOrderId, note, odoo = defaultOdoo) {
 const priceOf = (gross, internal) => round2(internal ? gross : netOfIva(gross));
 const noTaxes = (internal) => (internal ? { taxIds: [] } : {});
 
+// Artículo varios: en Odoo la línea dice qué se vendió ("[ARTVARIOS] Estrellas").
+const customName = (l) => (isCustomLine(l) ? { name: `[${l.sku}] ${l.name}` } : {});
+
 export function buildOdooOrderLines(lines, totals, shippingProductId, { internal = false } = {}) {
   const result = activeLines(lines).map((l) => ({
     productId: l.productId, qty: l.qty, unitPrice: priceOf(l.basePrice, internal), discountPct: round2(totals.lineDiscountPct), ...noTaxes(internal),
+    ...customName(l),
   }));
   if (shippingProductId && totals.shipping > 0) {
     result.push({ productId: shippingProductId, qty: 1, unitPrice: priceOf(totals.shipping, internal), discountPct: 0, ...noTaxes(internal) });
   }
   return result;
+}
+
+// Producto de Artículo varios en Odoo: se busca por SKU (como el de envío) y
+// el id queda en caché mientras corre el proceso (no cambia). Si no se
+// encuentra no se guarda: se vuelve a buscar la próxima vez.
+const variosIds = new Map();
+export async function findVariosProductId(find = findIdBySku, cache = variosIds) {
+  if (cache.has(VARIOS_SKU)) return cache.get(VARIOS_SKU);
+  const id = await find(VARIOS_SKU);
+  if (!id) throw new Error(`Producto de Artículo varios no encontrado en Odoo: ${VARIOS_SKU}`);
+  cache.set(VARIOS_SKU, id);
+  return id;
 }
 
 export function splitByOrigin(lines) {
