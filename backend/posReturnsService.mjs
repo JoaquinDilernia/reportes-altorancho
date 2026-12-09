@@ -65,8 +65,13 @@ export async function getPurchase(source, id, deps = { readSale: rOdoo.readSaleO
     });
     // La app conoce el cliente, el número y la fecha de la venta aunque Odoo tenga otro contacto de entrega.
     const purchaseDate = order.confirmedAt ? (order.confirmedAt.toDate?.() ?? new Date(order.confirmedAt)).toISOString() : purchase.date;
+    // Artículo varios: en Odoo el producto se llama "Articulos Varios"; la app sabe qué se vendió.
+    const nameOf = (l) => {
+      const appLine = byOdooLine.get(Number(l.purchaseLineId));
+      return appLine?.custom ? appLine.name : l.name;
+    };
     return {
-      ...purchase, date: purchaseDate, lines: purchase.lines.map((l) => ({ ...l, purchaseDate })),
+      ...purchase, date: purchaseDate, lines: purchase.lines.map((l) => ({ ...l, name: nameOf(l), purchaseDate })),
       partnerVat: order.customer?.docNumber ?? purchase.partnerVat, partnerName: order.customer?.name ?? purchase.partnerName,
     };
   }

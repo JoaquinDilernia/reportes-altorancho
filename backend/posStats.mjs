@@ -42,7 +42,8 @@ export function computePosStats(orders, { from = 0, to = Infinity } = {}) {
     for (const r of o.refund?.cashBack ?? []) byMethod[r.methodId] = round2((byMethod[r.methodId] ?? 0) - r.amount);
     const factor = 1 - (o.totals?.lineDiscountPct ?? 0) / 100;
     for (const l of (o.lines ?? []).filter((x) => x.status !== 'eliminado')) {
-      bump(products, l.sku, () => ({ sku: l.sku, name: l.name, qty: 0, total: 0 }), (r) => {
+      // Artículo varios: todas las descripciones juntas bajo un mismo nombre.
+      bump(products, l.sku, () => ({ sku: l.sku, name: l.custom ? 'Artículos varios' : l.name, qty: 0, total: 0 }), (r) => {
         r.qty += l.qty;
         r.total = round2(r.total + l.qty * l.basePrice * factor);
       });

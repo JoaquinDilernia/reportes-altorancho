@@ -1,7 +1,7 @@
 // Modelo de línea del POS: de dónde sale (origen) y cómo se entrega. Todo
 // puro; la E/S vive en posOrders / posStock / posOdoo.
 import { ORIGINS } from './posConfig.mjs';
-import { listPriceOf } from './posPricing.mjs';
+import { listPriceOf, round2 } from './posPricing.mjs';
 export { isConfirming, shouldAutoRetry, CONFIRMING_MESSAGE, CONFIRM_CLAIM_MS } from './feriaLines.mjs';
 
 export const DELIVERIES = ['ahora', 'retira_local', 'envio', 'retira_rolon', 'retira_otro_local'];
@@ -16,6 +16,43 @@ export const shipsFromRolon = (origin) => origin === 'rolon' || origin === 'web'
 // confirmar, la reserva pasa a Odoo (remito reservado) y la de la app se libera.
 export const RESERVING_ORDER_STATUSES = new Set(['carrito', 'pendiente', 'error']);
 
+// Artículo varios (ARTVARIOS): producto genérico de Odoo (consumible, sin
+// control de stock) para vender algo que no está en el catálogo. La
+// descripción y el precio por unidad con IVA los escribe quien vende; el
+// precio hace de basePrice y lleva los descuentos de siempre. Sale siempre
+// del stock del local y se lo lleva en el acto; no reserva stock ni se
+// vuelve a leer del catálogo de Odoo (`custom: true`).
+export const VARIOS_SKU = 'ARTVARIOS';
+export const VARIOS_DESCRIPTION_MAX = 120;
+export const isCustomLine = (line) => line?.custom === true;
+export const isVariosInput = (input) => input?.kind === 'varios';
+
+function variosDescription(description) {
+  const text = typeof description === 'string' ? description.trim() : '';
+  if (!text) throw new Error('Artículo varios: Escribí qué es');
+  if (text.length > VARIOS_DESCRIPTION_MAX) throw new Error(`Artículo varios: la descripción es muy larga (máximo ${VARIOS_DESCRIPTION_MAX} caracteres)`);
+  return text;
+}
+
+function variosPrice(price) {
+  const value = typeof price === 'number' && Number.isFinite(price) ? round2(price) : NaN;
+  if (!(value > 0)) throw new Error('Artículo varios: el precio con IVA tiene que ser mayor a 0');
+  return value;
+}
+
+export function buildVariosLine({ description, price, qty = 1 }, productId, lines, ctx) {
+  if (!productId) throw new Error(`El producto ${VARIOS_SKU} (Artículo varios) no está en Odoo`);
+  const basePrice = variosPrice(price);
+  const line = {
+    lineId: nextLineId(lines), productId, sku: VARIOS_SKU, name: variosDescription(description), custom: true, qty,
+    fullPrice: basePrice, promoPrice: null, costPrice: null, basePrice,
+    origin: 'stock', delivery: 'ahora', pickupLocalId: null, status: 'activo', toManufacture: false,
+  };
+  const errors = validateLine(line, ctx);
+  if (errors.length) throw new Error(errors.join('; '));
+  return line;
+}
+
 export function validateLine(line, { localId, localeIds }) {
   const errors = [];
   const sku = line.sku ?? 'un producto';
@@ -23,6 +60,11 @@ export function validateLine(line, { localId, localeIds }) {
   if (!ORIGINS.includes(line.origin)) errors.push(`${sku}: origen inválido`);
   if (!DELIVERIES.includes(line.delivery)) errors.push(`${sku}: forma de entrega inválida`);
   if (errors.length) return errors;
+  if (isCustomLine(line)) {
+    if (line.origin !== 'stock' || line.delivery !== 'ahora') errors.push(`${sku}: Artículo varios sale del stock del local y se lo lleva ahora`);
+    if (line.toManufacture) errors.push(`${sku}: Artículo varios no se puede marcar a fabricar`);
+    return errors;
+  }
   if (line.delivery === 'ahora' && shipsFromRolon(line.origin)) {
     errors.push(`${sku}: "Se lo lleva ahora" solo sale del local (Stock o Exhibición)`);
   }
@@ -65,6 +107,20 @@ export function pickWebLots(quants) {
   return result;
 }
 
+// Vuelve a poner precios a las líneas con la nueva lista (`products`: Map de
+// productId → producto del catálogo). Las eliminadas quedan como están.
+// Artículo varios conserva el precio escrito a mano con cualquier lista,
+// también Directorio (que va al costo): ARTVARIOS no tiene un costo propio
+// que sirva y el precio ya lo decidió quien vende.
+export function repriceLines(lines, products, pricing) {
+  return lines.map((l) => {
+    if (l.status === 'eliminado' || isCustomLine(l)) return l;
+    const product = products.get(l.productId);
+    if (!product) throw new Error(`${l.sku}: no se encontró el precio en Odoo, volvé a intentar`);
+    return { ...l, ...priceFields(product, pricing) };
+  });
+}
+
 // Precios de la línea según la lista del pedido (`pricing`: { priceList,
 // decoradoraDiscountPct }). basePrice es lo que se cobra por unidad, con IVA.
 export function priceFields(product, pricing = {}) {
@@ -75,6 +131,7 @@ export function priceFields(product, pricing = {}) {
 }
 
 export function buildLine(product, { qty = 1, origin = 'stock', delivery = 'ahora', pickupLocalId = null, toManufacture = false }, lines, ctx, pricing = {}) {
+  if (String(product.sku ?? '').toUpperCase() === VARIOS_SKU) throw new Error('Para vender un Artículo varios usá el botón "Artículo varios"');
   const line = {
     lineId: nextLineId(lines), productId: product.productId, sku: product.sku, name: product.name, qty,
     ...priceFields(product, pricing),
@@ -95,6 +152,14 @@ export function editLine(line, changes, ctx) {
     if (changes[field] !== undefined) next[field] = changes[field];
   }
   if (changes.toManufacture !== undefined) next.toManufacture = changes.toManufacture === true;
+  // Solo Artículo varios acepta descripción y precio de quien vende.
+  if (isCustomLine(line)) {
+    if (changes.description !== undefined) next.name = variosDescription(changes.description);
+    if (changes.price !== undefined) {
+      next.basePrice = variosPrice(changes.price);
+      next.fullPrice = next.basePrice;
+    }
+  }
   if (next.delivery !== 'retira_otro_local') next.pickupLocalId = null;
   const errors = validateLine(next, ctx);
   if (errors.length) throw new Error(errors.join('; '));
@@ -128,7 +193,7 @@ export function parseReservationKey(key) {
 function addDeltas(deltas, state, sign, locate) {
   if (!state || !RESERVING_ORDER_STATUSES.has(state.status)) return;
   for (const line of state.lines ?? []) {
-    if (line.status !== 'activo') continue;
+    if (line.status !== 'activo' || isCustomLine(line)) continue;
     const key = reservationKey(line.productId, locate(line.origin));
     deltas.set(key, (deltas.get(key) ?? 0) + sign * line.qty);
   }

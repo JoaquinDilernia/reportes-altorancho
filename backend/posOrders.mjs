@@ -21,10 +21,11 @@ import { resolveExtraDiscount, listActivePromotions } from './posPromotions.mjs'
 import { getCatalogProducts, fetchFreeStock, stockLocationIds } from './posCatalog.mjs';
 import {
   buildLine, editLine, reservationDeltas, needsShipping, validateShipping, formatOrderNumber, isConfirming,
-  CONFIRMING_MESSAGE, activeLines, shipsFromRolon, priceFields,
+  CONFIRMING_MESSAGE, activeLines, shipsFromRolon, isCustomLine, isVariosInput, buildVariosLine, repriceLines,
 } from './posLines.mjs';
 import { readReservations, checkAvailability, writeReservations } from './posStock.mjs';
 import { isValidCuit } from './feriaOdoo.mjs';
+import { findVariosProductId } from './posOdoo.mjs';
 import { giftTotal } from './posGiftCards.mjs';
 
 export const COLLECTION = 'pos_orders';
@@ -310,9 +311,11 @@ async function lineCtx(localId) {
 }
 
 // Stock libre de Odoo de los productos tocados (HTTP lento: afuera de la
-// transacción; las reservas se leen adentro).
+// transacción; las reservas se leen adentro). Artículo varios no controla stock.
 async function stockFor(lines, ctx) {
-  return fetchFreeStock(lines.map((l) => l.productId), stockLocationIds(ctx.locales, ctx.settings));
+  const productIds = lines.filter((l) => !isCustomLine(l)).map((l) => l.productId);
+  if (!productIds.length) return new Map();
+  return fetchFreeStock(productIds, stockLocationIds(ctx.locales, ctx.settings));
 }
 
 // Lee las reservas de las claves del delta DENTRO de la transacción, valida
@@ -334,10 +337,23 @@ async function productFor(productId, ctx) {
 
 const pricingOf = (order, settings) => ({ priceList: order.priceList ?? 'normal', decoradoraDiscountPct: settings.decoradoraDiscountPct });
 
+// Arma la línea nueva: Artículo varios (descripción y precio a mano, validados
+// en buildVariosLine) o un producto del catálogo (precio siempre de Odoo).
+// Devuelve una función para volver a armarla dentro de la transacción con
+// las líneas de ese momento.
+async function lineBuilderFor(lineInput, ctx) {
+  if (isVariosInput(lineInput)) {
+    const productId = await findVariosProductId();
+    return (lines, validation) => buildVariosLine(lineInput, productId, lines, validation);
+  }
+  const product = await productFor(lineInput.productId, ctx);
+  return (lines, validation, order) => buildLine(product, lineInput, lines, validation, pricingOf(order, ctx.settings));
+}
+
 export async function createCart(user, lineInput, priceList = 'normal') {
   assertPriceList(priceList);
   const ctx = await lineCtx(user.localId);
-  const line = buildLine(await productFor(lineInput.productId, ctx), lineInput, [], ctx.validation, pricingOf({ priceList }, ctx.settings));
+  const line = (await lineBuilderFor(lineInput, ctx))([], ctx.validation, { priceList });
   const freeStock = await stockFor([line], ctx);
   const db = getDb();
   const ref = db.collection(COLLECTION).doc();
@@ -394,21 +410,20 @@ async function changeLines(orderId, user, change, touched = []) {
 export async function addCartLine(orderId, user, lineInput) {
   const order = await getOrder(orderId);
   const ctx = await lineCtx(order.localId);
-  const product = await productFor(lineInput.productId, ctx);
-  const probe = buildLine(product, lineInput, [], ctx.validation, pricingOf(order, ctx.settings));
-  return changeLines(orderId, user, (lines, c, current) => [
-    ...lines, buildLine(product, lineInput, lines, c.validation, pricingOf(current, c.settings)),
-  ], [probe]);
+  const build = await lineBuilderFor(lineInput, ctx);
+  const probe = build([], ctx.validation, order);
+  return changeLines(orderId, user, (lines, c, current) => [...lines, build(lines, c.validation, current)], [probe]);
 }
 
 // Cambia la lista de precios de un carrito o de un pedido en caja: vuelve a
-// leer los precios de Odoo y recalcula todas las líneas. Directorio no lleva
+// leer los precios de Odoo y recalcula todas las líneas (Artículo varios
+// conserva su precio escrito a mano: ver repriceLines). Directorio no lleva
 // pago, descuento elegido ni factura.
 export async function setPriceList(orderId, user, priceList) {
   assertPriceList(priceList);
   const first = await getOrder(orderId);
   const ctx = await lineCtx(first.localId);
-  const products = await getCatalogProducts(activeLines(first.lines).map((l) => l.productId), ctx.settings);
+  const products = await getCatalogProducts(activeLines(first.lines).filter((l) => !isCustomLine(l)).map((l) => l.productId), ctx.settings);
   const db = getDb();
   const ref = db.collection(COLLECTION).doc(orderId);
   return db.runTransaction(async (tx) => {
@@ -422,12 +437,7 @@ export async function setPriceList(orderId, user, priceList) {
     }
     if (priceList !== 'normal' && (order.returnLines ?? []).length) throw new Error('Los cambios y devoluciones van con lista Normal');
     const pricing = pricingOf({ priceList }, ctx.settings);
-    const lines = order.lines.map((l) => {
-      if (l.status === 'eliminado') return l;
-      const product = products.get(l.productId);
-      if (!product) throw new Error(`${l.sku}: no se encontró el precio en Odoo, volvé a intentar`);
-      return { ...l, ...priceFields(product, pricing) };
-    });
+    const lines = repriceLines(order.lines, products, pricing);
     const update = { priceList, lines, updatedAt: new Date() };
     if (priceList === 'directorio') {
       if (giftTotal(order.giftCards ?? []) > 0) throw new Error('Quitá las gift cards antes de pasar a Directorio');
