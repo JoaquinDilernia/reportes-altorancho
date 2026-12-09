@@ -3,7 +3,7 @@ import { round2, withIva, netOfIva } from './posPricing.mjs';
 import { pesos } from './posFormat.mjs';
 
 export const normalizeGiftCode = (raw) => String(raw ?? '').toUpperCase().replace(/[\s-]+/g, '');
-export const isGiftCode = (code) => /^GF[0-9A-F]{10}$/.test(code);
+export const isGiftCode = (code) => /^GF[0-9A-F]{8}([0-9A-F]{2})?$/.test(code);
 
 export function giftCouponError(coupon, todayYmd) {
   if (!coupon) return 'No existe una gift card con ese código';
