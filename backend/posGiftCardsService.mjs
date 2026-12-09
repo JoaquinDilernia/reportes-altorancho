@@ -112,7 +112,7 @@ export async function removeGiftCard(orderId, user, rawCode, deps = {}) {
 // Antes de crear nada en Odoo: cada gift de la orden se desactiva en
 // Tiendanube (así no se puede usar en la tienda) y su reserva pasa a
 // `desactivado`. Reintentable: las que ya quedaron desactivadas para esta
-// orden en un intento anterior se saltean (el cupón ya está valid:false). Si
+// orden en un intento anterior se vuelven a desactivar (PUT idempotente) sin revalidar. Si
 // algo falla, se reactivan solo las desactivadas en ESTE intento y la venta no
 // se confirma.
 export async function deactivateGiftCards(order, deps = {}) {
@@ -125,7 +125,9 @@ export async function deactivateGiftCards(order, deps = {}) {
       const res = snap.exists ? snap.data() : null;
       if (!res) throw new Error('no está reservada para esta venta');
       if (res.orderId !== order.id) throw new Error(`está reservada en otra venta (${res.orderNumber ?? res.orderId})`);
-      if (res.state === 'desactivado') continue;
+      // Ya desactivada en un intento anterior: se repite el PUT (idempotente) por si
+      // un removeGiftCard la reactivó y falló después; no se revalida ni entra al rollback.
+      if (res.state === 'desactivado') { await setCouponValid(gift.couponId, false); continue; }
       if (res.state !== 'reservado') throw new Error('ya figura como usada');
       const coupon = await findCouponByCode(gift.code);
       const couponError = giftCouponError(coupon, today);
@@ -206,12 +208,15 @@ export async function releaseGiftCards(order, deps = {}) {
 }
 
 // Anula la orden en la app y libera sus gift cards; los avisos quedan en la orden.
-export async function annulOrderReleasingGifts(id, user, reason) {
-  const annulled = await markOrderAnnulled(id, user, reason);
+export async function annulOrderReleasingGifts(id, user, reason, deps = {}) {
+  const annul = deps.markOrderAnnulled ?? markOrderAnnulled;
+  const release = deps.releaseGiftCards ?? releaseGiftCards;
+  const saveWarning = deps.setOrderWarning ?? setOrderWarning;
+  const annulled = await annul(id, user, reason);
   if (!(annulled.giftCards ?? []).length) return annulled;
-  const { warnings } = await releaseGiftCards(annulled);
+  const { warnings } = await release(annulled, deps);
   if (!warnings.length) return annulled;
   const warning = [annulled.warning, ...warnings].filter(Boolean).join(' · ');
-  try { await setOrderWarning(id, warning); } catch (err) { console.warn(`[giftcards] no se pudo guardar el aviso: ${err.message}`); }
+  try { await saveWarning(id, warning); } catch (err) { console.warn(`[giftcards] no se pudo guardar el aviso: ${err.message}`); }
   return { ...annulled, warning };
 }

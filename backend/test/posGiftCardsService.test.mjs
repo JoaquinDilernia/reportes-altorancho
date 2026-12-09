@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakeFirestore } from './helpers/fakeFirestore.mjs';
-import { addGiftCard, removeGiftCard, deactivateGiftCards, markGiftCardsUsed, releaseGiftCards } from '../posGiftCardsService.mjs';
+import { addGiftCard, removeGiftCard, deactivateGiftCards, markGiftCardsUsed, releaseGiftCards, annulOrderReleasingGifts } from '../posGiftCardsService.mjs';
 
 const CODE = 'GF0423E6FDA0';
 const user = { id: 'c1', role: 'caja', localId: 'LL' };
@@ -217,13 +217,13 @@ test('deactivateGiftCards: falla la segunda → reactiva la primera y las dos qu
   assert.equal((await reservation(db, CODE2)).state, 'reservado');
 });
 
-test('deactivateGiftCards: reintento con la reserva ya desactivada y el cupón valid:false → sigue sin tocar Tiendanube', async () => {
+test('deactivateGiftCards: reintento con la reserva ya desactivada y el cupón valid:false → repite el PUT valid:false sin error', async () => {
   const { db, deps, order, valid } = await setupConfirm({
     reservations: { [CODE]: { state: 'desactivado' }, [CODE2]: { state: 'desactivado' } },
     coupons: { [CODE]: { ...coupon, valid: false }, [CODE2]: { ...coupon2, valid: false } },
   });
   await deactivateGiftCards(order, deps);
-  assert.deepEqual(valid, []);
+  assert.deepEqual(valid, [[555, false], [777, false]]);
   assert.equal((await reservation(db, CODE)).state, 'desactivado');
 });
 
@@ -233,7 +233,7 @@ test('deactivateGiftCards: una ya desactivada en un intento anterior no se react
     coupons: { [CODE]: { ...coupon, valid: false }, [CODE2]: { ...coupon2, valid: false } },
   });
   await assert.rejects(deactivateGiftCards(order, deps), /GF0000000ABC en Tiendanube: Esta gift card ya fue usada o está desactivada\. La venta no se confirmó/);
-  assert.deepEqual(valid, []);
+  assert.deepEqual(valid, [[555, false]]); // se reafirma valid:false, nunca se reactiva la de antes
   assert.equal((await reservation(db, CODE)).state, 'desactivado');
   assert.equal((await reservation(db, CODE2)).state, 'reservado');
 });
@@ -317,4 +317,31 @@ test('releaseGiftCards: no toca reservas de otra orden', async () => {
   await releaseGiftCards(order, deps);
   assert.deepEqual(valid, []);
   assert.equal((await reservation(db, CODE)).orderId, 'otra');
+});
+
+test('annulOrderReleasingGifts: anula, libera y guarda los avisos', async () => {
+  const calls = [];
+  const annulled = { id: 'o1', warning: 'previo', giftCards: [{ code: CODE }] };
+  const deps = {
+    markOrderAnnulled: async (...a) => { calls.push(['annul', ...a]); return annulled; },
+    releaseGiftCards: async (o) => { calls.push(['release', o.id]); return { warnings: ['w1'] }; },
+    setOrderWarning: async (id, w) => { calls.push(['warn', id, w]); },
+  };
+  const res = await annulOrderReleasingGifts('o1', 'Ana', 'motivo', deps);
+  assert.deepEqual(calls, [['annul', 'o1', 'Ana', 'motivo'], ['release', 'o1'], ['warn', 'o1', 'previo · w1']]);
+  assert.equal(res.warning, 'previo · w1');
+});
+
+test('annulOrderReleasingGifts: sin gifts o sin avisos no libera ni guarda; si falla guardar, no tira', async () => {
+  const calls = [];
+  const base = {
+    releaseGiftCards: async () => { calls.push('release'); return { warnings: [] }; },
+    setOrderWarning: async () => { calls.push('warn'); throw new Error('x'); },
+  };
+  await annulOrderReleasingGifts('o1', 'Ana', '', { ...base, markOrderAnnulled: async () => ({ id: 'o1', giftCards: [] }) });
+  assert.deepEqual(calls, []);
+  await annulOrderReleasingGifts('o1', 'Ana', '', { ...base, markOrderAnnulled: async () => ({ id: 'o1', giftCards: [{ code: CODE }] }) });
+  assert.deepEqual(calls, ['release']);
+  const r = await annulOrderReleasingGifts('o1', 'Ana', '', { ...base, releaseGiftCards: async () => ({ warnings: ['w'] }), markOrderAnnulled: async () => ({ id: 'o1', giftCards: [{ code: CODE }] }) });
+  assert.equal(r.warning, 'w');
 });
