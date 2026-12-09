@@ -349,14 +349,59 @@ export async function findDirectPaymentMethodLineId(journalId, paymentType = 'in
 // factura queda pagada o parcialmente pagada. `paymentMethodLineId`: con el
 // cobro directo de una caja, el pago va a la cuenta de la caja y queda
 // conciliado (no pasa por Recibos pendientes).
-export async function registerInvoicePayment(invoiceId, { journalId, amount, date, memo, paymentMethodLineId = null }) {
-  await ensureAuth();
+// `currencyId`: cobro en otra moneda (USD: `amount` en dólares). `writeoff =
+// { accountId, label }`: la diferencia que quede se cancela contra esa cuenta
+// (centavos de cambio); sin él, la diferencia queda abierta.
+export async function registerInvoicePayment(invoiceId, {
+  journalId, amount, date, memo, paymentMethodLineId = null, currencyId = null, writeoff = null,
+}, odoo = defaultOdoo) {
   const context = { active_model: 'account.move', active_ids: [invoiceId], active_id: invoiceId };
-  const [wizardId] = await callKw('account.payment.register', 'create', [[{
+  const [wizardId] = await odoo.write('account.payment.register', 'create', [[{
     journal_id: journalId, amount, payment_date: date, communication: memo,
     ...(paymentMethodLineId ? { payment_method_line_id: paymentMethodLineId } : {}),
+    ...(currencyId ? { currency_id: currencyId } : {}),
+    ...(writeoff
+      ? { payment_difference_handling: 'reconcile', writeoff_account_id: writeoff.accountId, writeoff_label: writeoff.label }
+      : { payment_difference_handling: 'open' }),
   }]], { context });
-  await callKw('account.payment.register', 'action_create_payments', [[wizardId]], { context });
+  await odoo.write('account.payment.register', 'action_create_payments', [[wizardId]], { context });
+}
+
+// Vuelto en pesos de un cobro en dólares: el cobro USD pagó la factura y dejó
+// un sobrante a favor del cliente; este pago saliente en pesos (desde la caja
+// de pesos) lo cancela conciliando las dos líneas de deudores. `partnerId`
+// null → el del cobro USD. Reintentable: busca el pago por su memo antes de
+// crear otro. Devuelve el id del pago.
+export async function registerChangePayment({ partnerId = null, journalId, amount, date, memo, paymentMethodLineId = null, invoiceId }, odoo = defaultOdoo) {
+  let usdLine;
+  const findUsdLine = async () => {
+    if (usdLine) return usdLine;
+    [usdLine] = await odoo.read('account.move.line', 'search_read', [[
+      ['matched_debit_ids.debit_move_id.move_id', '=', invoiceId], ['account_id.account_type', '=', 'asset_receivable'],
+      ['reconciled', '=', false], ['parent_state', '=', 'posted'], ['currency_id', '=', USD_CURRENCY_ID],
+    ]], { fields: ['id', 'partner_id'], limit: 1 });
+    if (!usdLine) throw new Error('no se encontró el cobro en dólares abierto de la factura');
+    return usdLine;
+  };
+  const [existing] = await odoo.read('account.payment', 'search_read', [[
+    ['ref', '=', memo], ['payment_type', '=', 'outbound'], ['partner_type', '=', 'customer'], ['state', '!=', 'cancel'],
+  ]], { fields: ['id', 'state'], limit: 1 });
+  let paymentId = existing?.id;
+  if (!paymentId) {
+    const partner = partnerId ?? (await findUsdLine()).partner_id?.[0];
+    const created = await odoo.write('account.payment', 'create', [{
+      payment_type: 'outbound', partner_type: 'customer', partner_id: partner, amount, journal_id: journalId, date, ref: memo,
+      ...(paymentMethodLineId ? { payment_method_line_id: paymentMethodLineId } : {}),
+    }]);
+    paymentId = Array.isArray(created) ? created[0] : created;
+  }
+  if (existing?.state !== 'posted') await odoo.write('account.payment', 'action_post', [[paymentId]]);
+  const [changeLine] = await odoo.read('account.move.line', 'search_read', [[
+    ['payment_id', '=', paymentId], ['account_id.account_type', '=', 'asset_receivable'], ['reconciled', '=', false],
+  ]], { fields: ['id'], limit: 1 });
+  if (!changeLine) return paymentId; // ya conciliado (un intento anterior)
+  await odoo.write('account.move.line', 'reconcile', [[(await findUsdLine()).id, changeLine.id]]);
+  return paymentId;
 }
 
 // Una sola factura para todos los pedidos de la venta (spike S1b): el

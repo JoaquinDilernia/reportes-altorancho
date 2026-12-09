@@ -56,6 +56,8 @@ export const DEFAULT_SETTINGS = {
   // Interna (52), de la con factura a EFEPE Caja Mayorista Pesos (44).
   // Diarios de Odoo donde se cobra Efectivo USD (ids verificados): sin factura / con factura.
   usdJournals: { internal: 45, fiscal: 71 },
+  // Cuenta donde va la diferencia de centavos de un cobro en dólares (Diferencias de cambio).
+  fxWriteoffAccountCode: '4.2.1.01.020',
   cashClose: {
     expenseCategories: [
       { id: 'mantenimiento', label: 'Mantenimiento y limpieza', accountCode: '5.1.2.01.120' },

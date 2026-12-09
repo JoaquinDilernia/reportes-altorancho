@@ -378,3 +378,85 @@ test('writeOdooUsdRate: si hay una distinta tira y nunca la pisa', async () => {
   await assert.rejects(() => writeOdooUsdRate('2026-12-09', 1665, io), /ya tiene otra cotización USD/);
   assert.equal(io.calls.write.length, 0);
 });
+
+import { registerInvoicePayment, registerChangePayment } from '../posOdoo.mjs';
+
+const fakeWizard = () => {
+  const writes = [];
+  const write = async (model, method, args, kwargs) => { writes.push([model, method, args, kwargs]); return method === 'create' ? [33] : true; };
+  return { writes, odoo: { write, read: async () => [] } };
+};
+
+test('registerInvoicePayment: en pesos sin diferencia → open, sin moneda', async () => {
+  const { writes, odoo } = fakeWizard();
+  await registerInvoicePayment(400, { journalId: 54, amount: 1000, date: '2026-12-09', memo: 'LL-1 · Efectivo', paymentMethodLineId: 140 }, odoo);
+  const context = { active_model: 'account.move', active_ids: [400], active_id: 400 };
+  assert.deepEqual(writes, [
+    ['account.payment.register', 'create', [[{
+      journal_id: 54, amount: 1000, payment_date: '2026-12-09', communication: 'LL-1 · Efectivo', payment_method_line_id: 140, payment_difference_handling: 'open',
+    }]], { context }],
+    ['account.payment.register', 'action_create_payments', [[33]], { context }],
+  ]);
+});
+
+test('registerInvoicePayment: en USD con diferencia de cambio → currency_id y reconcile con la cuenta', async () => {
+  const { writes, odoo } = fakeWizard();
+  await registerInvoicePayment(400, {
+    journalId: 71, amount: 30.03, date: '2026-12-09', memo: 'LL-1 · Efectivo USD', currencyId: 2, writeoff: { accountId: 140, label: 'Diferencia de cambio USD' },
+  }, odoo);
+  assert.deepEqual(writes[0][2][0][0], {
+    journal_id: 71, amount: 30.03, payment_date: '2026-12-09', communication: 'LL-1 · Efectivo USD', currency_id: 2,
+    payment_difference_handling: 'reconcile', writeoff_account_id: 140, writeoff_label: 'Diferencia de cambio USD',
+  });
+});
+
+const changeOdoo = ({ existing = null, changeLine = { id: 702 }, usdLine = { id: 601, partner_id: [88, 'Ana'] } } = {}) => {
+  const calls = [];
+  const read = async (model, method, args) => {
+    calls.push(['read', model, args[0]]);
+    if (model === 'account.payment') return existing ? [existing] : [];
+    const domain = args[0];
+    if (domain.some((d) => d[0] === 'payment_id')) return changeLine ? [changeLine] : [];
+    return usdLine ? [usdLine] : [];
+  };
+  const write = async (model, method, args) => { calls.push(['write', model, method, args]); return method === 'create' ? 950 : true; };
+  return { calls, odoo: { read, write } };
+};
+const CHANGE = { partnerId: null, journalId: 54, amount: 16600, date: '2026-12-09', memo: 'LL-0030 · Vuelto en pesos', paymentMethodLineId: 554, invoiceId: 400 };
+
+test('registerChangePayment: pago saliente al cliente en pesos, publicado y conciliado con el cobro USD', async () => {
+  const { calls, odoo } = changeOdoo();
+  assert.equal(await registerChangePayment(CHANGE, odoo), 950);
+  const writes = calls.filter((c) => c[0] === 'write');
+  assert.deepEqual(writes, [
+    ['write', 'account.payment', 'create', [{
+      payment_type: 'outbound', partner_type: 'customer', partner_id: 88, amount: 16600, journal_id: 54, date: '2026-12-09',
+      ref: 'LL-0030 · Vuelto en pesos', payment_method_line_id: 554,
+    }]],
+    ['write', 'account.payment', 'action_post', [[950]]],
+    ['write', 'account.move.line', 'reconcile', [[601, 702]]],
+  ]);
+  const usdRead = calls.find((c) => c[0] === 'read' && c[1] === 'account.move.line' && !c[2].some((d) => d[0] === 'payment_id'));
+  assert.deepEqual(usdRead[2], [
+    ['matched_debit_ids.debit_move_id.move_id', '=', 400], ['account_id.account_type', '=', 'asset_receivable'],
+    ['reconciled', '=', false], ['parent_state', '=', 'posted'], ['currency_id', '=', 2],
+  ]);
+});
+
+test('registerChangePayment: con partnerId no lo saca del cobro USD', async () => {
+  const { calls, odoo } = changeOdoo();
+  await registerChangePayment({ ...CHANGE, partnerId: 12 }, odoo);
+  assert.equal(calls.find((c) => c[2] === 'create')[3][0].partner_id, 12);
+});
+
+test('registerChangePayment: reintento con el vuelto ya publicado y conciliado → no crea otro', async () => {
+  const { calls, odoo } = changeOdoo({ existing: { id: 950, state: 'posted' }, changeLine: null });
+  assert.equal(await registerChangePayment(CHANGE, odoo), 950);
+  assert.deepEqual(calls.filter((c) => c[0] === 'write'), []);
+});
+
+test('registerChangePayment: sin cobro USD abierto en la factura → tira sin crear nada', async () => {
+  const { calls, odoo } = changeOdoo({ usdLine: null });
+  await assert.rejects(() => registerChangePayment(CHANGE, odoo), /cobro en dólares/);
+  assert.deepEqual(calls.filter((c) => c[0] === 'write'), []);
+});
