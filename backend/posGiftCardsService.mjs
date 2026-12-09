@@ -2,11 +2,9 @@
 // Tiendanube y Odoo se consultan fuera de la transacción; adentro se relee la orden y la reserva.
 import { getDb } from './firestore.mjs';
 import { findCouponByCode as tnFindCouponByCode, setCouponValid as tnSetCouponValid } from './tiendanube.mjs';
-import { findGiftCardProducts as odooFindGiftCardProducts } from './posOdoo.mjs';
 import { isDirectorio } from './posPricing.mjs';
 import { assertDraftEditable, COLLECTION, markOrderAnnulled, setOrderWarning } from './posOrders.mjs';
-import { pesos } from './posFormat.mjs';
-import { normalizeGiftCode, isGiftCode, giftCouponError, giftAmountOf, pickGiftProduct } from './posGiftCards.mjs';
+import { normalizeGiftCode, isGiftCode, giftCouponError, giftAmountOf } from './posGiftCards.mjs';
 
 export const GIFT_COLLECTION = 'pos_gift_cards';
 
@@ -16,7 +14,7 @@ const forbidden = () => Object.assign(new Error('No tenés acceso a ese local'),
 export const todayAr = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' }).format(new Date());
 
 const defaultDeps = () => ({
-  db: getDb(), findCouponByCode: tnFindCouponByCode, findGiftCardProducts: odooFindGiftCardProducts, today: todayAr(),
+  db: getDb(), findCouponByCode: tnFindCouponByCode, today: todayAr(),
   setCouponValid: tnSetCouponValid,
 });
 
@@ -34,7 +32,7 @@ const readOrder = async (db, orderId) => {
 };
 
 export async function addGiftCard(orderId, user, rawCode, deps = {}) {
-  const { db, findCouponByCode, findGiftCardProducts, today } = { ...defaultDeps(), ...deps };
+  const { db, findCouponByCode, today } = { ...defaultDeps(), ...deps };
   const code = normalizeGiftCode(rawCode);
   if (!isGiftCode(code)) throw new Error('El código no es de una gift card');
 
@@ -47,9 +45,7 @@ export async function addGiftCard(orderId, user, rawCode, deps = {}) {
   if (couponError) throw new Error(couponError);
   const amount = giftAmountOf(coupon);
   if (!Number.isFinite(amount) || amount <= 0) throw new Error('La gift card tiene un valor inválido: avisá a administración');
-  const product = pickGiftProduct(await findGiftCardProducts(), amount);
-  if (!product) throw new Error(`No hay SKU de gift card para ${pesos(amount)}: avisá a administración`);
-  const gift = { code, couponId: coupon.id, amount, productId: product.productId, sku: product.sku };
+  const gift = { code, couponId: coupon.id, amount };
 
   const orderRef = db.collection(COLLECTION).doc(orderId);
   const giftRef = db.collection(GIFT_COLLECTION).doc(code);

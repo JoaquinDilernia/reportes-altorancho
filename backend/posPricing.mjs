@@ -92,10 +92,23 @@ export function computeTotals({
 }) {
   if (giftValue > 0) {
     const g = differenceTotals({ lines, payments, methodsById, extraDiscount, shippingAmount, homeServiceAmount, back: giftValue });
-    if (giftValue > g.total + 0.001) {
-      throw new Error(`Las gift cards suman ${pesos(giftValue)} y la compra ${pesos(g.total)}: agregá productos o quitá una gift card`);
+    const { products, paymentPct, paymentDiscount, shipping, homeService } = g.totals;
+    if (g.back > products + 0.001) {
+      throw new Error(`Las gift cards suman ${pesos(g.back)} y los productos ${pesos(products)} (el envío no se paga con gift card): agregá productos o quitá una gift card`);
     }
-    return { ...g.totals, giftValue: g.back, collect: round2(g.total - g.back) };
+    // En Odoo la gift va dentro del % de descuento de línea (2 decimales), junto
+    // con el de medio de pago y el extra. Redondeado para arriba: el cliente
+    // nunca paga más que la compra menos la gift.
+    const off = g.back + paymentDiscount + g.extraAmount;
+    const lineDiscountPct = Math.min(100, Math.ceil(Math.round((off / products) * 1e6) / 100) / 100);
+    const goods = round2(products * (1 - lineDiscountPct / 100));
+    const collect = round2(goods + shipping + homeService);
+    const extra = round2(g.extraAmount);
+    return {
+      products, paymentPct, paymentDiscount, subtotal: round2(products - paymentDiscount),
+      extraDiscount: extra, giftRounding: round2(products - paymentDiscount - extra - g.back - goods), shipping, homeService,
+      total: round2(collect + g.back), lineDiscountPct, giftValue: g.back, collect,
+    };
   }
   const active = (lines ?? []).filter((l) => l.status !== 'eliminado');
   const products = round2(active.reduce((sum, l) => sum + l.qty * l.basePrice, 0));
@@ -157,7 +170,7 @@ function differenceTotals({
   const goods = round2(products * (1 - lineDiscountPct / 100));
   const total = round2(goods + shipping + homeService);
   return {
-    back, total,
+    back, total, extraAmount,
     totals: {
       products, paymentPct, paymentDiscount, subtotal: round2(products - paymentDiscount),
       extraDiscount: round2(products - paymentDiscount - goods), shipping, homeService, total, lineDiscountPct,

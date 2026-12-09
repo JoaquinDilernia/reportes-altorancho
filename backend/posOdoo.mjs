@@ -7,7 +7,6 @@ import { ensureAuth, callKwReadWithRetry, docIdentityType, findIdentificationTyp
 import { planMoveLocations } from './feriaPlacement.mjs';
 import { netOfIva, round2 } from './posPricing.mjs';
 import { activeLines, shipsFromRolon, pickWebLots } from './posLines.mjs';
-import { assignGiftsToGroups, giftOdooLine } from './posGiftCards.mjs';
 
 // Acceso a Odoo inyectable (los tests pasan uno falso): lecturas con
 // reintento de sesión, escrituras sin reintento (ver callKwReadWithRetry).
@@ -185,9 +184,9 @@ export function splitByOrigin(lines) {
 // Un pedido de Odoo por depósito de origen (spike S1b): primero el del local,
 // después el de Rolón; los grupos vacíos no van. El costo de envío va como
 // última línea del primer grupo que tiene una línea con envío (si ninguna lo
-// tiene, del primer grupo). Gift cards: cada una entera al pedido con más
-// lugar (monto con el descuento de línea + envío/subida), como última línea. Puro.
-export function planOdooOrders({ lines, totals, locale, settings, shippingProductId, homeServiceProductId = null, internal = false, giftCards = [] }) {
+// tiene, del primer grupo). Las gift cards no van como línea: ya están en
+// totals.lineDiscountPct. Puro.
+export function planOdooOrders({ lines, totals, locale, settings, shippingProductId, homeServiceProductId = null, internal = false }) {
   const { local, rolon } = splitByOrigin(lines);
   const groups = [
     { group: 'local', warehouseId: locale.warehouseId, lines: local },
@@ -201,20 +200,6 @@ export function planOdooOrders({ lines, totals, locale, settings, shippingProduc
   // Subida al domicilio: línea extra justo después del envío, mismo pedido.
   if (homeServiceProductId && totals.homeService > 0 && target) {
     target.odooLines.push({ productId: homeServiceProductId, qty: 1, unitPrice: priceOf(totals.homeService, internal), discountPct: 0, ...noTaxes(internal) });
-  }
-  if (giftCards.length) {
-    // El monto no depende de que se pase el producto de envío: el reparto
-    // tiene que dar igual en las dos llamadas de confirmPosOrder.
-    const pct = Number(totals.lineDiscountPct) || 0;
-    const amounts = groups.map((g) => ({
-      group: g.group,
-      amount: round2(g.lines.reduce((s, l) => s + Number(l.qty) * Number(l.basePrice) * (1 - pct / 100), 0)
-        + (g === target ? (Number(totals.shipping) || 0) + (Number(totals.homeService) || 0) : 0)),
-    }));
-    const byGroup = assignGiftsToGroups(amounts, giftCards);
-    for (const g of groups) {
-      for (const code of byGroup.get(g.group)) g.odooLines.push(giftOdooLine(giftCards.find((x) => x.code === code)));
-    }
   }
   return groups;
 }
@@ -430,9 +415,3 @@ export async function createPostedEntry({ journalId, date, ref, lines }, io = {}
   return postEntry(moveId, { ...io, write, auth });
 }
 
-// Productos de gift card (SKU GFT...): uno por monto.
-export async function findGiftCardProducts() {
-  return callKwReadWithRetry('product.product', 'search_read', [[['default_code', '=like', 'GFT%'], ['active', '=', true]]], {
-    fields: ['id', 'default_code', 'lst_price'],
-  });
-}

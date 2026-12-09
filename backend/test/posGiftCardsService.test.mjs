@@ -6,17 +6,14 @@ import { addGiftCard, removeGiftCard, deactivateGiftCards, markGiftCardsUsed, re
 const CODE = 'GF0423E6FDA0';
 const user = { id: 'c1', role: 'caja', localId: 'LL' };
 const coupon = { id: 555, code: CODE, type: 'absolute', valid: true, value: '250000.00', used: 0, max_uses: 1, start_date: null, end_date: null };
-// lst_price = valor de la gift (como en Odoo)
-const products = [{ id: 7, default_code: 'GFT014AN', lst_price: 250000 }, { id: 8, default_code: 'GFT100', lst_price: 1000 }];
 
 function setup({ order = {}, couponValue = coupon } = {}) {
   const db = createFakeFirestore();
-  const calls = { coupon: 0, products: 0 };
+  const calls = { coupon: 0 };
   const deps = {
     db,
     today: '2026-12-09',
     findCouponByCode: async () => { calls.coupon += 1; return couponValue; },
-    findGiftCardProducts: async () => { calls.products += 1; return products; },
   };
   const base = { number: 'LL-0001', localId: 'LL', status: 'pendiente', priceList: 'normal', lines: [], returnLines: [], giftCards: [], ...order };
   return db.collection('pos_orders').doc('o1').set(base).then(() => ({ db, deps, calls }));
@@ -27,7 +24,7 @@ const stored = (db, id = 'o1') => db.collection('pos_orders').doc(id).get().then
 test('addGiftCard: carga la gift card y la reserva', async () => {
   const { db, deps } = await setup();
   const order = await addGiftCard('o1', user, ' gf0423-e6fda0 ', deps);
-  assert.deepEqual(order.giftCards, [{ code: CODE, couponId: 555, amount: 250000, productId: 7, sku: 'GFT014AN' }]);
+  assert.deepEqual(order.giftCards, [{ code: CODE, couponId: 555, amount: 250000 }]);
   assert.deepEqual((await stored(db)).giftCards, order.giftCards);
   const r = await reservation(db);
   assert.equal(r.state, 'reservado');
@@ -72,12 +69,6 @@ test('addGiftCard: valor inválido del cupón', async () => {
   await assert.rejects(addGiftCard('o1', user, CODE, s.deps), /valor inválido/);
   const z = await setup({ couponValue: { ...coupon, value: '0' } });
   await assert.rejects(addGiftCard('o1', user, CODE, z.deps), /valor inválido/);
-});
-
-test('addGiftCard: sin SKU para el monto', async () => {
-  const { db, deps } = await setup({ couponValue: { ...coupon, value: '123456.00' } });
-  await assert.rejects(addGiftCard('o1', user, CODE, deps), /No hay SKU de gift card para \$/);
-  assert.equal(await reservation(db), null);
 });
 
 test('addGiftCard: Directorio, cambios o estado que no admite, sin reservar', async () => {
