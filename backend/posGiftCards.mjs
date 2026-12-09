@@ -1,5 +1,6 @@
 // posGiftCards.mjs — lógica pura de gift cards de Tiendanube como medio de pago (sin I/O).
 import { round2, withIva, netOfIva } from './posPricing.mjs';
+import { pesos } from './posFormat.mjs';
 
 export const normalizeGiftCode = (raw) => String(raw ?? '').toUpperCase().replace(/[\s-]+/g, '');
 export const isGiftCode = (code) => /^GF[0-9A-F]{10}$/.test(code);
@@ -36,7 +37,7 @@ export function assignGiftsToGroups(groups, gifts) {
     let best = null;
     for (const [group, left] of room) if (best == null || left > room.get(best)) best = group;
     if (best == null || room.get(best) < gift.amount - 0.01) {
-      throw new Error(`La gift card ${gift.code} ($${gift.amount}) no entra en ningún pedido: el pedido con más lugar tiene $${round2(best == null ? 0 : room.get(best))}`);
+      throw new Error(`La gift card ${gift.code} (${pesos(gift.amount)}) no entra en ningún pedido: el pedido con más lugar tiene ${pesos(round2(best == null ? 0 : room.get(best)))}`);
     }
     out.get(best).push(gift.code);
     room.set(best, round2(room.get(best) - gift.amount));

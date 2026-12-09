@@ -5,6 +5,7 @@ import { findCouponByCode as tnFindCouponByCode, setCouponValid as tnSetCouponVa
 import { findGiftCardProducts as odooFindGiftCardProducts } from './posOdoo.mjs';
 import { isDirectorio } from './posPricing.mjs';
 import { assertDraftEditable, COLLECTION, markOrderAnnulled, setOrderWarning } from './posOrders.mjs';
+import { pesos } from './posFormat.mjs';
 import { normalizeGiftCode, isGiftCode, giftCouponError, giftAmountOf, pickGiftProduct } from './posGiftCards.mjs';
 
 export const GIFT_COLLECTION = 'pos_gift_cards';
@@ -47,7 +48,7 @@ export async function addGiftCard(orderId, user, rawCode, deps = {}) {
   const amount = giftAmountOf(coupon);
   if (!Number.isFinite(amount) || amount <= 0) throw new Error('La gift card tiene un valor inválido: avisá a administración');
   const product = pickGiftProduct(await findGiftCardProducts(), amount);
-  if (!product) throw new Error(`No hay SKU de gift card para $${amount}: avisá a administración`);
+  if (!product) throw new Error(`No hay SKU de gift card para ${pesos(amount)}: avisá a administración`);
   const gift = { code, couponId: coupon.id, amount, productId: product.productId, sku: product.sku };
 
   const orderRef = db.collection(COLLECTION).doc(orderId);
@@ -109,7 +110,7 @@ export async function removeGiftCard(orderId, user, rawCode, deps = {}) {
     return { ...order, giftCards, updatedAt: now };
   });
   } catch (err) {
-    // La reserva sigue 'desactivado': el cupón no puede quedar válido en Tiendanube.
+    // La reserva puede quedar 'reservado' o 'desactivado': el cupón no puede quedar válido en Tiendanube.
     if (reactivated) {
       try { await setCouponValid(gift.couponId, false); } catch (e) {
         console.warn(`[giftcards] no se pudo volver a desactivar ${code}: ${e.message}`);
@@ -139,7 +140,16 @@ export async function deactivateGiftCards(order, deps = {}) {
       if (res.orderId !== order.id) throw new Error(`está reservada en otra venta (${res.orderNumber ?? res.orderId})`);
       // Ya desactivada en un intento anterior: se repite el PUT (idempotente) por si
       // un removeGiftCard la reactivó y falló después; no se revalida ni entra al rollback.
-      if (res.state === 'desactivado') { await setCouponValid(gift.couponId, false); continue; }
+      if (res.state === 'desactivado') {
+        // valid:false es lo esperado; lo que no puede haber pasado es que se haya usado en la web.
+        const cur = await findCouponByCode(gift.code);
+        if (!cur || String(cur.id) !== String(gift.couponId)) throw new Error('el cupón no coincide con el cargado: sacala y volvé a cargarla');
+        if (cur.max_uses != null && cur.max_uses !== '' && Number(cur.used ?? 0) >= Number(cur.max_uses)) {
+          throw new Error(`La gift card ${gift.code} ya se usó en otra compra: quitala de la venta`);
+        }
+        await setCouponValid(gift.couponId, false);
+        continue;
+      }
       if (res.state !== 'reservado') throw new Error('ya figura como usada');
       const coupon = await findCouponByCode(gift.code);
       const couponError = giftCouponError(coupon, today);

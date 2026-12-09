@@ -2,6 +2,8 @@
 // porque los productos tienen "IVA 21% Ventas" no incluido en el precio.
 // Cascada: productos → descuento por medio de pago → subtotal → descuento
 // extra sobre el subtotal → + envío + subida al domicilio (sin descuentos).
+import { pesos } from './posFormat.mjs';
+
 export const IVA_RATE = 0.21;
 export const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 export const withIva = (net) => round2(net * (1 + IVA_RATE));
@@ -91,7 +93,7 @@ export function computeTotals({
   if (giftValue > 0) {
     const g = differenceTotals({ lines, payments, methodsById, extraDiscount, shippingAmount, homeServiceAmount, back: giftValue });
     if (giftValue > g.total + 0.001) {
-      throw new Error(`Las gift cards suman $${giftValue} y la compra $${g.total}: agregá productos o quitá una gift card`);
+      throw new Error(`Las gift cards suman ${pesos(giftValue)} y la compra ${pesos(g.total)}: agregá productos o quitá una gift card`);
     }
     return { ...g.totals, giftValue: g.back, collect: round2(g.total - g.back) };
   }

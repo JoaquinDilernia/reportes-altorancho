@@ -900,7 +900,7 @@ test('claimAndConfirmPos: gift que no entra en ningún pedido → error antes de
     markOrderError: async (...a) => { calls.push(['markOrderError', ...a]); },
   });
   const err = await claimAndConfirmPos('o1', { name: 'Caja', localId: 'LL' }, deps).catch((e) => e);
-  assert.match(err.message, /La gift card GF0423E6FDA0 \(\$2500\) no entra en ningún pedido/);
+  assert.match(err.message, /La gift card GF0423E6FDA0 \(\$ 2\.500\) no entra en ningún pedido/);
   assert.equal(err.stage, 'giftcards');
   assert.deepEqual(valid, []);
   assert.equal(named(calls, 'createSaleOrder').length, 0);
