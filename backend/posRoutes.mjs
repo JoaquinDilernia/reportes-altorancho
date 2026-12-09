@@ -25,6 +25,7 @@ import * as cashClose from './posCashClose.mjs';
 import { computePosStats, monthsBetween } from './posStats.mjs';
 import { fetchProductImage } from './odoo.mjs';
 import { getDb } from './firestore.mjs';
+import { ensureDailyRate } from './posFx.mjs';
 import { statusOf, handle, httpError, validId } from './posHttp.mjs';
 import { createWebReturnsRouter } from './posWebReturnsRoutes.mjs';
 
@@ -112,6 +113,9 @@ export function publicLocale(locale, settings) {
     returnDestinations: returnDestinationsOf(locale, settings).map(({ id, label, default: isDefault }) => ({ id, label, default: isDefault })),
   };
 }
+
+// Cotización del dólar del día (la crea si todavía no está); 503 si dolarapi no responde.
+router.get('/fx/today', ...cajas, handle(async () => ensureDailyRate()));
 
 router.get('/config', ...auth, handle(async () => {
   const [locales, paymentMethods, promotions, settings] = await Promise.all([
