@@ -787,6 +787,19 @@ test('payInvoiceStep: USD + crédito → el crédito sigue como hoy (diario 35, 
   assert.deepEqual(only(calls, 'vuelto'), []);
 });
 
+test('payInvoiceStep: USD primero y después un pago chico en pesos → sin diferencia de cambio y el efectivo se registra', async () => {
+  // USD 20 × 1665 = $ 33.300 + efectivo $ 5 = $ 33.305: los $ 5 no son diferencia de cambio.
+  const { calls, deps } = usdDeps({ residual: 33305 });
+  const order = usdOrder({ totals: { total: 33305, collect: 33305 }, payments: [
+    { methodId: 'efectivo_usd', detailId: null, amount: 33300, usd: 20, change: 0, rate: 1665 },
+    { methodId: 'efectivo', detailId: null, amount: 5 },
+  ] });
+  assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
+  const pays = only(calls, 'pay').map((c) => c[2]);
+  assert.deepEqual(pays.map((p) => [p.journalId, p.amount, p.writeoff ?? null]), [[71, 20, null], [54, 5, null]]);
+  assert.deepEqual(only(calls, 'accounts'), []);
+});
+
 test('payInvoiceStep: USD dividido con monto en pesos 0 → no registra el cobro USD', async () => {
   const { calls, deps } = usdDeps();
   const order = usdOrder({ payments: [

@@ -540,8 +540,9 @@ async function fxWriteoffAccountId(ctx, deps) {
 }
 
 // Cobro USD en el diario de dólares (fecha y cotización de la venta) y, si hubo,
-// el vuelto en pesos desde la caja de pesos del modo. `state` = { residual, done }
-// (lo abierto en pesos y lo ya registrado: un reintento no repite nada).
+// el vuelto en pesos desde la caja de pesos del modo. `state` = { residual, done, after }
+// (lo abierto en pesos, lo ya registrado —un reintento no repite nada— y lo que
+// pagan los medios en pesos que vienen después).
 async function payUsdStep(order, invoiceId, p, state, ctx, deps, warnings) {
   const fx = order.fx;
   const date = fx?.date ?? todayArg();
@@ -558,7 +559,8 @@ async function payUsdStep(order, invoiceId, p, state, ctx, deps, warnings) {
     // Lo que queda en pesos después del cobro (negativo: sobra).
     const left = round2(state.residual - p.amount * fx.rate);
     let writeoff = null;
-    if (!(p.change > 0) && Math.abs(left) >= 0.01 && Math.abs(left) <= round2(fx.rate * 0.01)) {
+    // La diferencia de cambio cierra la factura: solo si no quedan cobros en pesos por registrar.
+    if (!(p.change > 0) && !(state.after >= 0.01) && Math.abs(left) >= 0.01 && Math.abs(left) <= round2(fx.rate * 0.01)) {
       const accountId = await fxWriteoffAccountId(ctx, deps);
       if (accountId) writeoff = { accountId, label: 'Diferencia de cambio USD' };
       else warnings.push(`${p.label}: no se encontró en Odoo la cuenta de diferencias de cambio (${ctx.settings?.fxWriteoffAccountCode}): la diferencia de ${pesosText(Math.abs(left))} quedó abierta en la factura`);
@@ -602,7 +604,8 @@ export async function payInvoiceStep(order, invoiceId, ctx, deps) {
     let residual = round2(await deps.readInvoiceResidual(invoiceId));
     for (const [i, p] of plan.entries()) {
       if (p.currencyId) {
-        const state = { residual, done };
+        const after = round2(plan.slice(i + 1).filter((q) => !q.currencyId).reduce((sum, q) => sum + q.amount, 0));
+        const state = { residual, done, after };
         await payUsdStep(order, invoiceId, p, state, ctx, deps, warnings);
         residual = round2(state.residual);
         continue;

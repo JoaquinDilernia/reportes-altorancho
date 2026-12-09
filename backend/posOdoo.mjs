@@ -384,7 +384,7 @@ export async function registerChangePayment({ partnerId = null, journalId, amoun
     return usdLine;
   };
   const [existing] = await odoo.read('account.payment', 'search_read', [[
-    ['ref', '=', memo], ['payment_type', '=', 'outbound'], ['partner_type', '=', 'customer'], ['state', '!=', 'cancel'],
+    ['ref', '=', memo], ['journal_id', '=', journalId], ['payment_type', '=', 'outbound'], ['partner_type', '=', 'customer'], ['state', '!=', 'cancel'],
   ]], { fields: ['id', 'state'], limit: 1 });
   let paymentId = existing?.id;
   if (!paymentId) {

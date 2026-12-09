@@ -441,6 +441,10 @@ test('registerChangePayment: pago saliente al cliente en pesos, publicado y conc
     ['matched_debit_ids.debit_move_id.move_id', '=', 400], ['account_id.account_type', '=', 'asset_receivable'],
     ['reconciled', '=', false], ['parent_state', '=', 'posted'], ['currency_id', '=', 2],
   ]);
+  const paymentRead = calls.find((c) => c[0] === 'read' && c[1] === 'account.payment');
+  assert.deepEqual(paymentRead[2], [
+    ['ref', '=', 'LL-0030 · Vuelto en pesos'], ['journal_id', '=', 54], ['payment_type', '=', 'outbound'], ['partner_type', '=', 'customer'], ['state', '!=', 'cancel'],
+  ]);
 });
 
 test('registerChangePayment: con partnerId no lo saca del cobro USD', async () => {
