@@ -85,7 +85,16 @@ export function extraDiscountAmount(extra, subtotal) {
   throw new Error(`Tipo de descuento inválido: ${extra.type}`);
 }
 
-export function computeTotals({ lines, payments, methodsById, extraDiscount = null, shippingAmount = 0, homeServiceAmount = 0 }) {
+export function computeTotals({
+  lines, payments, methodsById, extraDiscount = null, shippingAmount = 0, homeServiceAmount = 0, giftValue = 0,
+}) {
+  if (giftValue > 0) {
+    const g = differenceTotals({ lines, payments, methodsById, extraDiscount, shippingAmount, homeServiceAmount, back: giftValue });
+    if (giftValue > g.total + 0.001) {
+      throw new Error(`Las gift cards suman $${giftValue} y la compra $${g.total}: agregá productos o quitá una gift card`);
+    }
+    return { ...g.totals, giftValue: g.back, collect: round2(g.total - g.back) };
+  }
   const active = (lines ?? []).filter((l) => l.status !== 'eliminado');
   const products = round2(active.reduce((sum, l) => sum + l.qty * l.basePrice, 0));
   const paymentPct = paymentDiscountPct(payments, methodsById);
@@ -115,9 +124,22 @@ export function computeTotals({ lines, payments, methodsById, extraDiscount = nu
 export function computeExchangeTotals({
   lines, payments, methodsById, extraDiscount = null, shippingAmount = 0, homeServiceAmount = 0, returnValue = 0,
 }) {
+  const { back, total, totals } = differenceTotals({
+    lines, payments, methodsById, extraDiscount, shippingAmount, homeServiceAmount, back: returnValue,
+  });
+  const net = round2(total - back);
+  const { products, ...rest } = totals;
+  return { products, returnValue: back, ...rest, net, collect: Math.max(0, net) };
+}
+
+// Núcleo compartido por el cambio y las gift cards: los descuentos por medio
+// de pago y el extra van solo sobre la diferencia (productos − lo que vuelve).
+function differenceTotals({
+  lines, payments, methodsById, extraDiscount, shippingAmount, homeServiceAmount, back: rawBack,
+}) {
   const active = (lines ?? []).filter((l) => l.status !== 'eliminado');
   const products = round2(active.reduce((sum, l) => sum + l.qty * l.basePrice, 0));
-  const back = round2(returnValue ?? 0);
+  const back = round2(rawBack ?? 0);
   if (!Number.isFinite(back) || back < 0) throw new Error('Valor de lo que vuelve inválido');
   const difference = round2(Math.max(0, products - back));
   const paymentPct = difference > 0 ? paymentDiscountPct(payments, methodsById) : 0;
@@ -132,11 +154,12 @@ export function computeExchangeTotals({
   const lineDiscountPct = products > 0 ? round2(100 * (paymentDiscount + extraAmount) / products) : 0;
   const goods = round2(products * (1 - lineDiscountPct / 100));
   const total = round2(goods + shipping + homeService);
-  const net = round2(total - back);
   return {
-    products, returnValue: back, paymentPct, paymentDiscount, subtotal: round2(products - paymentDiscount),
-    extraDiscount: round2(products - paymentDiscount - goods), shipping, homeService, total, lineDiscountPct,
-    net, collect: Math.max(0, net),
+    back, total,
+    totals: {
+      products, paymentPct, paymentDiscount, subtotal: round2(products - paymentDiscount),
+      extraDiscount: round2(products - paymentDiscount - goods), shipping, homeService, total, lineDiscountPct,
+    },
   };
 }
 

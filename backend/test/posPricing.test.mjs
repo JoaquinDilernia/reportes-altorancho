@@ -206,3 +206,28 @@ test('priceListTagError: cada lista pide su etiqueta de Odoo', () => {
   assert.equal(priceListTagError('directorio', { tagIds: ['33'] }, settings), null);
   assert.match(priceListTagError('directorio', null, settings), /etiqueta Directorio/);
 });
+
+test('gift: 15 % solo sobre la diferencia', () => {
+  const t = computeTotals({ lines: [{ qty: 1, basePrice: 150000 }], payments: [{ methodId: 'efectivo' }], methodsById, giftValue: 100000 });
+  assert.equal(t.paymentDiscount, 7500);
+  assert.equal(t.total, 142500);
+  assert.equal(t.giftValue, 100000);
+  assert.equal(t.collect, 42500);
+});
+test('gift que cubre todo: collect 0 sin descuento', () => {
+  const t = computeTotals({ lines: [{ qty: 1, basePrice: 100000 }], payments: [], methodsById, giftValue: 100000 });
+  assert.equal(t.paymentDiscount, 0);
+  assert.equal(t.collect, 0);
+});
+test('gift mayor que la compra: error', () => {
+  assert.throws(() => computeTotals({ lines: [{ qty: 1, basePrice: 70000 }], payments: [], methodsById, giftValue: 100000 }), /agregá productos o quitá una gift card/);
+});
+test('gift puede cubrir parte del envío', () => {
+  const t = computeTotals({ lines: [{ qty: 1, basePrice: 90000 }], payments: [], methodsById, giftValue: 100000, shippingAmount: 15000 });
+  assert.equal(t.collect, 5000);
+});
+test('sin gift: computeTotals no agrega campos', () => {
+  const t = computeTotals({ lines: [{ qty: 1, basePrice: 1000 }], payments: [], methodsById });
+  assert.equal('giftValue' in t, false);
+  assert.equal('collect' in t, false);
+});
