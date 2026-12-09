@@ -196,3 +196,20 @@ test('lateMovementError: a una caja aprobada (o aprobándose) ya no se le agrega
   assert.match(lateMovementError({ status: 'cerrada', approval: { status: 'aprobando' } }), /ya se aprobó/);
   assert.equal(lateMovementError({ status: 'cerrada', approval: { status: 'error' } }), null);
 });
+
+test('computeCashSummary: dólares esperados por caja; el vuelto resta de los pesos; anuladas no suman', () => {
+  const usdOrder = (usd, change, total, over = {}) => order([{ methodId: 'efectivo_usd', detailId: null, amount: total, usd, change, rate: 1665 }], total, over);
+  const orders = [
+    usdOrder(40, 16600, 50000, { invoiceMode: 'fiscal' }),
+    usdOrder(20, 0, 33300, { invoiceMode: 'internal' }),
+    usdOrder(99, 0, 1, { invoiceMode: 'internal', status: 'anulado', odooOrderId: 7 }),
+  ];
+  const s = computeCashSummary(orders, { openingCash: 0, countedUsdByBox: { fiscal: 39, internal: 20 }, movements: [] });
+  assert.deepEqual(s.usdByBox.fiscal, { expected: 40, counted: 39, difference: -1 });
+  assert.deepEqual(s.usdByBox.internal, { expected: 20, counted: 20, difference: 0 });
+  assert.equal(s.byBox.fiscal.expected, -16600);
+  assert.equal(s.byBox.internal.expected, 0);
+  assert.equal(s.expectedCash, -16600);
+  const sin = computeCashSummary(orders, { openingCash: 0, movements: [] });
+  assert.deepEqual(sin.usdByBox.fiscal, { expected: 40, counted: null, difference: null });
+});

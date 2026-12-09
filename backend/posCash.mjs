@@ -7,7 +7,7 @@ import { cashPointerRef, COLLECTION as ORDERS } from './posOrders.mjs';
 import { isConfirming } from './posLines.mjs';
 import { parseAmount, cleanNotes, voidCashMovement } from './feriaCash.mjs';
 import { round2, collectOf } from './posPricing.mjs';
-import { getSettings } from './posConfig.mjs';
+import { getSettings, USD_METHOD_ID } from './posConfig.mjs';
 
 const SESSIONS = 'pos_cash_sessions';
 export const CASH_METHOD_ID = 'efectivo';
@@ -34,7 +34,7 @@ export function paymentsOf(order) {
   return payments.map((p) => withOperation({ methodId: p.methodId, detailId: p.detailId ?? null, amount: p.amount }, p));
 }
 
-export function computeCashSummary(orders, { openingCash, openingByBox = null, countedCash = null, countedByBox = null, sentByBox = null, movements = [] }) {
+export function computeCashSummary(orders, { openingCash, openingByBox = null, countedCash = null, countedByBox = null, sentByBox = null, countedUsdByBox = null, movements = [] }) {
   const sold = orders.filter((o) => o.status === 'confirmado');
   const byMethod = {};
   const byDetail = {};
@@ -44,7 +44,17 @@ export function computeCashSummary(orders, { openingCash, openingByBox = null, c
   // Efectivo por caja: venta interna → caja sin factura; el resto → con factura.
   const cashByBox = { fiscal: 0, internal: 0 };
   const boxOf = (order) => (order.invoiceMode === 'internal' ? 'internal' : 'fiscal');
+  // Dólares cobrados por caja (sin fondo) y vuelto en pesos de esas ventas.
+  const usdExpected = { fiscal: 0, internal: 0 };
+  let usdChange = 0;
   for (const order of sold) {
+    for (const p of order.payments ?? []) {
+      if (p.methodId !== USD_METHOD_ID) continue;
+      usdExpected[boxOf(order)] = round2(usdExpected[boxOf(order)] + (p.usd ?? 0));
+      // El vuelto de una venta en dólares sale de los pesos de su caja.
+      cashByBox[boxOf(order)] = round2(cashByBox[boxOf(order)] - (p.change ?? 0));
+      usdChange = round2(usdChange + (p.change ?? 0));
+    }
     for (const { methodId, detailId, amount } of paymentsOf(order)) {
       if (methodId === 'saldo') {
         creditsUsed = round2(creditsUsed + amount);
@@ -93,13 +103,17 @@ export function computeCashSummary(orders, { openingCash, openingByBox = null, c
   }));
   const total = round2(Object.values(byMethod).reduce((s, v) => s + v, 0));
   const refundsTotal = round2(Object.values(refundsByMethod).reduce((s, v) => s + v, 0));
-  const expectedCash = round2(openingCash + (byMethod[CASH_METHOD_ID] ?? 0) - (refundsByMethod[CASH_METHOD_ID] ?? 0) - expenses - withdrawals);
+  const expectedCash = round2(openingCash + (byMethod[CASH_METHOD_ID] ?? 0) - (refundsByMethod[CASH_METHOD_ID] ?? 0) - expenses - withdrawals - usdChange);
+  const usdByBox = Object.fromEntries(CASH_BOXES.map((box) => {
+    const counted = countedUsdByBox?.[box] ?? null;
+    return [box, { expected: usdExpected[box], counted, difference: counted == null ? null : round2(counted - usdExpected[box]) }];
+  }));
   return {
     sales: sold.filter((o) => (o.kind ?? 'venta') !== 'devolucion').length,
     returns: sold.filter((o) => o.kind === 'devolucion' || o.kind === 'cambio').length,
     annulled: orders.filter((o) => o.status === 'anulado' && o.odooOrderId).length,
     byMethod, byDetail, total, refundsByMethod, refundsTotal, creditsIssued, creditsUsed,
-    openingCash, expenses, withdrawals, usd, expectedCash, boxes, byBox,
+    openingCash, expenses, withdrawals, usd, usdByBox, expectedCash, boxes, byBox,
     countedCash, difference: countedCash == null ? null : round2(countedCash - expectedCash),
   };
 }
@@ -201,13 +215,16 @@ export async function openCashSession({ localId, openingCash = null, openingByBo
   });
 }
 
-export async function closeCashSession({ localId, countedCash, countedByBox = null, sentByBox = null, notes, user }) {
+export async function closeCashSession({ localId, countedCash, countedByBox = null, sentByBox = null, countedUsdByBox = null, notes, user }) {
   // Cada caja se cuenta por separado y el cajero dice cuánto manda a
   // administración de cada una (no siempre todo); lo que queda es el fondo.
   const countedBoxes = countedByBox ? cleanBoxAmounts(countedByBox, 'Contado') : null;
   const sentBoxes = countedBoxes ? cleanBoxAmounts(sentByBox ?? {}, 'Enviado a administración', countedBoxes) : null;
   const counted = countedBoxes ? sumBoxes(countedBoxes) : parseAmount(countedCash);
   const byBox = countedBoxes ? { countedByBox: countedBoxes, sentByBox: sentBoxes } : {};
+  // Los dólares se cuentan aparte y se mandan todos a administración.
+  const usdBoxes = countedUsdByBox ? cleanBoxAmounts(countedUsdByBox, 'Dólares contados') : null;
+  const usdPart = usdBoxes ? { countedUsdByBox: usdBoxes } : {};
   const db = getDb();
   return db.runTransaction(async (tx) => {
     const id = (await tx.get(cashPointerRef(db, localId))).data()?.openSessionId;
@@ -216,8 +233,8 @@ export async function closeCashSession({ localId, countedCash, countedByBox = nu
     const session = withId(await tx.get(ref));
     const orders = await sessionOrders(id, tx);
     if (orders.some((o) => isConfirming(o))) throw new Error('Hay una venta confirmándose: esperá unos segundos y volvé a cerrar');
-    const summary = computeCashSummary(orders, { openingCash: session.openingCash, openingByBox: session.openingByBox ?? null, countedCash: counted, ...byBox, movements: session.movements });
-    const closed = { status: 'cerrada', closedAt: new Date(), closedBy: user, countedCash: counted, ...byBox, notes: cleanNotes(notes ?? session.notes), summary };
+    const summary = computeCashSummary(orders, { openingCash: session.openingCash, openingByBox: session.openingByBox ?? null, countedCash: counted, ...byBox, ...usdPart, movements: session.movements });
+    const closed = { status: 'cerrada', closedAt: new Date(), closedBy: user, countedCash: counted, ...byBox, ...usdPart, notes: cleanNotes(notes ?? session.notes), summary };
     tx.update(ref, closed);
     tx.set(cashPointerRef(db, localId), { openSessionId: null, updatedAt: new Date() });
     return { ...session, ...closed };
