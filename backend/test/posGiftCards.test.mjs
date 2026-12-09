@@ -29,11 +29,13 @@ test('giftCouponError', () => {
   assert.equal(giftCouponError({ ...ok, start_date: '2026-12-09', end_date: '2026-12-09' }, '2026-12-09'), null);
   assert.equal(giftAmountOf(ok), 250000);
 });
-test('pickGiftProduct por precio con IVA', () => {
-  const ps = [{ id: 7, default_code: 'GFT014AN', lst_price: 206611.57 }, { id: 8, default_code: 'GFT008AR', lst_price: 82644.63 }];
+test('pickGiftProduct por valor de la gift', () => {
+  const ps = [{ id: 7, default_code: 'GFT014AN', lst_price: 250000 }, { id: 8, default_code: 'GFT008AR', lst_price: 100000 }];
   assert.deepEqual(pickGiftProduct(ps, 250000), { productId: 7, sku: 'GFT014AN' });
+  assert.deepEqual(pickGiftProduct(ps, 100000), { productId: 8, sku: 'GFT008AR' });
+  assert.equal(pickGiftProduct(ps, 121000), null);
   assert.equal(pickGiftProduct(ps, 123456), null);
-  assert.equal(pickGiftProduct([{ id: 9, default_code: 'XYZ', lst_price: 206611.57 }], 250000), null);
+  assert.equal(pickGiftProduct([{ id: 9, default_code: 'XYZ', lst_price: 250000 }], 250000), null);
 });
 test('giftTotal suma montos', () => {
   assert.equal(giftTotal([{ amount: 100.5 }, { amount: 200.25 }]), 300.75);
