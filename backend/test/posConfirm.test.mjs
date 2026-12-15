@@ -1153,3 +1153,21 @@ test('odooPaymentOf: la clave, y transferencia:#1 cae en la vieja transferencia:
   assert.equal(odooPaymentOf({ 'transferencia:#1': { paymentId: 3 }, 'transferencia:': { paymentId: 1 } }, 'transferencia:#1').paymentId, 3);
   assert.equal(odooPaymentOf(undefined, 'debito:'), undefined);
 });
+
+test('runPostConfirmSteps: transferencia sin verificar → aviso en los remitos después de la nota de entrega; si falla, aviso y no tira', async () => {
+  const odooOrders = [{ group: 'local', odooOrderId: 9000, odooOrderName: 'S9000' }, { group: 'rolon', odooOrderId: 9001, odooOrderName: 'S9001' }];
+  const pending = { ...baseOrder(), status: 'confirmado', odooOrders, mp: { 'transferencia:#1': { status: 'pendiente' }, 'debito:': { status: 'verificado' } } };
+  const { deps, calls } = fakeDeps({ writePickingNotes: async () => { calls.push(['writePickingNotes']); }, setPickingWarning: async (...args) => { calls.push(['setPickingWarning', ...args]); } });
+  await runPostConfirmSteps(pending, 'Caja', ctx, deps);
+  const names = calls.map((c) => c[0]);
+  assert.deepEqual(named(calls, 'setPickingWarning'), [['setPickingWarning', ['S9000', 'S9001'], true]]);
+  assert.ok(names.lastIndexOf('writePickingNotes') < names.indexOf('setPickingWarning'), 'la nota de entrega pisa la nota: el aviso va después');
+  // Transferencias verificadas (o sin transferencia): no se llama.
+  const ok = fakeDeps({ setPickingWarning: async (...args) => { ok.calls.push(['setPickingWarning', ...args]); } });
+  await runPostConfirmSteps({ ...pending, mp: { 'transferencia:#1': { status: 'verificado' }, 'debito:': { status: 'pendiente' } } }, 'Caja', ctx, ok.deps);
+  assert.deepEqual(named(ok.calls, 'setPickingWarning'), []);
+  // Si Odoo falla, la venta sigue con un aviso.
+  const failing = fakeDeps({ setPickingWarning: async () => { throw new Error('timeout'); } });
+  await runPostConfirmSteps(pending, 'Caja', ctx, failing.deps);
+  assert.match(named(failing.calls, 'setOrderWarning')[0][2], /TRANSFERENCIA PENDIENTE – NO ENTREGAR.*S9000, S9001 \(timeout\)/);
+});

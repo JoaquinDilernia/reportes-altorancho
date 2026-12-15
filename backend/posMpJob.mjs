@@ -1,0 +1,185 @@
+// Tarea programada de Mercado Pago (cada 15 minutos): vuelve a buscar los
+// cobros pendientes de las ventas confirmadas, vence los que pasaron el plazo
+// y saca el aviso "TRANSFERENCIA PENDIENTE – NO ENTREGAR" de los remitos
+// cuando las transferencias de la venta quedan acreditadas. Nunca frena nada:
+// un error de una venta se cuenta y se reintenta en la próxima vuelta.
+import { getDb } from './firestore.mjs';
+import { getLocale, getPaymentMethodsById } from './posConfig.mjs';
+import { setPickingWarning } from './posOdoo.mjs';
+import {
+  checkOrderMp, loadUsedMpIds, defaultMpClient, isTransferKey, hasUnverifiedTransfer,
+  MP_LINKS, MP_UNAVAILABLE, CLOSED_MP_STATUSES,
+} from './posMpService.mjs';
+
+const ORDERS = 'pos_orders';
+const cents = (n) => Math.round(Number(n) * 100);
+const toDate = (v) => (v?.toDate ? v.toDate() : new Date(v));
+// Día calendario de Argentina (UTC-3, sin horario de verano) como 'AAAA-MM-DD'.
+const ART_OFFSET_MS = 3 * 60 * 60_000;
+const artDay = (d) => new Date(new Date(d).getTime() - ART_OFFSET_MS).toISOString().slice(0, 10);
+
+// Vencido: transferencia pasado su plazo; posnet desde el día siguiente a la venta.
+function isExpired(key, entry, order, now) {
+  if (isTransferKey(key)) return Boolean(entry.deadline) && now.getTime() >= new Date(entry.deadline).getTime();
+  const sold = order.confirmedAt ?? order.sentAt ?? order.createdAt;
+  return Boolean(sold) && artDay(now) > artDay(toDate(sold));
+}
+
+// Re-busca los cobros pendientes de una venta. Devuelve los cambios a guardar.
+async function recheckOrder(order, deps, ctx, now, res) {
+  const open = Object.entries(order.mp ?? {}).filter(([, r]) => r?.status === 'pendiente');
+  if (!open.length) return null;
+  res.checked += 1;
+  const found = await checkOrderMp(order, {
+    mp: deps.mp, locale: await ctx.locale(order.localId), methodsById: await ctx.methodsById(), now,
+    usedIds: (ids) => deps.loadUsedMpIds(ids, order.id),
+  });
+  const checkedAt = now.toISOString();
+  const changes = {};
+  let unavailable = false;
+  let verified = 0;
+  let expired = 0;
+  for (const [key, prev] of open) {
+    const r = found[key];
+    // Sin resultado o con otro monto (no debería pasar en una venta confirmada): no se toca.
+    if (!r || (prev.amount != null && cents(r.amount) !== cents(prev.amount))) continue;
+    if (r.error) {
+      unavailable = true;
+      continue;
+    }
+    // Se conserva lo guardado (plazo, monto); cambian estado, pago y candidatos.
+    const { paymentId: _p, candidates: _c, error: _e, ...base } = prev;
+    if (r.status === 'verificado' && await deps.linkPayment(order.id, key, r.paymentId)) {
+      changes[key] = { ...base, status: 'verificado', paymentId: r.paymentId, checkedAt };
+      verified += 1;
+    } else if (r.status === 'dudoso') {
+      changes[key] = { ...base, status: 'dudoso', candidates: r.candidates, checkedAt };
+    } else if (isExpired(key, prev, order, now)) {
+      // Pendiente, o el pago encontrado ya es de otra venta.
+      changes[key] = { ...base, status: 'no_encontrado', checkedAt };
+      expired += 1;
+    } else {
+      changes[key] = { ...base, status: 'pendiente', checkedAt };
+    }
+  }
+  if (unavailable) res.errors.push(`${order.number ?? order.id}: ${MP_UNAVAILABLE}`);
+  return Object.keys(changes).length ? { changes, verified, expired } : null;
+}
+
+// Una vuelta. `deps`: { listOpenOrders, saveOrderMp, mp, loadUsedMpIds,
+// linkPayment, setPickingWarning, getPaymentMethodsById, getLocale, reconcile? }
+// (el paso de conciliar lo agrega Task 7).
+export async function runMpCycle(deps, now = new Date()) {
+  const res = { checked: 0, verified: 0, expired: 0, reconciled: 0, errors: [] };
+  const orders = await deps.listOpenOrders();
+  let methods = null;
+  const locales = new Map();
+  const ctx = {
+    methodsById: async () => (methods ??= await deps.getPaymentMethodsById()),
+    locale: async (id) => {
+      if (!locales.has(id)) locales.set(id, await deps.getLocale(id));
+      return locales.get(id);
+    },
+  };
+  for (const order of orders) {
+    try {
+      // Anulada: sale del cruce (sus pagos ya los soltó la anulación).
+      if (order.status === 'anulado') {
+        await deps.saveOrderMp(order.id, { mpOpen: false });
+        continue;
+      }
+      // Sin confirmar (en error, reintentándose): la confirmación la vuelve a consultar.
+      if (order.status !== 'confirmado') continue;
+      const out = await recheckOrder(order, deps, ctx, now, res);
+      if (!out) continue;
+      const saved = await deps.saveOrderMp(order.id, { mp: out.changes });
+      res.verified += out.verified;
+      res.expired += out.expired;
+      const mp = saved?.mp ?? { ...order.mp, ...out.changes };
+      const transferVerified = Object.entries(out.changes)
+        .some(([key, r]) => isTransferKey(key) && r.status === 'verificado' && mp[key]?.status === 'verificado');
+      if (transferVerified && !hasUnverifiedTransfer(mp)) {
+        const names = (order.odooOrders ?? []).map((o) => o.odooOrderName).filter(Boolean);
+        await deps.setPickingWarning(names, false);
+      }
+    } catch (err) {
+      res.errors.push(`${order.number ?? order.id}: ${err.message}`);
+    }
+  }
+  return res;
+}
+
+// ---- Firestore ----
+
+// Ventas con cobros de Mercado Pago abiertos (índice de un campo: mpOpen).
+export async function listOpenMpOrders(db = getDb()) {
+  const snap = await db.collection(ORDERS).where('mpOpen', '==', true).get();
+  return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+}
+
+// Liga el pago a la venta en una transacción: libre o ya de esta venta → true;
+// de otra venta → false (no se toma).
+export function linkMpPayment(db, orderId, key, paymentId) {
+  const ref = db.collection(MP_LINKS).doc(String(paymentId));
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (snap.exists) return snap.data().orderId === orderId;
+    tx.set(ref, { orderId, key, createdAt: new Date() });
+    return true;
+  });
+}
+
+// Guarda lo que cambió la tarea: `mpOpen` solo (venta anulada) o `mp` con los
+// cobros re-buscados. Solo pisa los cobros que siguen pendientes (lo que
+// resolvió administración mientras tanto queda) y recalcula mpOpen.
+export function saveOrderMpChanges(db, orderId, { mp: changes = null, mpOpen } = {}) {
+  const ref = db.collection(ORDERS).doc(orderId);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) return null;
+    const cur = snap.data();
+    if (!changes) {
+      tx.update(ref, { mpOpen: Boolean(mpOpen), updatedAt: new Date() });
+      return { id: orderId, ...cur, mpOpen: Boolean(mpOpen) };
+    }
+    if (cur.status !== 'confirmado') return { id: orderId, ...cur };
+    const mp = { ...(cur.mp ?? {}) };
+    for (const [key, r] of Object.entries(changes)) if (mp[key]?.status === 'pendiente') mp[key] = r;
+    const open = Object.values(mp).some((r) => !CLOSED_MP_STATUSES.includes(r?.status));
+    tx.update(ref, { mp, mpOpen: open, updatedAt: new Date() });
+    return { id: orderId, ...cur, mp, mpOpen: open };
+  });
+}
+
+export function defaultMpDeps(db = getDb()) {
+  return {
+    mp: defaultMpClient(),
+    listOpenOrders: () => listOpenMpOrders(db),
+    saveOrderMp: (orderId, patch) => saveOrderMpChanges(db, orderId, patch),
+    loadUsedMpIds: (ids, exceptOrderId) => loadUsedMpIds(db, { ids, exceptOrderId }),
+    linkPayment: (orderId, key, paymentId) => linkMpPayment(db, orderId, key, paymentId),
+    setPickingWarning: (names, on) => setPickingWarning(names, on),
+    getPaymentMethodsById,
+    getLocale,
+  };
+}
+
+// Para el cron: no arranca una vuelta si la anterior sigue corriendo (devuelve null).
+let running = false;
+export async function runScheduledMpCycle(makeDeps = defaultMpDeps, now = new Date()) {
+  if (running) {
+    console.warn('[mp] la vuelta anterior sigue corriendo: se saltea esta');
+    return null;
+  }
+  running = true;
+  try {
+    const res = await runMpCycle(makeDeps(), now);
+    if (res.checked || res.errors.length) {
+      console.log(`[mp] ${res.checked} ventas consultadas, ${res.verified} verificados, ${res.expired} vencidos, ${res.reconciled} conciliados`
+        + (res.errors.length ? `; errores: ${res.errors.join(' · ')}` : ''));
+    }
+    return res;
+  } finally {
+    running = false;
+  }
+}

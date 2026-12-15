@@ -19,6 +19,12 @@ export const PENDING_TRANSFER_ERROR = 'La transferencia todavía no está acredi
 export const PENDING_TRANSFER_DELIVERY_ERROR = 'Con la transferencia sin acreditar no se puede entregar en el acto: elegí retiro otro día o envío';
 // Estados en los que el cobro ya no necesita nada más.
 export const CLOSED_MP_STATUSES = ['conciliado', 'resuelto'];
+// Transferencia que ya no frena la entrega (acreditada o resuelta por administración).
+const CLEARED_TRANSFER_STATUSES = ['verificado', ...CLOSED_MP_STATUSES];
+export const isTransferKey = (key) => key.startsWith(`${TRANSFER_METHOD_ID}:`);
+// ¿Alguna transferencia de order.mp sin acreditar (pendiente, dudosa o no encontrada)?
+export const hasUnverifiedTransfer = (mp) => Object.entries(mp ?? {})
+  .some(([key, r]) => isTransferKey(key) && !CLEARED_TRANSFER_STATUSES.includes(r?.status));
 
 const MIN = 60_000;
 const MAX_LOOKBACK_DAYS = 7;

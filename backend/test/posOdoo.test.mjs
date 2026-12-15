@@ -512,3 +512,40 @@ test('registerInvoicePayment: devuelve el id del pago encontrado por memo', asyn
   const none = { write: odoo.write, read: async () => [] };
   assert.equal(await registerInvoicePayment(400, { journalId: 35, amount: 600, date: '2026-12-15', memo: 'X' }, none), null);
 });
+
+// ---- Aviso de transferencia pendiente en los remitos ----
+import { setPickingWarning, PICKING_WARNING } from '../posOdoo.mjs';
+
+test('setPickingWarning: agrega la línea una sola vez y la saca dejando el resto de la nota', async () => {
+  assert.equal(PICKING_WARNING, 'TRANSFERENCIA PENDIENTE – NO ENTREGAR');
+  const notes = new Map([[1, '<p>Retira en Local Belgrano · Vendedor: Ana</p>'], [2, false]]);
+  const { odoo, calls } = fakeOdoo((model, method, args) => {
+    if (model === 'stock.picking' && method === 'search_read') {
+      assert.deepEqual(args[0], [['origin', 'in', ['S9000', 'S9001']], ['state', 'not in', ['done', 'cancel']]]);
+      return [...notes].map(([id, note]) => ({ id, note }));
+    }
+    return [];
+  });
+  const write = odoo.write;
+  odoo.write = async (model, method, args, kwargs) => {
+    if (model === 'stock.picking' && method === 'write') for (const id of args[0]) notes.set(id, args[1].note);
+    return write(model, method, args, kwargs);
+  };
+  await setPickingWarning(['S9000', 'S9001'], true, odoo);
+  assert.equal(notes.get(1), `<p>${PICKING_WARNING}</p><p>Retira en Local Belgrano · Vendedor: Ana</p>`);
+  assert.equal(notes.get(2), `<p>${PICKING_WARNING}</p>`);
+  const writes = () => calls.filter((c) => c[0] === 'write').length;
+  const before = writes();
+  await setPickingWarning(['S9000', 'S9001'], true, odoo);
+  assert.equal(writes(), before, 'ya está: no escribe de nuevo');
+  // Odoo puede devolver la raya escapada.
+  notes.set(2, '<p>TRANSFERENCIA PENDIENTE &ndash; NO ENTREGAR</p><p>Envío a domicilio</p>');
+  await setPickingWarning(['S9000', 'S9001'], false, odoo);
+  assert.equal(notes.get(1), '<p>Retira en Local Belgrano · Vendedor: Ana</p>');
+  assert.equal(notes.get(2), '<p>Envío a domicilio</p>');
+  const after = writes();
+  await setPickingWarning(['S9000', 'S9001'], false, odoo);
+  assert.equal(writes(), after, 'sin la línea: no escribe');
+  await setPickingWarning([], true, odoo);
+  assert.equal(calls.filter((c) => c[0] === 'read').length, 4, 'sin pedidos no consulta Odoo');
+});
