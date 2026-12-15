@@ -13,6 +13,7 @@ import { matchPosnet, matchTransfer, businessDeadline, MATCH_WINDOW } from './po
 export const MP_JOURNAL_ID = 35;
 // Pago de Mercado Pago ligado a un cobro del POS: doc id = id del pago, { orderId, key }.
 export const MP_LINKS = 'pos_mp_links';
+const ORDERS = 'pos_orders';
 export const MP_UNAVAILABLE = 'No pudimos consultar Mercado Pago';
 export const PENDING_TRANSFER_ERROR = 'La transferencia todavía no está acreditada en Mercado Pago';
 export const PENDING_TRANSFER_DELIVERY_ERROR = 'Con la transferencia sin acreditar no se puede entregar en el acto: elegí retiro otro día o envío';
@@ -86,7 +87,8 @@ export async function checkOrderMp(order, { mp, locale, methodsById, usedIds = n
   const confirmedAt = order.confirmedAt ? toDate(order.confirmedAt) : at;
   // Plazo de la transferencia: 3 días hábiles desde la venta.
   const deadline = businessDeadline(confirmedAt).toISOString();
-  const base = (e) => ({ checkedAt, ...(e.transfer ? { deadline } : {}) });
+  // `amount`: el monto consultado; al confirmar se compara con el que se cobra.
+  const base = (e) => ({ amount: e.amount, checkedAt, ...(e.transfer ? { deadline } : {}) });
   try {
     if (!mp) throw new Error('Falta MP_ACCESS_TOKEN');
     const pool = await fetchPool(entries, { mp, soldAt, confirmedAt, now: at });
@@ -125,7 +127,13 @@ export function planMpConfirm(order, entries, results, { owners, acceptPendingTr
   const checkedAt = new Date(now).toISOString();
   const mp = {};
   for (const e of entries) {
-    let r = results?.[e.key] ?? { status: 'pendiente', checkedAt, error: MP_UNAVAILABLE };
+    // Sin resultado, o consultado con otro monto (el pago cambió o se recalculó
+    // entre la consulta y la transacción): no se usa, queda pendiente.
+    const found = results?.[e.key];
+    let r = found && cents(found.amount) === cents(e.amount) ? found : {
+      status: 'pendiente', amount: e.amount, checkedAt, error: MP_UNAVAILABLE,
+      ...(e.transfer ? { deadline: found?.deadline ?? businessDeadline(now).toISOString() } : {}),
+    };
     const owner = r.paymentId ? owners.get(r.paymentId) : undefined;
     if (owner && owner !== order.id) {
       const { paymentId: _taken, ...rest } = r;
@@ -147,6 +155,22 @@ export function planMpConfirm(order, entries, results, { owners, acceptPendingTr
     mpOpen: Object.values(mp).some((r) => !CLOSED_MP_STATUSES.includes(r.status)),
     mpPendingAccepted: unverifiedTransfer && acceptPendingTransfer,
   };
+}
+
+// Venta anulada: suelta los pagos de Mercado Pago ligados a ella (quedan
+// libres para otra venta) y la saca del cruce (mpOpen false). Nunca tira.
+export async function releaseMpLinks(order, db) {
+  try {
+    const store = db ?? getDb();
+    const snap = await store.collection(MP_LINKS).where('orderId', '==', order.id).get();
+    const ids = snap.docs.map((d) => d.id);
+    await Promise.all(ids.map((id) => store.collection(MP_LINKS).doc(id).delete()));
+    await store.collection(ORDERS).doc(order.id).update({ mpOpen: false, updatedAt: new Date() });
+    return { released: ids };
+  } catch (err) {
+    console.warn(`[mp] no se pudieron soltar los pagos de Mercado Pago de ${order.id}: ${err.message}`);
+    return { released: [], error: err.message };
+  }
 }
 
 // Ids que la transacción tiene que leer de pos_mp_links.

@@ -126,7 +126,7 @@ test('loadUsedMpIds: ids ligados a otras órdenes (todos o solo los pedidos)', a
 
 const lines = (delivery) => [{ lineId: 'L1', delivery, status: 'activo' }];
 const transferEntries = [{ key: 'transferencia:#1', transfer: true, amount: 10000, operationNumber: null }];
-const pending = { 'transferencia:#1': { status: 'pendiente', checkedAt: now.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
+const pending = { 'transferencia:#1': { status: 'pendiente', amount: 10000, checkedAt: now.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
 
 test('planMpConfirm: transferencia pendiente sin aceptar, o con entrega en el acto, no confirma', () => {
   assert.throws(() => planMpConfirm({ id: 'o1', lines: lines('envio') }, transferEntries, pending, { owners: new Map(), now }),
@@ -136,7 +136,7 @@ test('planMpConfirm: transferencia pendiente sin aceptar, o con entrega en el ac
 });
 
 test('planMpConfirm: pago ya ligado a otra orden → pendiente; ligar y soltar los propios', () => {
-  const verified = { 'transferencia:#1': { status: 'verificado', paymentId: '900', checkedAt: now.toISOString(), deadline: 'x' } };
+  const verified = { 'transferencia:#1': { status: 'verificado', paymentId: '900', amount: 10000, checkedAt: now.toISOString(), deadline: 'x' } };
   const taken = planMpConfirm({ id: 'o1', lines: lines('envio') }, transferEntries, verified, {
     owners: new Map([['900', 'o2']]), acceptPendingTransfer: true, now,
   });
@@ -158,7 +158,7 @@ test('planMpConfirm: pago ya ligado a otra orden → pendiente; ligar y soltar l
 test('planMpConfirm: sin resultado para un cobro → pendiente sin consultar; posnet sin verificar no frena', () => {
   const entries = [{ key: 'debito:', transfer: false, amount: 10000, operationNumber: null }];
   const plan = planMpConfirm({ id: 'o1', lines: lines('ahora') }, entries, undefined, { owners: new Map(), now });
-  assert.deepEqual(plan.mp['debito:'], { status: 'pendiente', checkedAt: now.toISOString(), error: MP_UNAVAILABLE });
+  assert.deepEqual(plan.mp['debito:'], { status: 'pendiente', amount: 10000, checkedAt: now.toISOString(), error: MP_UNAVAILABLE });
   assert.equal(plan.mpOpen, true);
 });
 
@@ -188,4 +188,53 @@ test('checkOrderMp: busca desde 2 h antes de mandar a caja, y nunca más de 7 d�
   const old = fakeMp([]);
   await checkOrderMp(order([{ methodId: 'transferencia', amount: null }], { createdAt: new Date('2026-11-01T10:00:00-03:00') }), { mp: old, locale, methodsById, now });
   assert.equal(old.calls[0].from.toISOString(), new Date('2026-12-08T15:00:00-03:00').toISOString());
+});
+
+test('checkOrderMp: cada resultado lleva el monto consultado', async () => {
+  const r = await checkOrderMp(order([{ methodId: 'transferencia', amount: null }]), { mp: fakeMp([]), locale, methodsById, now });
+  assert.equal(r['transferencia:#1'].amount, 10000);
+  const failed = await checkOrderMp(order([{ methodId: 'debito', amount: null }]), { mp: null, locale, methodsById, now });
+  assert.equal(failed['debito:'].amount, 10000);
+});
+
+test('planMpConfirm: resultado consultado con otro monto → no se usa (pendiente, sin ligar) y la regla de entrega aplica', () => {
+  const stale = { 'transferencia:#1': { status: 'verificado', paymentId: '900', amount: 9000, checkedAt: 'x', deadline: '2026-12-18T18:00:00.000Z' } };
+  assert.throws(() => planMpConfirm({ id: 'o1', lines: lines('ahora') }, transferEntries, stale, { owners: new Map(), acceptPendingTransfer: true, now }),
+    { message: PENDING_TRANSFER_DELIVERY_ERROR });
+  const plan = planMpConfirm({ id: 'o1', lines: lines('envio') }, transferEntries, stale, { owners: new Map(), acceptPendingTransfer: true, now });
+  assert.deepEqual(plan.mp['transferencia:#1'], {
+    status: 'pendiente', amount: 10000, checkedAt: now.toISOString(), error: MP_UNAVAILABLE, deadline: '2026-12-18T18:00:00.000Z',
+  });
+  assert.deepEqual(plan.link, []);
+  // Sin monto (resultado viejo) tampoco se usa.
+  const noAmount = { 'transferencia:#1': { status: 'verificado', paymentId: '900', checkedAt: 'x' } };
+  assert.equal(planMpConfirm({ id: 'o1', lines: lines('envio') }, transferEntries, noAmount, { owners: new Map(), acceptPendingTransfer: true, now }).mp['transferencia:#1'].status, 'pendiente');
+});
+
+// ---- Venta anulada: suelta sus pagos de Mercado Pago ----
+import { releaseMpLinks } from '../posMpService.mjs';
+import { annulOrderReleasingGifts } from '../posGiftCardsService.mjs';
+
+test('releaseMpLinks: borra solo los links de la orden y pone mpOpen false; si falla, no tira', async () => {
+  const db = createFakeFirestore();
+  await db.collection('pos_orders').doc('o1').set({ status: 'anulado', mpOpen: true });
+  await db.collection('pos_mp_links').doc('900').set({ orderId: 'o1', key: 'transferencia:#1' });
+  await db.collection('pos_mp_links').doc('901').set({ orderId: 'o1', key: 'debito:' });
+  await db.collection('pos_mp_links').doc('902').set({ orderId: 'o2', key: 'debito:' });
+  const r = await releaseMpLinks({ id: 'o1' }, db);
+  assert.deepEqual(r.released.sort(), ['900', '901']);
+  assert.deepEqual([...await loadUsedMpIds(db)], ['902']);
+  assert.equal((await db.collection('pos_orders').doc('o1').get()).data().mpOpen, false);
+  const broken = { collection: () => { throw new Error('Firestore caído'); } };
+  assert.deepEqual(await releaseMpLinks({ id: 'o1' }, broken), { released: [], error: 'Firestore caído' });
+});
+
+test('annulOrderReleasingGifts: al anular una venta con cobros de Mercado Pago suelta sus pagos; sin mp no toca nada', async () => {
+  const released = [];
+  const deps = { releaseMpLinks: async (o) => { released.push(o.id); return { released: ['900'] }; } };
+  const res = await annulOrderReleasingGifts('o1', 'Ana', 'motivo', { ...deps, markOrderAnnulled: async () => ({ id: 'o1', status: 'anulado', mp: { 'transferencia:#1': { status: 'pendiente' } }, mpOpen: true }) });
+  assert.deepEqual(released, ['o1']);
+  assert.equal(res.mpOpen, false);
+  await annulOrderReleasingGifts('o2', 'Ana', '', { ...deps, markOrderAnnulled: async () => ({ id: 'o2', status: 'anulado' }) });
+  assert.deepEqual(released, ['o1']);
 });

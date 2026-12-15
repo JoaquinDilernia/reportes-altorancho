@@ -508,7 +508,8 @@ import { DEFAULT_PAYMENT_METHODS, withMethodDefaults, withSettingsDefaults } fro
 
 const mpMethods = new Map(DEFAULT_PAYMENT_METHODS.map((m) => [m.id, withMethodDefaults(m)]));
 const mpNow = new Date('2026-12-15T15:00:00-03:00');
-const transferPending = { 'transferencia:#1': { status: 'pendiente', checkedAt: mpNow.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
+// 10.000 con 20 % de transferencia: se cobran 8.000.
+const transferPending = { 'transferencia:#1': { status: 'pendiente', amount: 8000, checkedAt: mpNow.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
 
 async function claimSetup(delivery = 'retira_local') {
   const db = createFakeFirestore();
@@ -557,7 +558,7 @@ test('claimOrderForConfirm: con acceptPendingTransfer y sin entrega en el acto â
 });
 
 test('claimOrderForConfirm: transferencia verificada liga el pago; si ya es de otra orden queda pendiente', async () => {
-  const verified = { 'transferencia:#1': { status: 'verificado', paymentId: '900', checkedAt: mpNow.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
+  const verified = { 'transferencia:#1': { status: 'verificado', paymentId: '900', amount: 8000, checkedAt: mpNow.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
   const a = await claimSetup('ahora');
   const { order } = await claimOrderForConfirm('o1', user, { mp: verified }, a.deps);
   assert.equal(order.mp['transferencia:#1'].status, 'verificado');
