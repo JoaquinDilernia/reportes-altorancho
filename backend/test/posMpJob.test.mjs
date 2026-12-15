@@ -17,7 +17,7 @@ const transferOrder = (extra = {}) => ({
   mpOpen: true, mpPendingAccepted: true, ...extra,
 });
 const posnetOrder = (extra = {}) => ({
-  ...transferOrder(), id: 'o2', number: 'BL-0002',
+  ...transferOrder(), id: 'o2', number: 'BL-0002', mpPendingAccepted: false,
   payments: [{ methodId: 'debito', detailId: '', amount: 10000 }],
   mp: { 'debito:': { status: 'pendiente', amount: 10000, checkedAt: '2026-12-15T17:30:00.000Z' } }, ...extra,
 });
@@ -50,7 +50,7 @@ function fakeDeps(orders, { mp = fakeMp([]), owners = new Map() } = {}) {
     saveOrderMp: async (orderId, patch) => {
       calls.push(['saveOrderMp', orderId, patch]);
       const cur = saved.get(orderId);
-      const next = { ...cur, ...(patch.mp ? { mp: { ...cur.mp, ...patch.mp } } : {}), ...('mpOpen' in patch ? { mpOpen: patch.mpOpen } : {}) };
+      const next = { ...cur, ...(patch.mp ? { mp: { ...cur.mp, ...patch.mp } } : {}), ...('mpOpen' in patch ? { mpOpen: patch.mpOpen } : {}), ...('pickingWarningCleared' in patch ? { pickingWarningCleared: patch.pickingWarningCleared } : {}) };
       saved.set(orderId, next);
       return next;
     },
@@ -73,6 +73,24 @@ test('runMpCycle: pendiente que aparece → verificado, liga el pago y saca la n
   assert.equal(entry.deadline, deadline, 'conserva el plazo original');
   assert.equal(entry.checkedAt, now.toISOString());
   assert.deepEqual(named(calls, 'setPickingWarning'), [['setPickingWarning', ['S9000', 'S9001'], false]]);
+  assert.equal(saved.get('o1').pickingWarningCleared, true);
+});
+
+test('runMpCycle: si Odoo falla al sacar la nota, lo cuenta y la vuelve a sacar en la próxima vuelta', async () => {
+  const { deps, calls, saved } = fakeDeps([transferOrder()], { mp: fakeMp([mpPay('900')]) });
+  deps.setPickingWarning = async () => { throw new Error('Odoo no responde'); };
+  const res = await runMpCycle(deps, new Date('2026-12-15T16:00:00-03:00'));
+  assert.equal(res.verified, 1);
+  assert.deepEqual(res.errors, ['BL-0001: Odoo no responde']);
+  assert.equal(saved.get('o1').mp['transferencia:#1'].status, 'verificado');
+  assert.equal(saved.get('o1').pickingWarningCleared, undefined);
+  // Próxima vuelta: ya verificada, sin consultar Mercado Pago, saca la nota.
+  const next = fakeDeps([saved.get('o1')], { mp: { searchPayments: async () => { throw new Error('no debería consultar'); }, getPayment: async () => null } });
+  const r2 = await runMpCycle(next.deps, new Date('2026-12-15T16:15:00-03:00'));
+  assert.deepEqual(r2, { checked: 0, verified: 0, expired: 0, reconciled: 0, errors: [] });
+  assert.deepEqual(named(next.calls, 'setPickingWarning'), [['setPickingWarning', ['S9000', 'S9001'], false]]);
+  assert.equal(next.saved.get('o1').pickingWarningCleared, true);
+  assert.equal(named(calls, 'linkPayment').length, 1);
 });
 
 test('runMpCycle: el pago ya ligado a otra venta no se toma (queda pendiente y la nota queda)', async () => {
@@ -144,7 +162,7 @@ test('runMpCycle: posnet sin verificar el día siguiente → no_encontrado', asy
 test('runMpCycle: verificado, dudoso, conciliado o venta sin confirmar no se consultan', async () => {
   const mp = { searchPayments: async () => { throw new Error('no debería consultar'); }, getPayment: async () => null };
   const { deps, calls } = fakeDeps([
-    transferOrder({ mp: { 'transferencia:#1': { status: 'verificado', paymentId: '900', amount: 10000 } } }),
+    transferOrder({ pickingWarningCleared: true, mp: { 'transferencia:#1': { status: 'verificado', paymentId: '900', amount: 10000 } } }),
     transferOrder({ id: 'o4', mp: { 'transferencia:#1': { status: 'dudoso', candidates: ['901'], amount: 10000 } } }),
     transferOrder({ id: 'o5', status: 'error' }),
   ], { mp });
@@ -210,6 +228,9 @@ test('saveOrderMpChanges: solo pisa cobros que siguen pendientes y recalcula mpO
   await db.collection('pos_orders').doc('o2').set({ status: 'confirmado', mpOpen: true, mp: { 'debito:': { status: 'pendiente' } } });
   await db.collection('pos_orders').doc('o3').set({ status: 'anulado', mpOpen: true, mp: { 'debito:': { status: 'pendiente' } } });
   await saveOrderMpChanges(db, 'o3', { mpOpen: false });
+  await saveOrderMpChanges(db, 'o2', { pickingWarningCleared: true });
+  assert.equal((await db.collection('pos_orders').doc('o2').get()).data().pickingWarningCleared, true);
+  assert.equal((await db.collection('pos_orders').doc('o2').get()).data().mpOpen, true);
   const o3 = (await db.collection('pos_orders').doc('o3').get()).data();
   assert.equal(o3.mpOpen, false);
   assert.equal(o3.mp['debito:'].status, 'pendiente');

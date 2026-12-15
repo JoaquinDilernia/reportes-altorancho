@@ -91,16 +91,20 @@ export async function runMpCycle(deps, now = new Date()) {
       // Sin confirmar (en error, reintentándose): la confirmación la vuelve a consultar.
       if (order.status !== 'confirmado') continue;
       const out = await recheckOrder(order, deps, ctx, now, res);
-      if (!out) continue;
-      const saved = await deps.saveOrderMp(order.id, { mp: out.changes });
-      res.verified += out.verified;
-      res.expired += out.expired;
-      const mp = saved?.mp ?? { ...order.mp, ...out.changes };
-      const transferVerified = Object.entries(out.changes)
-        .some(([key, r]) => isTransferKey(key) && r.status === 'verificado' && mp[key]?.status === 'verificado');
-      if (transferVerified && !hasUnverifiedTransfer(mp)) {
+      let mp = order.mp;
+      if (out) {
+        const saved = await deps.saveOrderMp(order.id, { mp: out.changes });
+        res.verified += out.verified;
+        res.expired += out.expired;
+        mp = saved?.mp ?? { ...order.mp, ...out.changes };
+      }
+      // Confirmada con la transferencia sin acreditar (lleva el aviso en los
+      // remitos): con todas acreditadas se saca y se anota; si Odoo falla, se
+      // reintenta en la próxima vuelta.
+      if (order.mpPendingAccepted && !order.pickingWarningCleared && !hasUnverifiedTransfer(mp)) {
         const names = (order.odooOrders ?? []).map((o) => o.odooOrderName).filter(Boolean);
         await deps.setPickingWarning(names, false);
+        await deps.saveOrderMp(order.id, { pickingWarningCleared: true });
       }
     } catch (err) {
       res.errors.push(`${order.number ?? order.id}: ${err.message}`);
@@ -129,18 +133,22 @@ export function linkMpPayment(db, orderId, key, paymentId) {
   });
 }
 
-// Guarda lo que cambió la tarea: `mpOpen` solo (venta anulada) o `mp` con los
-// cobros re-buscados. Solo pisa los cobros que siguen pendientes (lo que
-// resolvió administración mientras tanto queda) y recalcula mpOpen.
-export function saveOrderMpChanges(db, orderId, { mp: changes = null, mpOpen } = {}) {
+// Guarda lo que cambió la tarea: `mpOpen` (venta anulada), `pickingWarningCleared`
+// (se sacó el aviso de los remitos) o `mp` con los cobros re-buscados. De `mp`
+// solo pisa los cobros que siguen pendientes (lo que resolvió administración
+// mientras tanto queda) y recalcula mpOpen.
+export function saveOrderMpChanges(db, orderId, { mp: changes = null, ...flags } = {}) {
   const ref = db.collection(ORDERS).doc(orderId);
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists) return null;
     const cur = snap.data();
     if (!changes) {
-      tx.update(ref, { mpOpen: Boolean(mpOpen), updatedAt: new Date() });
-      return { id: orderId, ...cur, mpOpen: Boolean(mpOpen) };
+      const patch = {};
+      if ('mpOpen' in flags) patch.mpOpen = Boolean(flags.mpOpen);
+      if ('pickingWarningCleared' in flags) patch.pickingWarningCleared = Boolean(flags.pickingWarningCleared);
+      tx.update(ref, { ...patch, updatedAt: new Date() });
+      return { id: orderId, ...cur, ...patch };
     }
     if (cur.status !== 'confirmado') return { id: orderId, ...cur };
     const mp = { ...(cur.mp ?? {}) };
