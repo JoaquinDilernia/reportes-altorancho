@@ -67,14 +67,16 @@ export function matchTransfer({ amount, customerDoc, operationNumber, soldAt }, 
   return { status: 'pendiente' };
 }
 
-// Suma días hábiles (lunes a viernes) conservando la hora.
+// Suma días hábiles (lunes a viernes, calendario de Argentina UTC-3 sin horario de verano)
+// conservando la hora; independiente de la zona horaria del proceso.
+const ART_OFFSET_MS = 3 * 60 * 60_000;
 export function businessDeadline(from, days = 3) {
-  const d = new Date(from);
+  const d = new Date(new Date(from).getTime() - ART_OFFSET_MS);
   let left = days;
   while (left > 0) {
-    d.setDate(d.getDate() + 1);
-    const wd = d.getDay();
+    d.setUTCDate(d.getUTCDate() + 1);
+    const wd = d.getUTCDay();
     if (wd !== 0 && wd !== 6) left -= 1;
   }
-  return d;
+  return new Date(d.getTime() + ART_OFFSET_MS);
 }

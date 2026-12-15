@@ -62,9 +62,10 @@ test('matchTransfer: monto distinto en $0,01 no es candidato', () => {
   assert.deepEqual(matchTransfer(transfer, [tp({ id: 't1', amount: 999.99, payerDoc: '20123456786' })], new Set()), { status: 'pendiente' });
 });
 
-test('businessDeadline: viernes 18:00 + 3 → miércoles 18:00; sábado + 3 → miércoles', () => {
-  const fri = businessDeadline(new Date(2026, 11, 18, 18, 0));
-  assert.deepEqual([fri.getDay(), fri.getDate(), fri.getHours()], [3, 23, 18]);
-  const sat = businessDeadline(new Date(2026, 11, 19, 10, 0));
-  assert.deepEqual([sat.getDay(), sat.getDate(), sat.getHours()], [3, 23, 10]);
+test('businessDeadline: viernes 18:00 + 3 → miércoles 18:00; sábado + 3 → miércoles; domingo + 3 → miércoles (hora de Argentina, sin depender de TZ)', () => {
+  const iso = (s) => businessDeadline(new Date(s)).toISOString();
+  assert.equal(iso('2026-12-18T21:00:00Z'), '2026-12-23T21:00:00.000Z'); // vie 18:00 ART -> mié 18:00 ART
+  assert.equal(iso('2026-12-19T00:30:00Z'), '2026-12-24T00:30:00.000Z'); // vie 21:30 ART -> mié 21:30 ART
+  assert.equal(iso('2026-12-19T13:00:00Z'), '2026-12-23T13:00:00.000Z'); // sáb 10:00 ART -> mié 10:00 ART
+  assert.equal(iso('2026-12-21T01:00:00Z'), '2026-12-24T01:00:00.000Z'); // dom 22:00 ART -> mié 22:00 ART
 });
