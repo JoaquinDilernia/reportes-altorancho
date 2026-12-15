@@ -326,7 +326,15 @@ router.patch('/orders/:id', ...cajas, handle(async (req) => {
 
 router.post('/orders/:id/confirm', ...cajas, handle(async (req) => {
   const order = await orderFor(req);
-  return claimAndConfirmPos(req.params.id, actingUser(req, order.localId));
+  return claimAndConfirmPos(req.params.id, actingUser(req, order.localId), undefined, {
+    acceptPendingTransfer: req.body?.acceptPendingTransfer === true,
+  });
+}));
+
+// "Buscar en Mercado Pago": consulta los cobros de Mercado Pago del borrador y lo guarda en `order.mp`.
+router.post('/orders/:id/mp-check', ...cajas, handle(async (req) => {
+  await orderFor(req);
+  return orders.checkDraftMp(req.params.id);
 }));
 
 router.post('/orders/:id/invoice', ...cajas, handle(async (req) => {

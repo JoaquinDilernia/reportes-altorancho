@@ -500,3 +500,80 @@ test('validatePayments: transferencia sin n° de operación → válida (operati
   assert.equal(withMethodDefaults({ id: 'transferencia', operation: null }).operation, null);
   assert.equal(withMethodDefaults({ id: 'efectivo' }).operation, undefined);
 });
+
+// ---- Cobros de Mercado Pago al confirmar (transferencia pendiente) ----
+import { claimOrderForConfirm } from '../posOrders.mjs';
+import { createFakeFirestore } from './helpers/fakeFirestore.mjs';
+import { DEFAULT_PAYMENT_METHODS, withMethodDefaults, withSettingsDefaults } from '../posConfig.mjs';
+
+const mpMethods = new Map(DEFAULT_PAYMENT_METHODS.map((m) => [m.id, withMethodDefaults(m)]));
+const mpNow = new Date('2026-12-15T15:00:00-03:00');
+const transferPending = { 'transferencia:#1': { status: 'pendiente', checkedAt: mpNow.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
+
+async function claimSetup(delivery = 'retira_local') {
+  const db = createFakeFirestore();
+  await db.collection('pos_counters').doc('cash_BL').set({ openSessionId: 'S1' });
+  await db.collection('pos_orders').doc('o1').set({
+    localId: 'BL', status: 'pendiente', number: 'BL-0001', createdAt: new Date('2026-12-15T14:30:00-03:00'), wantsInvoice: true,
+    customer: { ...customer, docNumber: '30123456' }, discountChoice: null, shipping: null,
+    lines: [{ lineId: 'L1', productId: 1, sku: 'A1', name: 'Mesa', qty: 1, basePrice: 10000, origin: 'stock', delivery, status: 'activo' }],
+    payments: [{ methodId: 'transferencia', detailId: null, amount: null }],
+  });
+  const locales = DEFAULT_LOCALES;
+  const deps = {
+    db, getPaymentMethodsById: async () => mpMethods, listActivePromotions: async () => [],
+    getLocale: async (id) => locales.find((l) => l.id === id), getSettings: async () => withSettingsDefaults({}), getLocales: async () => locales,
+  };
+  const stored = async () => (await db.collection('pos_orders').doc('o1').get()).data();
+  return { db, deps, stored };
+}
+const user = { id: 'u1', name: 'Caja BL', role: 'caja', localId: 'BL' };
+
+test('claimOrderForConfirm: transferencia no verificada sin acceptPendingTransfer → error "La transferencia todavía no está acreditada en Mercado Pago"', async () => {
+  const { deps, stored } = await claimSetup();
+  await assert.rejects(claimOrderForConfirm('o1', user, { mp: transferPending }, deps), { message: 'La transferencia todavía no está acreditada en Mercado Pago' });
+  assert.equal((await stored()).confirmingSince, undefined, 'no reclamó el pedido');
+  // Sin resultado de Mercado Pago (no se pudo consultar) es lo mismo.
+  await assert.rejects(claimOrderForConfirm('o1', user, {}, deps), { message: 'La transferencia todavía no está acreditada en Mercado Pago' });
+});
+
+test('claimOrderForConfirm: transferencia pendiente con una línea "Se lo lleva ahora" → error "Con la transferencia sin acreditar no se puede entregar en el acto: elegí retiro otro día o envío"', async () => {
+  const { deps } = await claimSetup('ahora');
+  await assert.rejects(claimOrderForConfirm('o1', user, { mp: transferPending, acceptPendingTransfer: true }, deps), {
+    message: 'Con la transferencia sin acreditar no se puede entregar en el acto: elegí retiro otro día o envío',
+  });
+});
+
+test('claimOrderForConfirm: con acceptPendingTransfer y sin entrega en el acto → confirma con order.mpOpen = true', async () => {
+  const { deps, stored } = await claimSetup();
+  const { order } = await claimOrderForConfirm('o1', user, { mp: transferPending, acceptPendingTransfer: true }, deps);
+  assert.equal(order.mpOpen, true);
+  assert.equal(order.mp['transferencia:#1'].status, 'pendiente');
+  const saved = await stored();
+  assert.equal(saved.mpOpen, true);
+  assert.equal(saved.mpPendingAccepted, true);
+  assert.equal(saved.mp['transferencia:#1'].deadline, '2026-12-18T18:00:00.000Z');
+  assert.ok(saved.confirmingSince);
+});
+
+test('claimOrderForConfirm: transferencia verificada liga el pago; si ya es de otra orden queda pendiente', async () => {
+  const verified = { 'transferencia:#1': { status: 'verificado', paymentId: '900', checkedAt: mpNow.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
+  const a = await claimSetup('ahora');
+  const { order } = await claimOrderForConfirm('o1', user, { mp: verified }, a.deps);
+  assert.equal(order.mp['transferencia:#1'].status, 'verificado');
+  assert.equal(order.mpOpen, true, 'falta conciliar');
+  assert.deepEqual((await a.db.collection('pos_mp_links').doc('900').get()).data(), { orderId: 'o1', key: 'transferencia:#1', createdAt: (await a.db.collection('pos_mp_links').doc('900').get()).data().createdAt });
+
+  const b = await claimSetup('ahora');
+  await b.db.collection('pos_mp_links').doc('900').set({ orderId: 'o2', key: 'transferencia:#1' });
+  await assert.rejects(claimOrderForConfirm('o1', user, { mp: verified, acceptPendingTransfer: true }, b.deps), /no se puede entregar en el acto/);
+  assert.equal((await b.db.collection('pos_mp_links').doc('900').get()).data().orderId, 'o2');
+});
+
+test('claimOrderForConfirm: venta sin cobros de Mercado Pago no lleva mp', async () => {
+  const { db, deps } = await claimSetup('ahora');
+  await db.collection('pos_orders').doc('o1').update({ payments: [{ methodId: 'efectivo', detailId: null, amount: null }] });
+  const { order } = await claimOrderForConfirm('o1', user, {}, deps);
+  assert.equal(order.mp, undefined);
+  assert.equal(order.mpOpen, undefined);
+});

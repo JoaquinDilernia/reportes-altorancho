@@ -1128,3 +1128,28 @@ test('payInvoiceStep: venta anterior con el cobro guardado como transferencia: â
   assert.deepEqual(await payInvoiceStep({ ...order }, 400, payCtx(), { ...deps, readInvoiceResidual: async () => 500 }), []);
   assert.equal(calls.length, 0);
 });
+
+// ---- Mercado Pago al confirmar ----
+import { odooPaymentOf } from '../posConfirm.mjs';
+
+test('claimAndConfirmPos: consulta Mercado Pago antes del reclamo y le pasa el resultado y la aceptaciÃ³n', async () => {
+  const order = confirmedForClaim({ postConfirmPending: false });
+  const seen = [];
+  const mp = { 'transferencia:#1': { status: 'pendiente' } };
+  const { deps } = fakeDeps({
+    checkMpForOrder: async (id) => { seen.push(['check', id]); return { results: mp }; },
+    claimOrderForConfirm: async (id, user, opts) => { seen.push(['claim', id, opts]); return { order, alreadyConfirmed: true }; },
+    loadCtx: async () => ctx,
+  });
+  await claimAndConfirmPos('o1', { name: 'Caja', localId: 'LL' }, deps, { acceptPendingTransfer: true });
+  assert.deepEqual(seen, [['check', 'o1'], ['claim', 'o1', { mp, acceptPendingTransfer: true }]]);
+});
+
+test('odooPaymentOf: la clave, y transferencia:#1 cae en la vieja transferencia:', () => {
+  const done = { 'transferencia:': { paymentId: 1 }, 'debito:': { paymentId: 2 } };
+  assert.equal(odooPaymentOf(done, 'transferencia:#1').paymentId, 1);
+  assert.equal(odooPaymentOf(done, 'transferencia:#2'), undefined);
+  assert.equal(odooPaymentOf(done, 'debito:').paymentId, 2);
+  assert.equal(odooPaymentOf({ 'transferencia:#1': { paymentId: 3 }, 'transferencia:': { paymentId: 1 } }, 'transferencia:#1').paymentId, 3);
+  assert.equal(odooPaymentOf(undefined, 'debito:'), undefined);
+});

@@ -319,3 +319,14 @@ test('usdJournals: diarios de dólares por defecto, validados y elegidos según 
   assert.ok(validateSettings({ ...s, usdJournals: { internal: 0, fiscal: 71 } }).some((e) => /dólares/.test(e)));
   assert.ok(validateSettings({ ...s, usdJournals: { internal: 45, fiscal: 'x' } }).some((e) => /dólares/.test(e)));
 });
+
+test('locales: store_id de Mercado Pago por defecto (también en los guardados sin el campo) y validado', async () => {
+  const { DEFAULT_LOCALES: locs, withLocaleDefaults: withDefaults, validateLocale: validate } = await import('../posConfig.mjs');
+  assert.deepEqual(locs.map((l) => [l.id, l.mpStoreId]), [['LL', '47430197'], ['BL', '72892788'], ['AL', '83180306']]);
+  const { mpStoreId: _omit, ...stored } = locs[1];
+  assert.equal(withDefaults(stored).mpStoreId, '72892788');
+  assert.equal(withDefaults({ ...stored, mpStoreId: '123' }).mpStoreId, '123');
+  assert.deepEqual(validate({ ...locs[0], mpStoreId: '47430197' }), []);
+  assert.deepEqual(validate({ ...locs[0], mpStoreId: null }), []);
+  assert.ok(validate({ ...locs[0], mpStoreId: 'abc' }).includes('Local de Mercado Pago (store_id) inválido'));
+});

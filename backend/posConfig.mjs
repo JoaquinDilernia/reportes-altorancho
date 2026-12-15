@@ -13,11 +13,12 @@ const CACHE_MS = 30 * 1000;
 // con defaultReturnDestinations si el local no tiene los suyos.
 // Diario de venta interna (sin factura) de cada local, verificado el
 // 2026-11-17: Ventas Internas San Isidro (VINSI) 85, Belgrano (VINBE) 86,
-// Alcorta (VINAL) 87.
+// Alcorta (VINAL) 87. `mpStoreId`: store_id de Mercado Pago del posnet de
+// cada local (docs/cobros/README.md), para cruzar sus cobros.
 export const DEFAULT_LOCALES = [
-  { id: 'LL', name: 'Las Lomas', warehouseId: 1, stockLocationId: 8, exhibicionLocationId: 324, teamId: 6, invoiceJournalId: 32, internalInvoiceJournalId: 85, cashJournalId: 54, internalCashJournalId: 33, address: '', active: true, returnPickingTypeId: 6, internalPickingTypeId: 5 },
-  { id: 'BL', name: 'Belgrano', warehouseId: 40, stockLocationId: 372, exhibicionLocationId: 379, teamId: 18, invoiceJournalId: 65, internalInvoiceJournalId: 86, cashJournalId: 67, internalCashJournalId: 66, address: '', active: true, returnPickingTypeId: 308, internalPickingTypeId: 307 },
-  { id: 'AL', name: 'Alcorta', warehouseId: 41, stockLocationId: 397, exhibicionLocationId: 415, teamId: 25, invoiceJournalId: 78, internalInvoiceJournalId: 87, cashJournalId: 79, internalCashJournalId: 80, address: '', active: true, returnPickingTypeId: 352, internalPickingTypeId: 351 },
+  { id: 'LL', name: 'Las Lomas', warehouseId: 1, stockLocationId: 8, exhibicionLocationId: 324, teamId: 6, invoiceJournalId: 32, internalInvoiceJournalId: 85, cashJournalId: 54, internalCashJournalId: 33, address: '', active: true, returnPickingTypeId: 6, internalPickingTypeId: 5, mpStoreId: '47430197' },
+  { id: 'BL', name: 'Belgrano', warehouseId: 40, stockLocationId: 372, exhibicionLocationId: 379, teamId: 18, invoiceJournalId: 65, internalInvoiceJournalId: 86, cashJournalId: 67, internalCashJournalId: 66, address: '', active: true, returnPickingTypeId: 308, internalPickingTypeId: 307, mpStoreId: '72892788' },
+  { id: 'AL', name: 'Alcorta', warehouseId: 41, stockLocationId: 397, exhibicionLocationId: 415, teamId: 25, invoiceJournalId: 78, internalInvoiceJournalId: 87, cashJournalId: 79, internalCashJournalId: 80, address: '', active: true, returnPickingTypeId: 352, internalPickingTypeId: 351, mpStoreId: '83180306' },
 ];
 
 export const DEFAULT_SETTINGS = {
@@ -167,6 +168,7 @@ export function validateLocale(input) {
   if (input.internalCashJournalId != null && !isId(input.internalCashJournalId)) errors.push('Caja interna inválida');
   if (input.returnPickingTypeId != null && !isId(input.returnPickingTypeId)) errors.push('Tipo de remito de devolución inválido');
   if (input.internalPickingTypeId != null && !isId(input.internalPickingTypeId)) errors.push('Tipo de transferencia interna inválido');
+  if (input.mpStoreId != null && input.mpStoreId !== '' && !/^\d{1,20}$/.test(String(input.mpStoreId))) errors.push('Local de Mercado Pago (store_id) inválido');
   errors.push(...validateDestinations(input.returnDestinations));
   return errors;
 }
@@ -321,6 +323,7 @@ export function withLocaleDefaults(locale) {
     internalPickingTypeId: locale.internalPickingTypeId ?? base.internalPickingTypeId ?? null,
     cashJournalId: locale.cashJournalId ?? base.cashJournalId ?? null,
     internalCashJournalId: locale.internalCashJournalId ?? base.internalCashJournalId ?? null,
+    mpStoreId: locale.mpStoreId ?? base.mpStoreId ?? null,
   };
 }
 

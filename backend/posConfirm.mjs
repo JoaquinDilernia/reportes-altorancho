@@ -122,7 +122,7 @@ function defaultDeps() {
     readOdooUsdRate: (date) => odoo.readOdooUsdRate(date), writeOdooUsdRate: (date, rate) => odoo.writeOdooUsdRate(date, rate),
     registerChangePayment: (vals) => odoo.registerChangePayment(vals), findAccountIdsByCode: (codes) => odoo.findAccountIdsByCode(codes),
     saveOdooPayments: orders.saveOdooPayments, saveOdooRefund: orders.saveOdooRefund,
-    claimOrderForConfirm: orders.claimOrderForConfirm, markOrderError: orders.markOrderError, loadCtx,
+    claimOrderForConfirm: orders.claimOrderForConfirm, checkMpForOrder: (id) => orders.checkMpForOrder(id), markOrderError: orders.markOrderError, loadCtx,
     deactivateGiftCards: (order) => deactivateGiftCards(order), markGiftCardsUsed: (order) => markGiftCardsUsed(order),
     receiveGiftStock: (odooOrderId, productIds) => receiveGiftStock(odooOrderId, productIds),
   };
@@ -608,7 +608,11 @@ async function payUsdStep(order, invoiceId, p, state, ctx, deps, warnings) {
 // Ventas anteriores a las varias transferencias guardaron el cobro como
 // `transferencia:`: es el de `transferencia:#1` (no se repite).
 const LEGACY_TRANSFER_KEY = `${TRANSFER_METHOD_ID}:`;
-const isPaid = (done, key) => !!done[key] || (key === `${TRANSFER_METHOD_ID}:#1` && !!done[LEGACY_TRANSFER_KEY]);
+// Cobro de Odoo de una clave de `odooPayments`, con ese alias. Lo usan también
+// la verificación y la conciliación de Mercado Pago.
+export const odooPaymentOf = (done, key) => done?.[key]
+  ?? (key === `${TRANSFER_METHOD_ID}:#1` ? done?.[LEGACY_TRANSFER_KEY] : undefined);
+const isPaid = (done, key) => !!odooPaymentOf(done, key);
 
 export async function payInvoiceStep(order, invoiceId, ctx, deps) {
   const warnings = [];
@@ -717,10 +721,14 @@ async function loadCtx(localId) {
   return { locale, locales, settings, methodsById };
 }
 
-export async function claimAndConfirmPos(orderId, user, deps = defaultDeps()) {
+// `acceptPendingTransfer`: la caja confirma igual con una transferencia que
+// todavía no aparece en Mercado Pago (queda pendiente de acreditación).
+export async function claimAndConfirmPos(orderId, user, deps = defaultDeps(), { acceptPendingTransfer = false } = {}) {
   let claim;
   try {
-    claim = await deps.claimOrderForConfirm(orderId, user);
+    // Mercado Pago se consulta antes de la transacción del reclamo (que solo valida y liga).
+    const mp = deps.checkMpForOrder ? (await deps.checkMpForOrder(orderId)).results : undefined;
+    claim = await deps.claimOrderForConfirm(orderId, user, { mp, acceptPendingTransfer });
   } catch (err) {
     err.stage = 'claim';
     throw err;
