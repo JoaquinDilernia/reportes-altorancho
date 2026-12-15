@@ -38,6 +38,7 @@ import { seedSuperadminIfNeeded } from './posAuth.mjs';
 import { seedPosConfigIfNeeded } from './posConfig.mjs';
 import { dailyFxJob } from './posFx.mjs';
 import { runScheduledMpCycle, defaultMpDeps } from './posMpJob.mjs';
+import { mpVerifyEnabled, mpReconcileEnabled } from './posMpService.mjs';
 import { startPosAutoRetry } from './posConfirm.mjs';
 import { backgroundJobsEnabled, assertSafeDevEnv } from './runtimeFlags.mjs';
 import { syncProducts } from './sync/products.mjs';
@@ -629,8 +630,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && reportesJobs) {
     // Mercado Pago: re-busca los cobros pendientes, vence los que pasaron el plazo y saca el
     // aviso de los remitos. Cada 15 min; si la vuelta anterior sigue corriendo, se saltea.
     // Conciliar en Odoo solo con MP_RECONCILE=1 (apagado hasta la prueba técnica, Task 6).
-    if (process.env.MP_ACCESS_TOKEN) {
-      const mpDeps = () => defaultMpDeps(undefined, { reconcile: process.env.MP_RECONCILE === '1' });
+    // MP_VERIFY=0 apaga toda la verificación con Mercado Pago (y esta tarea).
+    if (process.env.MP_ACCESS_TOKEN && mpVerifyEnabled()) {
+      const mpDeps = () => defaultMpDeps(undefined, { reconcile: mpReconcileEnabled() });
       cron.schedule('*/15 * * * *', () => runScheduledMpCycle(mpDeps).catch((err) => console.error('[mp]', err.message)), { timezone: 'America/Argentina/Buenos_Aires' });
     }
     startPosAutoRetry();

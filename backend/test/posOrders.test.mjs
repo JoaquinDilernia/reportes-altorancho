@@ -529,6 +529,14 @@ async function claimSetup(delivery = 'retira_local') {
   return { db, deps, stored };
 }
 const user = { id: 'u1', name: 'Caja BL', role: 'caja', localId: 'BL' };
+// Variables de entorno solo durante el test (null: sin definir).
+function envFor(t, vars) {
+  for (const [k, v] of Object.entries(vars)) {
+    const prev = process.env[k];
+    if (v === null) delete process.env[k]; else process.env[k] = v;
+    t.after(() => { if (prev === undefined) delete process.env[k]; else process.env[k] = prev; });
+  }
+}
 
 test('claimOrderForConfirm: transferencia no verificada sin acceptPendingTransfer → error "La transferencia todavía no está acreditada en Mercado Pago"', async () => {
   const { deps, stored } = await claimSetup();
@@ -557,7 +565,8 @@ test('claimOrderForConfirm: con acceptPendingTransfer y sin entrega en el acto �
   assert.ok(saved.confirmingSince);
 });
 
-test('claimOrderForConfirm: transferencia verificada liga el pago; si ya es de otra orden queda pendiente', async () => {
+test('claimOrderForConfirm: transferencia verificada liga el pago; si ya es de otra orden queda pendiente', async (t) => {
+  envFor(t, { MP_RECONCILE: '1' });
   const verified = { 'transferencia:#1': { status: 'verificado', paymentId: '900', amount: 8000, checkedAt: mpNow.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
   const a = await claimSetup('ahora');
   const { order } = await claimOrderForConfirm('o1', user, { mp: verified }, a.deps);
@@ -577,4 +586,75 @@ test('claimOrderForConfirm: venta sin cobros de Mercado Pago no lleva mp', async
   const { order } = await claimOrderForConfirm('o1', user, {}, deps);
   assert.equal(order.mp, undefined);
   assert.equal(order.mpOpen, undefined);
+});
+
+// ---- Interruptor MP_VERIFY y pagos ligados al cambiar el cobro ----
+import { checkDraftMp, updateDraft } from '../posOrders.mjs';
+
+test('claimOrderForConfirm: sin conciliación prendida una transferencia verificada no deja la venta en el cruce', async (t) => {
+  envFor(t, { MP_RECONCILE: null });
+  const verified = { 'transferencia:#1': { status: 'verificado', paymentId: '900', amount: 8000, checkedAt: mpNow.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
+  const { deps, stored } = await claimSetup('ahora');
+  const { order } = await claimOrderForConfirm('o1', user, { mp: verified }, deps);
+  assert.equal(order.mp['transferencia:#1'].status, 'verificado');
+  assert.equal(order.mpOpen, false);
+  assert.equal((await stored()).mpOpen, false);
+});
+
+test('claimOrderForConfirm: con MP_VERIFY=0 no frena la transferencia ni escribe order.mp / mpOpen / links', async (t) => {
+  envFor(t, { MP_VERIFY: '0' });
+  const { db, deps, stored } = await claimSetup('ahora');
+  const { order } = await claimOrderForConfirm('o1', user, { mp: transferPending }, deps);
+  assert.ok(order.confirmingSince, 'confirma con "Se lo lleva ahora" y la transferencia sin verificar');
+  const saved = await stored();
+  assert.equal(saved.mp, undefined);
+  assert.equal(saved.mpOpen, undefined);
+  assert.equal(saved.mpPendingAccepted, undefined);
+  assert.deepEqual((await db.collection('pos_mp_links').get()).docs, []);
+});
+
+test('checkDraftMp: con MP_VERIFY=0 → error "La verificación con Mercado Pago está apagada" sin consultar', async (t) => {
+  envFor(t, { MP_VERIFY: '0' });
+  const mp = { searchPayments: async () => { throw new Error('no debería consultar'); }, getPayment: async () => null };
+  await assert.rejects(checkDraftMp('o1', { db: createFakeFirestore(), mp }), { message: 'La verificación con Mercado Pago está apagada' });
+});
+
+test('updateDraft: al cambiar el pago suelta los pagos de Mercado Pago ligados a la venta y limpia mp, mpOpen y mpPendingAccepted', async () => {
+  const { db, stored } = await claimSetup();
+  await db.collection('pos_orders').doc('o1').update({
+    status: 'error', mp: { 'transferencia:#1': { status: 'verificado', paymentId: '900' } }, mpOpen: true, mpPendingAccepted: true,
+  });
+  await db.collection('pos_mp_links').doc('900').set({ orderId: 'o1', key: 'transferencia:#1' });
+  await db.collection('pos_mp_links').doc('901').set({ orderId: 'o2', key: 'debito:' });
+  const deps = { db, getPaymentMethodsById: async () => mpMethods };
+  // Sin tocar el pago (solo notas) no suelta nada.
+  await updateDraft('o1', user, { notes: 'x' }, deps);
+  assert.equal((await db.collection('pos_mp_links').doc('900').get()).exists, true);
+  const res = await updateDraft('o1', user, { payments: [{ methodId: 'efectivo', detailId: null, amount: null }] }, deps);
+  assert.equal(res.mp, null);
+  const saved = await stored();
+  assert.equal(saved.mp, null);
+  assert.equal(saved.mpOpen, false);
+  assert.equal(saved.mpPendingAccepted, false);
+  assert.equal((await db.collection('pos_mp_links').doc('900').get()).exists, false, 'el pago queda libre para otra venta');
+  assert.equal((await db.collection('pos_mp_links').doc('901').get()).data().orderId, 'o2', 'los de otras ventas no se tocan');
+});
+
+test('updateDraft: si no se pueden soltar los pagos ligados, guarda igual y no tira', async () => {
+  const { db, stored } = await claimSetup();
+  const broken = {
+    ...db,
+    collection: (name) => (name === 'pos_mp_links'
+      ? { where: () => ({ get: async () => { throw new Error('Firestore caído'); } }), doc: () => ({}) }
+      : db.collection(name)),
+    runTransaction: db.runTransaction,
+  };
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    await updateDraft('o1', user, { payments: [{ methodId: 'efectivo', detailId: null, amount: null }] }, { db: broken, getPaymentMethodsById: async () => mpMethods });
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal((await stored()).payments[0].methodId, 'efectivo');
 });

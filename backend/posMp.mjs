@@ -25,12 +25,19 @@ function kindOf(raw) {
   return 'other';
 }
 
+// Fecha ISO, o null si falta o no es válida (el cruce no usa esos pagos).
+function isoOrNull(v) {
+  if (v == null || v === '') return null;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 export function normalizeMpPayment(raw) {
   return {
     id: String(raw.id),
-    amount: Number(raw.transaction_amount),
+    amount: raw.transaction_amount == null ? null : Number(raw.transaction_amount),
     status: raw.status,
-    createdAt: new Date(raw.date_created).toISOString(),
+    createdAt: isoOrNull(raw.date_created),
     kind: kindOf(raw),
     storeId: raw.store_id == null ? null : String(raw.store_id),
     payerDoc: payerDocOf(raw),
@@ -41,32 +48,36 @@ const apiError = (res) => Object.assign(new Error(`Mercado Pago respondió ${res
 
 export function createMpClient({ token = process.env.MP_ACCESS_TOKEN, fetchImpl = fetch } = {}) {
   if (!token) throw new Error('Falta MP_ACCESS_TOKEN');
-  const get = (url) => fetchImpl(url, {
+  // `signal` (opcional): corta el pedido cuando se termina el tiempo de quien consulta.
+  const get = (url, signal) => fetchImpl(url, {
     headers: { Authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal: signal ? AbortSignal.any([AbortSignal.timeout(TIMEOUT_MS), signal]) : AbortSignal.timeout(TIMEOUT_MS),
   });
 
   return {
-    async getPayment(id) {
-      const res = await get(`${API}/v1/payments/${encodeURIComponent(id)}`);
+    async getPayment(id, { signal } = {}) {
+      signal?.throwIfAborted();
+      const res = await get(`${API}/v1/payments/${encodeURIComponent(id)}`, signal);
       if (res.status === 404) return null;
       if (!res.ok) throw apiError(res);
       return normalizeMpPayment(await res.json());
     },
 
-    async searchPayments({ from, to }) {
-      const out = [];
+    // Sin repetidos: un pago que se corre de página entre dos pedidos aparece una sola vez.
+    async searchPayments({ from, to, signal }) {
+      const out = new Map();
       for (let offset = 0; ; offset += PAGE) {
+        signal?.throwIfAborted();
         const qs = new URLSearchParams({
           sort: 'date_created', criteria: 'desc', range: 'date_created',
           begin_date: from.toISOString(), end_date: to.toISOString(),
           limit: String(PAGE), offset: String(offset),
         });
-        const res = await get(`${API}/v1/payments/search?${qs}`);
+        const res = await get(`${API}/v1/payments/search?${qs}`, signal);
         if (!res.ok) throw apiError(res);
         const { results = [] } = await res.json();
-        out.push(...results.map(normalizeMpPayment));
-        if (results.length < PAGE) return out;
+        for (const p of results.map(normalizeMpPayment)) if (!out.has(p.id)) out.set(p.id, p);
+        if (results.length < PAGE) return [...out.values()];
       }
     },
   };

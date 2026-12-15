@@ -21,7 +21,7 @@ import { paymentsOf, addSessionMovementOnce } from './posCash.mjs';
 import { todayArg } from './posReturnsOdoo.mjs';
 import { deactivateGiftCards, markGiftCardsUsed, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
 import { receiveGiftStock } from './posGiftStock.mjs';
-import { hasUnverifiedTransfer, markPickingWarningOn } from './posMpService.mjs';
+import { hasUnverifiedTransfer, markPickingWarningOn, mpVerifyEnabled } from './posMpService.mjs';
 
 const RETRY_EVERY_MS = 3 * 60 * 1000;
 
@@ -336,7 +336,7 @@ export async function runPostConfirmSteps(order, user, ctx, deps = defaultDeps()
   // 3c. Transferencia sin acreditar: aviso a logística en los remitos (después
   // de la nota de entrega, que la reescribe). La tarea de Mercado Pago lo saca:
   // primero se anota en la venta (pickingWarningOn) para que lo saque seguro.
-  if (deps.setPickingWarning && hasUnverifiedTransfer(order.mp)) {
+  if (deps.setPickingWarning && mpVerifyEnabled() && hasUnverifiedTransfer(order.mp)) {
     const names = odooOrders.map((o) => o.odooOrderName).filter(Boolean);
     try {
       if (deps.markPickingWarningOn) await deps.markPickingWarningOn(order.id);
@@ -742,7 +742,7 @@ export async function claimAndConfirmPos(orderId, user, deps = defaultDeps(), { 
   let claim;
   try {
     // Mercado Pago se consulta antes de la transacción del reclamo (que solo valida y liga).
-    const mp = deps.checkMpForOrder ? (await deps.checkMpForOrder(orderId)).results : undefined;
+    const mp = deps.checkMpForOrder && mpVerifyEnabled() ? (await deps.checkMpForOrder(orderId)).results : undefined;
     claim = await deps.claimOrderForConfirm(orderId, user, { mp, acceptPendingTransfer });
   } catch (err) {
     err.stage = 'claim';

@@ -16,12 +16,13 @@ export function docMatches(customerDoc, payerDoc) {
   return long.slice(2, 10) === short.padStart(8, '0');
 }
 
-// Aprobado, con fecha y monto válidos, y no usado por otro cobro.
+// Aprobado, con fecha y monto (positivo) válidos, y no usado por otro cobro.
 function usable(p, usedIds) {
   if (!p || p.status !== 'approved' || usedIds.has(p.id)) return null;
+  if (p.createdAt == null || p.amount == null) return null;
   const t = new Date(p.createdAt).getTime();
   const c = cents(p.amount);
-  if (!Number.isFinite(t) || !Number.isFinite(c)) return null;
+  if (!Number.isFinite(t) || !Number.isFinite(c) || c <= 0) return null;
   return { p, t, c };
 }
 

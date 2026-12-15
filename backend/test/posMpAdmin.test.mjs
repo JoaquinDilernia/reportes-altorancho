@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus, MP_NOT_CONNECTED } from '../posMpAdmin.mjs';
+import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus, listPendingTransfers, MP_NOT_CONNECTED } from '../posMpAdmin.mjs';
 import { DEFAULT_PAYMENT_METHODS, DEFAULT_LOCALES, withMethodDefaults } from '../posConfig.mjs';
 import { createFakeFirestore } from './helpers/fakeFirestore.mjs';
 
@@ -47,7 +47,7 @@ test('assignMpPayment: pago aprobado con el monto → verificado y ligado; ya li
   assert.equal(entry.candidates, undefined, 'sin candidatos');
   assert.equal(entry.deadline, '2026-12-18T17:30:00.000Z', 'conserva el plazo');
   assert.deepEqual(await readLink(db, '900').then(({ orderId, key }) => ({ orderId, key })), { orderId: 'o1', key: 'transferencia:#1' });
-  assert.equal((await readOrder(db, 'o1')).mpOpen, true, 'verificado sigue en el cruce hasta conciliar');
+  assert.equal((await readOrder(db, 'o1')).mpOpen, false, 'sin conciliación prendida (MP_RECONCILE) el verificado sale del cruce');
   assert.equal(res.mp['transferencia:#1'].status, 'verificado');
 
   const db2 = await seed({ o1: order('0001'), o2: order('0002') }, { 901: { orderId: 'o2', key: 'transferencia:#1' } });
@@ -145,10 +145,55 @@ test('assignMpPayment: cobro devuelto → el pago nuevo queda ligado y el anteri
   const db = await seed({ o1: order('0001', { mp: { 'debito:': { status: 'devuelto', paymentId: '700', amount: 5000 } } }) }, {
     700: { orderId: 'o1', key: 'debito:' },
   });
-  const mp = fakeMp([mpPay('701', { amount: 5000, kind: 'posnet' })]);
-  await assignMpPayment('o1', { key: 'debito:', paymentId: '701' }, admin, { db, mp });
+  const mp = fakeMp([mpPay('701', { amount: 5000, kind: 'posnet', storeId: '72892788' })]);
+  await assignMpPayment('o1', { key: 'debito:', paymentId: '701' }, admin, { db, mp, getLocale });
   assert.equal((await readOrder(db, 'o1')).mp['debito:'].paymentId, '701');
   assert.equal(await readLink(db, '700'), undefined);
   assert.equal((await readLink(db, '701')).orderId, 'o1');
-  await assert.rejects(assignMpPayment('o1', { key: 'debito:', paymentId: '701' }, admin, { db, mp }), /ya está verificado/);
+  await assert.rejects(assignMpPayment('o1', { key: 'debito:', paymentId: '701' }, admin, { db, mp, getLocale }), /ya está verificado/);
+});
+
+test('assignMpPayment: el pago tiene que ser del tipo del cobro y, si es posnet, del local de la venta', async () => {
+  const devuelto = (key) => order('0001', { mp: { [key]: { status: 'dudoso', candidates: [], amount: 5000 } } });
+  const mp = fakeMp([
+    mpPay('800', { amount: 5000, kind: 'other' }),
+    mpPay('801', { amount: 5000, kind: 'transfer' }),
+    mpPay('802', { amount: 5000, kind: 'posnet', storeId: '47430197' }), // Las Lomas
+    mpPay('803', { amount: 5000, kind: 'posnet', storeId: '72892788' }), // Belgrano
+  ]);
+  const db = await seed({ o1: devuelto('debito:'), o2: devuelto('transferencia:#1') });
+  const assign = (orderId, key, paymentId) => assignMpPayment(orderId, { key, paymentId }, admin, { db, mp, getLocale });
+  await assert.rejects(assign('o1', 'debito:', '800'), { message: 'Ese pago no es del tipo del cobro' });
+  await assert.rejects(assign('o1', 'debito:', '801'), { message: 'Ese pago no es del tipo del cobro' });
+  await assert.rejects(assign('o1', 'debito:', '802'), { message: 'Ese pago es de otro local' });
+  await assert.rejects(assign('o2', 'transferencia:#1', '800'), { message: 'Ese pago no es del tipo del cobro' });
+  await assert.rejects(assign('o2', 'transferencia:#1', '803'), { message: 'Ese pago no es del tipo del cobro' });
+  assert.equal(await readLink(db, '802'), undefined, 'no liga nada');
+  assert.equal((await assign('o1', 'debito:', '803')).mp['debito:'].status, 'verificado');
+  assert.equal((await assign('o2', 'transferencia:#1', '801')).mp['transferencia:#1'].status, 'verificado');
+});
+
+test('listPendingTransfers: transferencias del local sin acreditar (pendiente, dudosa, no encontrada) de ventas confirmadas', async () => {
+  const t = (status, extra = {}) => ({ status, amount: 10000, deadline: '2026-12-18T17:30:00.000Z', ...extra });
+  const db = await seed({
+    o1: order('0001', { mp: { 'transferencia:#1': t('pendiente', { deadline: '2026-12-19T17:30:00.000Z' }), 'debito:': { status: 'pendiente', amount: 1 } } }),
+    o2: order('0002', { mp: { 'transferencia:#1': t('dudoso'), 'transferencia:#2': t('no_encontrado', { amount: 500 }) } }),
+    o3: order('0003', { mp: { 'transferencia:#1': t('verificado') } }),
+    o4: order('0004', { localId: 'LL', mp: { 'transferencia:#1': t('pendiente') } }),
+    o5: order('0005', { status: 'pendiente', mp: { 'transferencia:#1': t('pendiente') } }),
+    o6: order('0006', { mpOpen: false, mp: { 'transferencia:#1': t('pendiente') } }),
+    o7: order('0007', { mp: { 'transferencia:#1': t('resuelto') } }),
+  });
+  const rows = await listPendingTransfers('BL', { db, methodsById });
+  assert.deepEqual(rows.map((r) => [r.number, r.key, r.status]), [
+    ['BL-0002', 'transferencia:#1', 'dudoso'],
+    ['BL-0002', 'transferencia:#2', 'no_encontrado'],
+    ['BL-0001', 'transferencia:#1', 'pendiente'],
+  ]);
+  assert.deepEqual(rows[2], {
+    orderId: 'o1', number: 'BL-0001', customer: { name: 'Ana Pérez', phone: '1155550000' },
+    key: 'transferencia:#1', label: 'Transferencia', amount: 10000, deadline: '2026-12-19T17:30:00.000Z', status: 'pendiente',
+  });
+  assert.equal(rows[1].label, 'Transferencia 2');
+  await assert.rejects(listPendingTransfers('', { db, methodsById }), { message: 'Elegí el local' });
 });

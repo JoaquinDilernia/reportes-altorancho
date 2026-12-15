@@ -69,3 +69,12 @@ test('businessDeadline: viernes 18:00 + 3 → miércoles 18:00; sábado + 3 → 
   assert.equal(iso('2026-12-19T13:00:00Z'), '2026-12-23T13:00:00.000Z'); // sáb 10:00 ART -> mié 10:00 ART
   assert.equal(iso('2026-12-21T01:00:00Z'), '2026-12-24T01:00:00.000Z'); // dom 22:00 ART -> mié 22:00 ART
 });
+
+test('matchPosnet / matchTransfer: pagos sin fecha o con monto nulo, cero o negativo no son candidatos', () => {
+  const bad = [pay({ id: 'a', createdAt: null }), pay({ id: 'b', amount: null }), pay({ id: 'c', amount: 0 }), pay({ id: 'd', amount: -1000 })];
+  assert.deepEqual(matchPosnet({ ...posnet, operationNumber: 'a' }, bad, new Set()), { status: 'pendiente' });
+  assert.deepEqual(matchPosnet({ ...posnet, amount: 0 }, bad, new Set()), { status: 'pendiente' });
+  const badT = bad.map((p) => ({ ...p, kind: 'transfer', storeId: null, payerDoc: '20123456786' }));
+  assert.deepEqual(matchTransfer(transfer, badT, new Set()), { status: 'pendiente' });
+  assert.deepEqual(matchTransfer({ ...transfer, amount: 0 }, badT, new Set()), { status: 'pendiente' });
+});

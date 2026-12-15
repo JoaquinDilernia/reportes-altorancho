@@ -206,8 +206,9 @@ export async function writePickingNotes(odooOrderId, note, odoo = defaultOdoo) {
 
 // Aviso a logística mientras una transferencia de la venta no está acreditada.
 export const PICKING_WARNING = 'TRANSFERENCIA PENDIENTE – NO ENTREGAR';
-// La línea del aviso en la nota (HTML en Odoo 16), con la raya tal cual o escapada.
-const WARNING_LINE = /<p>\s*TRANSFERENCIA PENDIENTE (?:–|&ndash;|&#8211;) NO ENTREGAR\s*<\/p>/g;
+// La línea del aviso en la nota (HTML en Odoo 16, el párrafo puede traer atributos
+// como style), con la raya tal cual o escapada.
+const WARNING_LINE = /<p(?:\s[^>]*)?>\s*TRANSFERENCIA PENDIENTE (?:–|&ndash;|&#8211;) NO ENTREGAR\s*<\/p>/g;
 const noteText = (note) => (typeof note === 'string' ? note : '');
 
 // Agrega (on) o saca el aviso al principio de la nota de los remitos abiertos

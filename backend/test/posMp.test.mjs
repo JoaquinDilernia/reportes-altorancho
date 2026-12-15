@@ -117,3 +117,34 @@ test('searchPayments: error de la API tira con el status', async () => {
   const c = createMpClient({ token: 't', fetchImpl: async () => jsonRes(401, {}) });
   await assert.rejects(() => c.searchPayments({ from: new Date(), to: new Date() }), (e) => e.status === 401);
 });
+
+test('normalizeMpPayment: sin date_created o con una fecha inválida → createdAt null (no tira); sin monto → amount null', () => {
+  assert.equal(normalizeMpPayment({ ...webRaw, date_created: undefined }).createdAt, null);
+  assert.equal(normalizeMpPayment({ ...webRaw, date_created: null }).createdAt, null);
+  assert.equal(normalizeMpPayment({ ...webRaw, date_created: 'no es fecha' }).createdAt, null);
+  assert.equal(normalizeMpPayment({ ...webRaw, transaction_amount: undefined }).amount, null);
+});
+
+test('searchPayments: un pago repetido entre páginas aparece una sola vez', async () => {
+  let n = 0;
+  const fetchImpl = async () => {
+    n += 1;
+    const ids = n === 1 ? Array.from({ length: 50 }, (_, i) => i + 1) : [50, 51];
+    return jsonRes(200, { results: ids.map((id) => ({ ...webRaw, id })) });
+  };
+  const out = await createMpClient({ token: 't', fetchImpl }).searchPayments({ from: new Date(), to: new Date() });
+  assert.equal(out.length, 51);
+  assert.equal(new Set(out.map((p) => p.id)).size, 51);
+});
+
+test('searchPayments / getPayment: con signal abortado cortan el pedido', async () => {
+  const fetchImpl = (url, { signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  const c = createMpClient({ token: 't', fetchImpl });
+  const ctrl = new AbortController();
+  const p = c.searchPayments({ from: new Date(), to: new Date(), signal: ctrl.signal });
+  ctrl.abort(new Error('Tiempo agotado'));
+  await assert.rejects(p, { message: 'Tiempo agotado' });
+  await assert.rejects(c.getPayment('1', { signal: ctrl.signal }), { message: 'Tiempo agotado' });
+});

@@ -238,3 +238,86 @@ test('annulOrderReleasingGifts: al anular una venta con cobros de Mercado Pago s
   await annulOrderReleasingGifts('o2', 'Ana', '', { ...deps, markOrderAnnulled: async () => ({ id: 'o2', status: 'anulado' }) });
   assert.deepEqual(released, ['o1']);
 });
+
+// ---- Cruce acotado y tiempo de consulta ----
+import { computeMpOpen } from '../posMpService.mjs';
+import { createMpClient } from '../posMp.mjs';
+import { checkMpForOrder } from '../posOrders.mjs';
+
+function envFor(t, vars) {
+  for (const [k, v] of Object.entries(vars)) {
+    const prev = process.env[k];
+    if (v === null) delete process.env[k]; else process.env[k] = v;
+    t.after(() => { if (prev === undefined) delete process.env[k]; else process.env[k] = prev; });
+  }
+}
+
+test('computeMpOpen: verificado abierto solo con MP_RECONCILE=1 y menos de 30 días (checkedAt o confirmedAt); el resto como antes', (t) => {
+  const at = new Date('2026-12-15T12:00:00.000Z');
+  const day = 24 * 60 * 60_000;
+  const v = (checkedAt) => ({ mp: { 'debito:': { status: 'verificado', paymentId: '1', ...(checkedAt ? { checkedAt } : {}) } }, confirmedAt: at });
+  envFor(t, { MP_RECONCILE: null });
+  assert.equal(computeMpOpen(v(at.toISOString()), at), false, 'sin conciliación no hay nada que esperar');
+  assert.equal(computeMpOpen({ mp: { a: { status: 'pendiente' } } }, at), true);
+  assert.equal(computeMpOpen({ mp: { a: { status: 'dudoso' } } }, at), true);
+  assert.equal(computeMpOpen({ mp: { a: { status: 'conciliado' } }, pickingWarningOn: true }, at), true, 'con el aviso del remito sin sacar');
+  process.env.MP_RECONCILE = '1';
+  assert.equal(computeMpOpen(v(at.toISOString()), new Date(at.getTime() + 29 * day)), true);
+  assert.equal(computeMpOpen(v(at.toISOString()), new Date(at.getTime() + 31 * day)), false);
+  assert.equal(computeMpOpen(v(null), new Date(at.getTime() + 31 * day)), false, 'sin checkedAt cuenta desde la confirmación');
+  assert.equal(computeMpOpen({ mp: { a: { status: 'conciliado' }, b: { status: 'resuelto' } } }, at), false);
+});
+
+test('checkOrderMp: no repite un pago que viene en la búsqueda y también por n° de operación', async () => {
+  const p = mpPay('900', { kind: 'posnet', storeId: locale.mpStoreId });
+  const mp = { searchPayments: async () => [p, { ...p }], getPayment: async () => ({ ...p }) };
+  const out = await checkOrderMp(order([{ methodId: 'debito', detailId: '', amount: 10000, operationNumber: '900' }]), { mp, locale, methodsById, now });
+  assert.equal(out['debito:'].status, 'verificado');
+  assert.equal(out['debito:'].paymentId, '900');
+  const noOp = await checkOrderMp(order([{ methodId: 'debito', detailId: '', amount: 10000 }]), { mp, locale, methodsById, now });
+  assert.equal(noOp['debito:'].status, 'verificado', 'sin duplicados no queda dudoso consigo mismo');
+});
+
+test('checkMpForOrder (al confirmar): Mercado Pago lento → corta a tiempo (budgetMs) y los cobros quedan pendientes "No pudimos consultar Mercado Pago"', async () => {
+  const db = createFakeFirestore();
+  await db.collection('pos_orders').doc('o1').set({
+    localId: 'BL', status: 'pendiente', createdAt: new Date('2026-12-15T14:30:00-03:00'), customer, wantsInvoice: true,
+    lines: [{ lineId: 'L1', qty: 1, basePrice: 10000, status: 'activo', delivery: 'envio' }],
+    payments: [{ methodId: 'transferencia', detailId: null, amount: null }],
+  });
+  let aborted = 0;
+  // Fetch que nunca responde salvo que lo corten.
+  const fetchImpl = (url, { signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => { aborted += 1; reject(signal.reason); }, { once: true });
+  });
+  const mp = createMpClient({ token: 't', fetchImpl });
+  const err = console.error;
+  console.error = () => {};
+  const t0 = Date.now();
+  let res;
+  try {
+    res = await checkMpForOrder('o1', {
+      db, mp, now, budgetMs: 100,
+      getPaymentMethodsById: async () => methodsById, listActivePromotions: async () => [], getLocale: async () => locale,
+    });
+  } finally {
+    console.error = err;
+  }
+  assert.ok(Date.now() - t0 < 2000, `tardó ${Date.now() - t0} ms`);
+  assert.equal(res.results['transferencia:#1'].status, 'pendiente');
+  assert.equal(res.results['transferencia:#1'].error, MP_UNAVAILABLE);
+  assert.equal(aborted, 1, 'el pedido a Mercado Pago se cortó');
+});
+
+test('checkOrderMp: budgetMs también corta un cliente que no respeta el signal', async () => {
+  const mp = { searchPayments: () => new Promise(() => {}), getPayment: () => new Promise(() => {}) };
+  const err = console.error;
+  console.error = () => {};
+  try {
+    const out = await checkOrderMp(order([{ methodId: 'transferencia', amount: 10000 }]), { mp, locale, methodsById, now, budgetMs: 50 });
+    assert.equal(out['transferencia:#1'].status, 'pendiente');
+    assert.equal(out['transferencia:#1'].error, MP_UNAVAILABLE);
+  } finally {
+    console.error = err;
+  }
+});

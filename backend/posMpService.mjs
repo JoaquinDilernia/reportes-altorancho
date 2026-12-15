@@ -25,15 +25,51 @@ export const isTransferKey = (key) => key.startsWith(`${TRANSFER_METHOD_ID}:`);
 // ¿Alguna transferencia de order.mp sin acreditar (pendiente, dudosa o no encontrada)?
 export const hasUnverifiedTransfer = (mp) => Object.entries(mp ?? {})
   .some(([key, r]) => isTransferKey(key) && !CLEARED_TRANSFER_STATUSES.includes(r?.status));
-// La venta sigue en el cruce (mpOpen) mientras algún cobro no esté cerrado o
-// sus remitos lleven el aviso de transferencia pendiente sin sacar.
-export const computeMpOpen = (order) => Object.values(order?.mp ?? {}).some((r) => !CLOSED_MP_STATUSES.includes(r?.status))
-  || Boolean(order?.pickingWarningOn && !order?.pickingWarningCleared);
+// Interruptor general: MP_VERIFY=0 vuelve a la caja de antes de la etapa 3 (no
+// consulta Mercado Pago al confirmar, no frena transferencias, no escribe
+// order.mp ni el aviso de los remitos, no corre la tarea). Sin definir: prendido.
+export const mpVerifyEnabled = () => process.env.MP_VERIFY !== '0';
+export const MP_VERIFY_OFF = 'La verificación con Mercado Pago está apagada';
+// Conciliación automática en Odoo (apagada hasta la prueba técnica, Task 6).
+export const mpReconcileEnabled = () => process.env.MP_RECONCILE === '1';
 
 const MIN = 60_000;
-const MAX_LOOKBACK_DAYS = 7;
-const cents = (n) => Math.round(Number(n) * 100);
+const DAY_MS = 24 * 60 * MIN;
+// Un verificado espera la conciliación a lo sumo 30 días; después sale del cruce.
+export const VERIFIED_OPEN_DAYS = 30;
 const toDate = (v) => (v?.toDate ? v.toDate() : new Date(v));
+const msOf = (v) => {
+  if (v == null) return NaN;
+  const t = toDate(v).getTime();
+  return Number.isFinite(t) ? t : NaN;
+};
+// Desde cuándo está verificado el cobro (checkedAt; si falta, la confirmación).
+export const verifiedSinceMs = (entry, order) => {
+  const t = msOf(entry?.checkedAt);
+  return Number.isFinite(t) ? t : msOf(order?.confirmedAt);
+};
+
+// ¿Este cobro sigue abierto? Conciliado o resuelto: no. Verificado: solo con la
+// conciliación prendida y por 30 días (si no, no hay nada más que esperar).
+function entryOpen(entry, order, now) {
+  if (CLOSED_MP_STATUSES.includes(entry?.status)) return false;
+  if (entry?.status !== 'verificado') return true;
+  if (!mpReconcileEnabled()) return false;
+  const since = verifiedSinceMs(entry, order);
+  return !Number.isFinite(since) || now.getTime() - since < VERIFIED_OPEN_DAYS * DAY_MS;
+}
+
+// La venta sigue en el cruce (mpOpen) mientras algún cobro esté abierto
+// (entryOpen) o sus remitos lleven el aviso de transferencia pendiente sin sacar.
+// Única regla de mpOpen: la usan la confirmación, la tarea y administración.
+export const computeMpOpen = (order, now = new Date()) => Object.values(order?.mp ?? {}).some((r) => entryOpen(r, order, new Date(now)))
+  || Boolean(order?.pickingWarningOn && !order?.pickingWarningCleared);
+
+const MAX_LOOKBACK_DAYS = 7;
+// Tiempo total para consultar Mercado Pago al confirmar (todas las páginas y
+// los pagos pedidos de a uno): pasado eso, los cobros quedan pendientes.
+export const CONFIRM_MP_BUDGET_MS = 8_000;
+const cents = (n) => Math.round(Number(n) * 100);
 
 export function isMpPayment(method) {
   if (!method) return false;
@@ -61,33 +97,49 @@ export const defaultMpClient = () => (process.env.MP_ACCESS_TOKEN ? createMpClie
 // Pagos aprobados con algún monto de la venta: la búsqueda cubre la ventana de
 // transferencias (desde poco antes de la venta) y la de posnet; los n° de
 // operación cargados que no aparecen se piden de a uno (uno inválido se ignora).
-async function fetchPool(entries, { mp, soldAt, confirmedAt, now }) {
+async function fetchPool(entries, { mp, soldAt, confirmedAt, now, signal }) {
   // Tope: un carrito viejo no hace recorrer semanas de pagos (el plazo de una
   // transferencia es de 3 días hábiles).
   const from = new Date(Math.max(now.getTime() - MAX_LOOKBACK_DAYS * 24 * 60 * MIN, Math.min(
     soldAt.getTime() - MATCH_WINDOW.transferBeforeMinutes * MIN,
     confirmedAt.getTime() - MATCH_WINDOW.posnetMinutes * MIN,
   )));
-  const found = await mp.searchPayments({ from, to: now });
-  const ids = new Set(found.map((p) => p.id));
-  const ops = [...new Set(entries.map((e) => e.operationNumber).filter((op) => op && !ids.has(op)))];
+  // Por id: un mismo pago nunca aparece dos veces (sería un falso dudoso).
+  const byId = new Map();
+  for (const p of await mp.searchPayments({ from, to: now, ...(signal ? { signal } : {}) })) if (!byId.has(p.id)) byId.set(p.id, p);
+  const ops = [...new Set(entries.map((e) => e.operationNumber).filter((op) => op && !byId.has(String(op))))];
   for (const op of ops) {
+    signal?.throwIfAborted();
     try {
-      const p = await mp.getPayment(op);
-      if (p) found.push(p);
-    } catch {
+      const p = await mp.getPayment(op, ...(signal ? [{ signal }] : []));
+      if (p && !byId.has(p.id)) byId.set(p.id, p);
+    } catch (err) {
+      if (signal?.aborted) throw err;
       // N° que no es un id de Mercado Pago: se busca por monto como si no estuviera.
     }
   }
   const wanted = new Set(entries.map((e) => cents(e.amount)));
-  return found.filter((p) => p.status === 'approved' && wanted.has(cents(p.amount)));
+  return [...byId.values()].filter((p) => p.status === 'approved' && wanted.has(cents(p.amount)));
+}
+
+// Corta `promise` cuando se aborta `signal` (por si el cliente no lo respeta).
+function untilAborted(promise, signal) {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('Tiempo agotado'));
+    if (signal.aborted) return onAbort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
 }
 
 // { [key]: { status, paymentId?, candidates?, checkedAt, deadline?, error? } }.
 // `usedIds`: Set de ids ya ligados a otras órdenes, o función async (ids) → Set
 // para leer solo los candidatos. `keys`: solo cruza esos cobros (los demás ni
-// se consultan ni toman pagos). Nunca tira: si Mercado Pago falla, pendiente.
-export async function checkOrderMp(order, { mp, locale, methodsById, usedIds = new Set(), now = new Date(), keys = null }) {
+// se consultan ni toman pagos). `budgetMs`: tiempo total para Mercado Pago
+// (búsqueda y pagos de a uno); si se pasa, como si no respondiera. Nunca tira:
+// si Mercado Pago falla o tarda, pendiente.
+export async function checkOrderMp(order, { mp, locale, methodsById, usedIds = new Set(), now = new Date(), keys = null, budgetMs = null }) {
   const entries = mpPaymentsOf(order, methodsById).filter((e) => !keys || keys.has(e.key));
   if (!entries.length) return {};
   const at = new Date(now);
@@ -102,7 +154,14 @@ export async function checkOrderMp(order, { mp, locale, methodsById, usedIds = n
   const base = (e) => ({ amount: e.amount, checkedAt, ...(e.transfer ? { deadline } : {}) });
   try {
     if (!mp) throw new Error('Falta MP_ACCESS_TOKEN');
-    const pool = await fetchPool(entries, { mp, soldAt, confirmedAt, now: at });
+    const budget = budgetMs != null ? new AbortController() : null;
+    const timer = budget && setTimeout(() => budget.abort(new Error(`Mercado Pago no respondió en ${budgetMs} ms`)), budgetMs);
+    let pool;
+    try {
+      pool = await untilAborted(fetchPool(entries, { mp, soldAt, confirmedAt, now: at, signal: budget?.signal }), budget?.signal);
+    } finally {
+      clearTimeout(timer);
+    }
     const used = new Set(typeof usedIds === 'function' ? await usedIds(pool.map((p) => p.id)) : usedIds);
     const out = {};
     for (const e of entries) {
@@ -163,7 +222,7 @@ export function planMpConfirm(order, entries, results, { owners, acceptPendingTr
     .filter((id) => id && !keep.has(id) && owners.get(id) === order.id);
   return {
     mp, link, unlink: [...new Set(unlink)],
-    mpOpen: computeMpOpen({ ...order, mp }),
+    mpOpen: computeMpOpen({ ...order, mp }, now),
     mpPendingAccepted: unverifiedTransfer && acceptPendingTransfer,
   };
 }

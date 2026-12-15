@@ -12,7 +12,7 @@ import { odooPaymentOf } from './posConfirm.mjs';
 import { reconcileStep, defaultReconcileDeps } from './posMpOdoo.mjs';
 import {
   checkOrderMp, loadUsedMpIds, defaultMpClient, isTransferKey, hasUnverifiedTransfer,
-  computeMpOpen, MP_LINKS, MP_UNAVAILABLE,
+  computeMpOpen, verifiedSinceMs, MP_LINKS, MP_UNAVAILABLE,
 } from './posMpService.mjs';
 
 const ORDERS = 'pos_orders';
@@ -76,6 +76,9 @@ async function recheckOrder(order, deps, ctx, now, res) {
 }
 
 export const MISSING_ODOO_PAYMENT = 'Falta el recibo de Odoo';
+// Días que un verificado espera su recibo de Odoo antes de pasar a dudoso.
+export const MISSING_ODOO_PAYMENT_DAYS = 3;
+const DAY_MS = 24 * 60 * 60_000;
 // Estados de Mercado Pago de un pago que se devolvió: no se concilia, va a administración.
 const REFUNDED_MP_STATUSES = ['refunded', 'cancelled', 'charged_back'];
 
@@ -92,7 +95,14 @@ async function reconcileOrder(order, mp, deps, now, res) {
     try {
       // Ventas viejas sin el id del recibo: no hay contra qué conciliar.
       const odooPaymentId = odooPaymentOf(order.odooPayments, key)?.paymentId;
-      if (!odooPaymentId) throw new Error(MISSING_ODOO_PAYMENT);
+      if (!odooPaymentId) {
+        // Más de 3 días sin recibo: no se reintenta más, va a administración.
+        if (now.getTime() - verifiedSinceMs(entry, order) > MISSING_ODOO_PAYMENT_DAYS * DAY_MS) {
+          changes[key] = { ...entry, status: 'dudoso', candidates: [String(entry.paymentId)], checkedAt: at, error: MISSING_ODOO_PAYMENT };
+          continue;
+        }
+        throw new Error(MISSING_ODOO_PAYMENT);
+      }
       if (!deps.mp) throw new Error(MP_UNAVAILABLE);
       const payment = await deps.mp.getPayment(entry.paymentId);
       if (!payment) throw new Error(`El pago ${entry.paymentId} no aparece en Mercado Pago`);
@@ -149,18 +159,21 @@ export async function runMpCycle(deps, now = new Date()) {
       if (order.status !== 'confirmado') continue;
       const out = await recheckOrder(order, deps, ctx, now, res);
       let mp = order.mp;
+      let saved = false;
       if (out) {
-        const saved = await deps.saveOrderMp(order.id, { mp: out.changes });
+        saved = true;
+        const after = await deps.saveOrderMp(order.id, { mp: out.changes });
         res.verified += out.verified;
         res.expired += out.expired;
-        mp = saved?.mp ?? { ...order.mp, ...out.changes };
+        mp = after?.mp ?? { ...order.mp, ...out.changes };
       }
       if (deps.reconcile) {
         const rec = await reconcileOrder(order, mp, deps, now, res);
         if (rec) {
-          const saved = await deps.saveOrderMp(order.id, { mp: rec.changes, from: 'verificado' });
+          saved = true;
+          const after = await deps.saveOrderMp(order.id, { mp: rec.changes, from: 'verificado' });
           res.reconciled += rec.reconciled;
-          mp = saved?.mp ?? { ...mp, ...rec.changes };
+          mp = after?.mp ?? { ...mp, ...rec.changes };
         }
       }
       // Los remitos llevan el aviso de transferencia pendiente: con todas
@@ -170,7 +183,11 @@ export async function runMpCycle(deps, now = new Date()) {
         const names = (order.odooOrders ?? []).map((o) => o.odooOrderName).filter(Boolean);
         await deps.setPickingWarning(names, false);
         await deps.saveOrderMp(order.id, { pickingWarningCleared: true });
+        saved = true;
       }
+      // Nada que guardar pero ya no hay nada abierto (verificado sin
+      // conciliación prendida, o de más de 30 días): sale del cruce.
+      if (!saved && !computeMpOpen({ ...order, mp }, now)) await deps.saveOrderMp(order.id, { recomputeOpen: true, now });
     } catch (err) {
       res.errors.push(`${order.number ?? order.id}: ${err.message}`);
     }
@@ -204,7 +221,7 @@ export function linkMpPayment(db, orderId, key, paymentId) {
 // pisa los cobros que siguen en el estado `from` (y, si no es pendiente, con el
 // mismo pago): lo que resolvió administración mientras tanto queda.
 // mpOpen se recalcula (computeMpOpen) salvo que venga dado.
-export function saveOrderMpChanges(db, orderId, { mp: changes = null, from = 'pendiente', ...flags } = {}) {
+export function saveOrderMpChanges(db, orderId, { mp: changes = null, from = 'pendiente', now = new Date(), ...flags } = {}) {
   const ref = db.collection(ORDERS).doc(orderId);
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
@@ -213,9 +230,11 @@ export function saveOrderMpChanges(db, orderId, { mp: changes = null, from = 'pe
     if (!changes) {
       const patch = {};
       if ('mpOpen' in flags) patch.mpOpen = Boolean(flags.mpOpen);
+      // `recomputeOpen`: recalcula mpOpen con lo que hay guardado ahora.
+      if (flags.recomputeOpen && !('mpOpen' in flags)) patch.mpOpen = computeMpOpen(cur, now);
       if ('pickingWarningCleared' in flags) {
         patch.pickingWarningCleared = Boolean(flags.pickingWarningCleared);
-        if (!('mpOpen' in flags)) patch.mpOpen = computeMpOpen({ ...cur, ...patch });
+        if (!('mpOpen' in flags)) patch.mpOpen = computeMpOpen({ ...cur, ...patch }, now);
       }
       tx.update(ref, { ...patch, updatedAt: new Date() });
       return { id: orderId, ...cur, ...patch };
@@ -225,7 +244,7 @@ export function saveOrderMpChanges(db, orderId, { mp: changes = null, from = 'pe
     const unchanged = (prev, r) => prev?.status === from
       && (from === 'pendiente' || String(prev.paymentId ?? '') === String(r?.paymentId ?? ''));
     for (const [key, r] of Object.entries(changes)) if (unchanged(mp[key], r)) mp[key] = r;
-    const open = computeMpOpen({ ...cur, mp });
+    const open = computeMpOpen({ ...cur, mp }, now);
     tx.update(ref, { mp, mpOpen: open, updatedAt: new Date() });
     return { id: orderId, ...cur, mp, mpOpen: open };
   });

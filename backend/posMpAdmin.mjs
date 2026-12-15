@@ -4,7 +4,7 @@
 // verificado y la tarea lo concilia) o marca el cobro resuelto con motivo.
 import { getDb } from './firestore.mjs';
 import { getLocale as defaultGetLocale, getPaymentMethodsById, TRANSFER_METHOD_ID } from './posConfig.mjs';
-import { defaultMpClient, computeMpOpen, loadUsedMpIds, MP_LINKS, MP_UNAVAILABLE } from './posMpService.mjs';
+import { defaultMpClient, computeMpOpen, loadUsedMpIds, isTransferKey, MP_LINKS, MP_UNAVAILABLE } from './posMpService.mjs';
 import { linkMpPayment, listOpenMpOrders } from './posMpJob.mjs';
 import { httpError } from './posHttp.mjs';
 import { pesos } from './posFormat.mjs';
@@ -12,6 +12,9 @@ import { pesos } from './posFormat.mjs';
 const ORDERS = 'pos_orders';
 export const MP_ISSUE_STATUSES = ['dudoso', 'no_encontrado', 'devuelto', 'pendiente'];
 export const MP_NOT_CONNECTED = 'No hay conexión con Mercado Pago';
+const WRONG_KIND = 'Ese pago no es del tipo del cobro';
+const OTHER_STORE = 'Ese pago es de otro local';
+const NO_STORE_ID = 'El local no tiene cargado su local de Mercado Pago (store_id)';
 // Diferencia de monto aceptada al asignar a mano (la misma que concilia con ajuste por redondeo).
 const AMOUNT_TOLERANCE = 1;
 const DAY_MS = 24 * 60 * 60_000;
@@ -139,6 +142,14 @@ export async function assignMpPayment(orderId, { key, paymentId } = {}, user, de
   }
   if (!payment) throw new Error('No existe ese pago en Mercado Pago');
   if (payment.status !== 'approved') throw new Error('Ese pago no está aprobado en Mercado Pago');
+  // Transferencia con una transferencia; débito/crédito con un pago del posnet del local de la venta.
+  const transfer = isTransferKey(key);
+  if (payment.kind !== (transfer ? 'transfer' : 'posnet')) throw new Error(WRONG_KIND);
+  if (!transfer) {
+    const locale = await (deps.getLocale ?? defaultGetLocale)(snap.data().localId);
+    if (!locale?.mpStoreId) throw new Error(NO_STORE_ID);
+    if (String(payment.storeId ?? '') !== String(locale.mpStoreId)) throw new Error(OTHER_STORE);
+  }
   if (Math.abs(Number(payment.amount) - Number(entry.amount)) > AMOUNT_TOLERANCE) {
     throw new Error(`El pago es de ${pesos(Number(payment.amount))} y el cobro de ${pesos(Number(entry.amount))}: no coincide`);
   }
@@ -191,7 +202,7 @@ export async function listMpSurplus({ localId, date } = {}, deps = {}) {
   const db = deps.db ?? getDb();
   const locale = await (deps.getLocale ?? defaultGetLocale)(localId);
   const storeId = locale?.mpStoreId ? String(locale.mpStoreId) : null;
-  if (!storeId) throw new Error('El local no tiene cargado su local de Mercado Pago (store_id)');
+  if (!storeId) throw new Error(NO_STORE_ID);
   const mp = mpOrNotConnected('mp' in deps ? deps.mp : defaultMpClient());
   let found;
   try {
@@ -204,5 +215,29 @@ export async function listMpSurplus({ localId, date } = {}, deps = {}) {
   const used = await loadUsedMpIds(db, { ids: posnet.map((p) => p.id) });
   return posnet.filter((p) => !used.has(p.id))
     .map(({ id, amount, createdAt, payerDoc }) => ({ id, amount, createdAt, payerDoc }))
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')));
+}
+
+// Caja del día: transferencias de las ventas confirmadas del local que todavía
+// no están acreditadas (pendiente, dudosa o no encontrada), con el cliente y
+// el plazo. Solo lee Firestore (las ventas en el cruce: mpOpen).
+export const CAJA_PENDING_TRANSFER_STATUSES = ['pendiente', 'dudoso', 'no_encontrado'];
+export async function listPendingTransfers(localId, deps = {}) {
+  if (!localId) throw new Error('Elegí el local');
+  const db = deps.db ?? getDb();
+  const methodsById = deps.methodsById ?? await getPaymentMethodsById();
+  const out = [];
+  for (const o of await listOpenMpOrders(db)) {
+    if (o.status !== 'confirmado' || o.localId !== localId) continue;
+    for (const [key, entry] of Object.entries(o.mp ?? {})) {
+      if (!isTransferKey(key) || !CAJA_PENDING_TRANSFER_STATUSES.includes(entry?.status)) continue;
+      out.push({
+        orderId: o.id, number: o.number ?? o.id,
+        customer: { name: o.customer?.name ?? '', phone: o.customer?.phone ?? '' },
+        key, label: mpKeyLabel(key, methodsById), amount: entry.amount ?? null,
+        deadline: entry.deadline ?? null, status: entry.status,
+      });
+    }
+  }
+  return out.sort((a, b) => String(a.deadline ?? '').localeCompare(String(b.deadline ?? '')));
 }

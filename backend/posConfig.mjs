@@ -115,7 +115,7 @@ export const isUsdMethod = (method) => method?.currency === 'USD';
 // Transferencia: el único medio que se puede repetir en una venta (el cliente
 // transfiere en partes); cada una es un cobro propio en Odoo.
 export const TRANSFER_METHOD_ID = 'transferencia';
-export const usdJournalId =(order, settings) => (order?.invoiceMode === 'internal' ? settings.usdJournals.internal : settings.usdJournals.fiscal);
+export const usdJournalId = (order, settings) => (order?.invoiceMode === 'internal' ? settings.usdJournals.internal : settings.usdJournals.fiscal);
 
 export const DEFAULT_PAYMENT_METHODS = [
   { id: 'efectivo', label: 'Efectivo', discountPct: 15, odooName: 'Efectivo', details: [], order: 1, active: true },

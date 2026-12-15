@@ -28,7 +28,8 @@ import { getDb } from './firestore.mjs';
 import { ensureDailyRate } from './posFx.mjs';
 import { statusOf, handle, httpError, validId } from './posHttp.mjs';
 import { createWebReturnsRouter } from './posWebReturnsRoutes.mjs';
-import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus } from './posMpAdmin.mjs';
+import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus, listPendingTransfers } from './posMpAdmin.mjs';
+import { mpVerifyEnabled } from './posMpService.mjs';
 
 const router = Router();
 const auth = [requirePosAuth];
@@ -134,6 +135,8 @@ router.get('/config', ...auth, handle(async () => {
       returnWindowDays: settings.returnWindowDays,
       // Diarios de venta interna: una compra facturada en estos fue "sin factura".
       internalJournalIds: [...new Set([settings.internalInvoiceJournalId, ...locales.map((l) => l.internalInvoiceJournalId)].filter(Boolean))],
+      // Verificación de cobros con Mercado Pago (MP_VERIFY=0 la apaga): sin ella, la caja no muestra "Buscar en Mercado Pago".
+      mpVerify: mpVerifyEnabled(),
     },
   };
 }));
@@ -293,6 +296,13 @@ router.get('/orders/queue', ...cajas, handle((req) => {
   const localId = scopeLocalId(req.posUser, req.query.localId);
   if (!localId) throw new Error('Elegí el local');
   return orders.listQueue(localId);
+}));
+
+// Caja del día: transferencias del local sin acreditar (pendiente, dudosa o no encontrada).
+router.get('/orders/mp-pending', ...cajas, handle((req) => {
+  const localId = scopeLocalId(req.posUser, req.query.localId);
+  if (!localId) throw new Error('Elegí el local');
+  return listPendingTransfers(localId);
 }));
 
 // { order, preview } de una orden: lo que devuelve GET /orders/:id y las rutas de gift cards.

@@ -549,3 +549,20 @@ test('setPickingWarning: agrega la línea una sola vez y la saca dejando el rest
   await setPickingWarning([], true, odoo);
   assert.equal(calls.filter((c) => c[0] === 'read').length, 4, 'sin pedidos no consulta Odoo');
 });
+
+test('setPickingWarning: reconoce la línea aunque Odoo le agregue atributos al párrafo (<p style="...">)', async () => {
+  const styled = `<p style="margin:0px 0 16px 0;">${PICKING_WARNING}</p><p>Envío a domicilio</p>`;
+  const notes = new Map([[1, styled], [2, '<pre>nada</pre>']]);
+  const { odoo, calls } = fakeOdoo((model, method) => (model === 'stock.picking' && method === 'search_read' ? [...notes].map(([id, note]) => ({ id, note })) : []));
+  const write = odoo.write;
+  odoo.write = async (model, method, args, kwargs) => {
+    if (model === 'stock.picking' && method === 'write') for (const id of args[0]) notes.set(id, args[1].note);
+    return write(model, method, args, kwargs);
+  };
+  await setPickingWarning(['S9000'], true, odoo);
+  assert.equal(notes.get(1), styled, 'ya la tiene: no la agrega de nuevo');
+  assert.deepEqual(calls.filter((c) => c[0] === 'write').map((c) => c[3][0]), [[2]]);
+  await setPickingWarning(['S9000'], false, odoo);
+  assert.equal(notes.get(1), '<p>Envío a domicilio</p>');
+  assert.equal(notes.get(2), '<pre>nada</pre>');
+});

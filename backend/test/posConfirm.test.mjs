@@ -1177,3 +1177,28 @@ test('runPostConfirmSteps: transferencia sin verificar → aviso en los remitos 
   await runPostConfirmSteps(pending, 'Caja', ctx, failing.deps);
   assert.match(named(failing.calls, 'setOrderWarning')[0][2], /TRANSFERENCIA PENDIENTE – NO ENTREGAR.*S9000, S9001 \(timeout\)/);
 });
+
+test('MP_VERIFY=0: claimAndConfirmPos no consulta Mercado Pago y runPostConfirmSteps no pone el aviso en los remitos', async (t) => {
+  const prev = process.env.MP_VERIFY;
+  process.env.MP_VERIFY = '0';
+  t.after(() => { if (prev === undefined) delete process.env.MP_VERIFY; else process.env.MP_VERIFY = prev; });
+  const seen = [];
+  const order = confirmedForClaim({ postConfirmPending: false });
+  const { deps } = fakeDeps({
+    checkMpForOrder: async (id) => { seen.push(['check', id]); return { results: {} }; },
+    claimOrderForConfirm: async (id, user, opts) => { seen.push(['claim', id, opts]); return { order, alreadyConfirmed: true }; },
+    loadCtx: async () => ctx,
+  });
+  await claimAndConfirmPos('o1', { name: 'Caja', localId: 'LL' }, deps);
+  assert.deepEqual(seen, [['claim', 'o1', { mp: undefined, acceptPendingTransfer: false }]]);
+
+  const odooOrders = [{ group: 'local', odooOrderId: 9000, odooOrderName: 'S9000' }];
+  const pending = { ...baseOrder(), status: 'confirmado', odooOrders, mp: { 'transferencia:#1': { status: 'pendiente' } } };
+  const off = fakeDeps({
+    markPickingWarningOn: async (id) => { off.calls.push(['markPickingWarningOn', id]); },
+    setPickingWarning: async (...args) => { off.calls.push(['setPickingWarning', ...args]); },
+  });
+  await runPostConfirmSteps(pending, 'Caja', ctx, off.deps);
+  assert.deepEqual(named(off.calls, 'markPickingWarningOn'), []);
+  assert.deepEqual(named(off.calls, 'setPickingWarning'), []);
+});
