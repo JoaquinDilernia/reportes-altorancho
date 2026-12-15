@@ -29,11 +29,11 @@ test('NC de ecommerce: negativa, sin IVA y sin envío, unidades en negativo', ()
   assert.equal(doc.date, '2026-10-15 18:30:00');
 });
 
-test('NC de mayorista: con IVA y descuenta lo conciliado de lo cobrado', () => {
-  const doc = normalizeOdooCreditNote(move({ amount_total: 1000, amount_residual: 200 }), [line()], 'mayorista', cats);
+test('NC de mayorista: sin IVA y descuenta lo conciliado de lo cobrado (también sin IVA)', () => {
+  const doc = normalizeOdooCreditNote(move({ amount_total: 1210, amount_untaxed: 1000, amount_residual: 242 }), [line()], 'mayorista', cats);
   assert.equal(doc.total, -1000);
-  assert.equal(doc.amountCollected, -800);
-  assert.equal(doc.items[0].unitPrice, 619826.45);
+  assert.ok(Math.abs(doc.amountCollected - -800) < 1e-9);
+  assert.equal(doc.items[0].unitPrice, 495861.16);
 });
 
 test('NC no publicada queda void; creada otro día cuenta al mediodía de su fecha', () => {

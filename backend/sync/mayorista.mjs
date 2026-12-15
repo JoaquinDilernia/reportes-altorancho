@@ -47,13 +47,13 @@ export async function syncMayorista(categoryBySku, sinceOverride) {
   // catches orders whose invoice got paid after the order itself synced,
   // which is exactly when amountCollected needs to be refreshed.
   const domain = [['team_id', '=', MAYORISTA_TEAM_ID], ['write_date', '>=', since]];
-  const orders = await fetchAll('sale.order', domain, ['id', 'date_order', 'amount_total', 'state', 'order_line', 'invoice_ids']);
+  const orders = await fetchAll('sale.order', domain, ['id', 'date_order', 'amount_total', 'amount_untaxed', 'state', 'order_line', 'invoice_ids']);
 
   const allLineIds = orders.flatMap(o => o.order_line);
   const linesByOrderId = new Map();
   for (const idChunk of chunk(allLineIds, CHUNK_SIZE)) {
     const lines = await callKw('sale.order.line', 'read', [idChunk], {
-      fields: ['order_id', 'product_id', 'product_uom_qty', 'price_unit'],
+      fields: ['order_id', 'product_id', 'product_uom_qty', 'price_unit', 'price_subtotal'],
     });
     for (const line of lines) {
       if (!line.product_id) continue; // note/section lines (display_type set, no actual product)

@@ -66,7 +66,7 @@ function Assumptions({ data }) {
         Proyección: lo vendido + el objetivo de los días que faltan × el ritmo actual contra el objetivo (el día de hoy
         se pondera con la curva horaria de {data.previous.year}).
       </div>
-      <div>Mismo criterio que el resto del reporte: web sin IVA ni envío, locales con IVA.</div>
+      <div>Mismo criterio que el resto del reporte: todo sin IVA; la web, además, sin envío.</div>
     </div>
   );
 }

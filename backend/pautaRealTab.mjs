@@ -1,7 +1,7 @@
 // Pauta real: cuánta plata deja de verdad la pauta. Funciones puras.
 //
 // - Ventas y productos: docs de ventas de Firestore (web = ecommerce, locales).
-// - Costo: Odoo por SKU (con IVA, como los precios). Si un ítem no tiene costo
+// - Costo: Odoo por SKU (sin IVA, como las ventas). Si un ítem no tiene costo
 //   cargado se estima con el margen promedio de los ítems que sí lo tienen, y
 //   se informa qué parte de las ventas quedó estimada.
 // - Atribución por pedido (qué campaña lo trajo): gineza. Opcional.
@@ -39,7 +39,7 @@ export function marginOf(docs, costBySku) {
 }
 
 // Ganancia bruta de un pedido: total cobrado − costo de la mercadería. El
-// total ya trae descuentos (y el envío que paga el cliente).
+// total ya trae descuentos; va sin IVA y, en la web, sin envío.
 export function orderGrossProfit(doc, costBySku, fallbackCostRatio) {
   let cogs = 0;
   for (const it of doc.items || []) {

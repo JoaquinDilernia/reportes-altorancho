@@ -36,7 +36,7 @@ async function fetchLinesByOrderId(lineIds) {
 
   for (const idChunk of chunk(lineIds, CHUNK_SIZE)) {
     const lines = await callKw('pos.order.line', 'read', [idChunk], {
-      fields: ['order_id', 'product_id', 'qty', 'price_unit'],
+      fields: ['order_id', 'product_id', 'qty', 'price_unit', 'price_subtotal'],
     });
     for (const line of lines) {
       const orderId = line.order_id[0];
@@ -62,7 +62,7 @@ export async function syncLocales(categoryBySku, sinceOverride) {
     // an order created in one sync window but confirmed/updated later would
     // otherwise never be re-fetched once its date_order falls before `since`.
     const domain = [['config_id', '=', store.configId], ['write_date', '>=', since]];
-    const orders = await fetchAll('pos.order', domain, ['id', 'date_order', 'amount_total', 'state', 'lines']);
+    const orders = await fetchAll('pos.order', domain, ['id', 'date_order', 'amount_total', 'amount_tax', 'state', 'lines']);
 
     const [paymentByOrderId, linesByOrderId] = await Promise.all([
       fetchPaymentMethodByOrderId(orders.map(o => o.id)),

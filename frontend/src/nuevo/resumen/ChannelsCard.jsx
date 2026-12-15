@@ -29,7 +29,7 @@ export default function ChannelsCard({ channels, period }) {
           </div>
         );
       })}
-      <div className="nv-note">Mayorista incluye ferias. Web sin IVA ni envío; locales con IVA.</div>
+      <div className="nv-note">Mayorista incluye ferias. Todo sin IVA; la web, además, sin envío.</div>
     </section>
   );
 }

@@ -6,7 +6,7 @@ import { getPeriodRanges } from './periods.mjs';
 import { querySalesByRange, queryMetaAdsDailyByRange, queryGoogleAdsDailyByRange } from './firestore.mjs';
 import { argDay } from './events.mjs';
 import { webPlan } from './webReport.mjs';
-import { getCostBySku } from './odooCosts.mjs';
+import { getNetCostBySku } from './odooCosts.mjs';
 import { getCustomerTypes } from './customerType.mjs';
 import { getMarketingCosts, costForRange, monthlyCost } from './marketingCosts.mjs';
 import { getPinterestStatus, queryPinterestDaily } from './pinterestAds.mjs';
@@ -59,7 +59,7 @@ export async function buildPautaReal({ period = 'week', date, start, end }, { no
     queryGoogleAdsDailyByRange(current.start, current.end),
     queryMetaAdsDailyByRange(prevPeriodRange.start, prevPeriodRange.end),
     queryGoogleAdsDailyByRange(prevPeriodRange.start, prevPeriodRange.end),
-    getCostBySku().then((m) => ({ map: m, error: null })).catch((err) => {
+    getNetCostBySku().then((m) => ({ map: m, error: null })).catch((err) => {
       console.error('[pauta-real] odoo costs:', err.message);
       return { map: new Map(), error: 'No se pudieron leer los costos de Odoo' };
     }),

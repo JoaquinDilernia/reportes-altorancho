@@ -73,7 +73,7 @@ export default function Locales({ state, onUpdate, onLogout }) {
   return (
     <div className="nv-locales">
       <h1 className="nv-h1">{TITLE[period]}</h1>
-      <div className="nv-sub">Ventas del POS (Odoo), con IVA · stock a hoy ({ddmm(data.stockAsOf)})</div>
+      <div className="nv-sub">Ventas del POS (Odoo), sin IVA · stock a hoy ({ddmm(data.stockAsOf)})</div>
       {data.prevRange.partial && (
         <div className="nv-running">Período en curso: todo se compara con los mismos días del período anterior y de {data.prevYear} (hasta el {ddmm(data.prevRange.end)}).</div>
       )}

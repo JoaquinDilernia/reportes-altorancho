@@ -189,7 +189,7 @@ export function Glossary() {
         <div><dt>Lo que dejó (POAS)</dt><dd>La ganancia de esas ventas (precio − costo de Odoo) dividida lo invertido. Por encima de 1 la pauta se paga sola.</dd></div>
         <div><dt>Por cada $1 de pauta</dt><dd>Ventas totales (web + locales) sobre la inversión. Sirve para ver la tendencia: la pauta también trae gente al local, aunque esa venta no tenga clic.</dd></div>
       </dl>
-      <p className="nv-note">Montos con IVA. La inversión es la que informa cada plataforma, sin impuestos. El envío que paga el cliente cuenta como venta.</p>
+      <p className="nv-note">Montos sin IVA (la web, sin envío); el costo de Odoo, también sin IVA. La inversión es la que informa cada plataforma, sin impuestos.</p>
     </section>
   );
 }

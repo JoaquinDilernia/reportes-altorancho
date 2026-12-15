@@ -31,10 +31,10 @@ export async function syncPosLocales(categoryBySku, sinceOverride) {
     const since = sinceOverride || meta?.lastSyncedAt?.slice(0, 19).replace('T', ' ') || '2000-01-01 00:00:00';
     const orders = await fetchAll('sale.order', [
       ['team_id', '=', store.teamId], ['client_order_ref', '=like', `${store.prefix}%`], ['write_date', '>=', since],
-    ], ['id', 'date_order', 'amount_total', 'state', 'order_line']);
+    ], ['id', 'date_order', 'amount_total', 'amount_untaxed', 'state', 'order_line']);
     const linesByOrderId = new Map();
     for (const ids of chunk(orders.flatMap((o) => o.order_line), CHUNK_SIZE)) {
-      const lines = await callKw('sale.order.line', 'read', [ids], { fields: ['order_id', 'product_id', 'product_uom_qty', 'price_unit'] });
+      const lines = await callKw('sale.order.line', 'read', [ids], { fields: ['order_id', 'product_id', 'product_uom_qty', 'price_unit', 'price_subtotal'] });
       for (const line of lines) {
         if (!line.product_id) continue;
         const id = line.order_id[0];

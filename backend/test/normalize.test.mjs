@@ -240,3 +240,20 @@ test('normalizeOdooSaleOrder: mayorista doc has no team fields', () => {
   assert.equal('team' in doc, false);
   assert.equal('teamId' in doc, false);
 });
+
+test('normalizeOdooPosOrder: total y precio unitario sin IVA', () => {
+  const order = { id: 9, date_order: '2026-12-01 15:00:00', state: 'invoiced', amount_total: 1210, amount_tax: 210 };
+  const lines = [{ product_id: [1, '[ABC1] Silla'], qty: 2, price_unit: 605, price_subtotal: 1000 }];
+  const doc = normalizeOdooPosOrder(order, lines, 'local_lomas', new Map(), 'Efectivo');
+  assert.equal(doc.total, 1000);
+  assert.equal(doc.items[0].unitPrice, 500);
+});
+
+test('normalizeOdooSaleOrder: total sin IVA y cobrado llevado a sin IVA', () => {
+  const order = { id: 7, date_order: '2026-12-01 15:00:00', state: 'sale', amount_total: 1210, amount_untaxed: 1000 };
+  const lines = [{ product_id: [1, '[ABC1] Silla'], product_uom_qty: 4, price_unit: 250, price_subtotal: 1000 }];
+  const doc = normalizeOdooSaleOrder(order, lines, new Map(), { amountCollected: 605 });
+  assert.equal(doc.total, 1000);
+  assert.ok(Math.abs(doc.amountCollected - 500) < 1e-9);
+  assert.equal(doc.items[0].unitPrice, 250);
+});

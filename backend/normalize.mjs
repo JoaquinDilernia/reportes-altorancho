@@ -32,6 +32,27 @@ export function normalizeTiendanubeOrder(order, categoryBySku) {
   };
 }
 
+// Todo el reporte va sin IVA. Precio unitario neto de la línea (después de
+// descuentos); si la línea no trae price_subtotal (datos viejos), su price_unit.
+export function netUnitPrice(qty, line) {
+  if (line.price_subtotal == null) return line.price_unit;
+  return qty ? line.price_subtotal / qty : 0;
+}
+
+// Total sin IVA de un pedido de Odoo: sale.order trae amount_untaxed;
+// pos.order no, se calcula como amount_total - amount_tax.
+export function netTotal(order) {
+  if (order.amount_untaxed != null) return Number(order.amount_untaxed);
+  if (order.amount_tax != null) return Number(order.amount_total) - Number(order.amount_tax);
+  return Number(order.amount_total);
+}
+
+// Parte sin IVA del total (1 si el total es 0).
+export function netRatio(order) {
+  const gross = Number(order.amount_total);
+  return gross ? netTotal(order) / gross : 1;
+}
+
 export function normalizeOdooPosOrder(order, lines, channel, categoryBySku, paymentMethodName) {
   const status =
     order.state === 'cancel' ? 'cancelled' :
@@ -44,7 +65,7 @@ export function normalizeOdooPosOrder(order, lines, channel, categoryBySku, paym
     sourceId: String(order.id),
     date: order.date_order,
     status,
-    total: Number(order.amount_total),
+    total: netTotal(order),
     paymentMethod: paymentMethodName || null,
     shippingProvince: null,
     items: lines.map(l => {
@@ -54,7 +75,7 @@ export function normalizeOdooPosOrder(order, lines, channel, categoryBySku, paym
         name: stripSkuFromDisplayName(l.product_id[1]),
         category: categoryBySku.get(sku) || null,
         qty: l.qty,
-        unitPrice: l.price_unit,
+        unitPrice: netUnitPrice(l.qty, l),
       };
     }),
   };
@@ -74,12 +95,14 @@ export function normalizeOdooSaleOrder(order, lines, categoryBySku, { channel = 
     sourceId: String(order.id),
     date: order.date_order,
     status,
-    total: Number(order.amount_total),
+    total: netTotal(order),
     // Mayorista is often confirmed (state=sale, counted in `total`) well
     // before it's actually invoiced and paid — this is the amount actually
     // collected so far (sum of amount_total - amount_residual across the
-    // order's linked invoices), 0 for orders with no invoice yet.
-    amountCollected: Number(amountCollected),
+    // order's linked invoices), 0 for orders with no invoice yet. Lo cobrado
+    // viene con IVA; se lleva a sin IVA con la proporción del pedido, para
+    // compararlo con `total` (cobrado / vendido).
+    amountCollected: Number(amountCollected) * netRatio(order),
     ...teamFields,
     paymentMethod: null,
     shippingProvince: null,
@@ -90,7 +113,7 @@ export function normalizeOdooSaleOrder(order, lines, categoryBySku, { channel = 
         name: stripSkuFromDisplayName(l.product_id[1]),
         category: categoryBySku.get(sku) || null,
         qty: l.product_uom_qty,
-        unitPrice: l.price_unit,
+        unitPrice: netUnitPrice(l.product_uom_qty, l),
       };
     }),
   };
@@ -159,7 +182,7 @@ export function parseSourceDate(value) {
 // Nota de crédito (account.move out_refund) como "venta negativa" del canal de
 // su pedido original: resta facturación y unidades, pero no es un pedido
 // (kind 'refund'; los conteos de pedidos/tickets la saltean). Misma base que
-// el canal: ecommerce sin IVA y sin envío, el resto con IVA (amount_total).
+// el canal: todo sin IVA (amount_untaxed); ecommerce además sin envío.
 // Una NC anulada o vuelta a borrador queda 'void' y no suma en ningún lado.
 export function normalizeOdooCreditNote(move, lines, channel, categoryBySku, { team = null } = {}) {
   const productLines = lines.filter(l => l.display_type === 'product' && l.product_id);
@@ -174,7 +197,7 @@ export function normalizeOdooCreditNote(move, lines, channel, categoryBySku, { t
       name: stripSkuFromDisplayName(l.product_id[1]),
       category: categoryBySku.get(sku) || null,
       qty: -l.quantity,
-      unitPrice: isEcommerce ? (l.quantity ? l.price_subtotal / l.quantity : 0) : l.price_unit,
+      unitPrice: netUnitPrice(l.quantity, l),
     });
   }
 
@@ -185,7 +208,7 @@ export function normalizeOdooCreditNote(move, lines, channel, categoryBySku, { t
     sourceId: move.name,
     date: creditNoteDate(move),
     status: move.state === 'posted' ? 'completed' : 'void',
-    total: isEcommerce ? -(move.amount_untaxed - shipping) : -move.amount_total,
+    total: -(move.amount_untaxed - shipping),
     paymentMethod: null,
     shippingProvince: null,
     items,
@@ -193,7 +216,7 @@ export function normalizeOdooCreditNote(move, lines, channel, categoryBySku, { t
   if (isEcommerce) doc.shippingRevenue = -shipping;
   // Una NC conciliada contra la factura la deja "pagada" sin que entre plata:
   // su parte conciliada se descuenta de lo cobrado.
-  if (channel === 'mayorista') doc.amountCollected = -(move.amount_total - move.amount_residual);
+  if (channel === 'mayorista') doc.amountCollected = -(move.amount_total - move.amount_residual) * netRatio(move);
   if (team) Object.assign(doc, { teamId: team[0], team: team[1] });
   return doc;
 }
