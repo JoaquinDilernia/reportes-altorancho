@@ -54,6 +54,10 @@ export const DEFAULT_SETTINGS = {
   // Gastos que puede sacar cada local (lista de administración, 2026-12-09;
   // cuentas verificadas en Odoo). Retiro: de la caja sin factura a CAIN Caja
   // Interna (52), de la con factura a EFEPE Caja Mayorista Pesos (44).
+  // Diarios de Odoo donde se cobra Efectivo USD (ids verificados): sin factura / con factura.
+  usdJournals: { internal: 45, fiscal: 71 },
+  // Cuenta donde va la diferencia de centavos de un cobro en dólares (Diferencias de cambio).
+  fxWriteoffAccountCode: '4.2.1.01.020',
   cashClose: {
     expenseCategories: [
       { id: 'mantenimiento', label: 'Mantenimiento y limpieza', accountCode: '5.1.2.01.120' },
@@ -98,13 +102,20 @@ export function withSettingsDefaults(stored) {
     ...DEFAULT_SETTINGS, ...saved,
     webReturns: { ...DEFAULT_SETTINGS.webReturns, ...(saved.webReturns ?? {}) },
     cashClose: { ...DEFAULT_SETTINGS.cashClose, ...(saved.cashClose ?? {}) },
+    usdJournals: { ...DEFAULT_SETTINGS.usdJournals, ...(saved.usdJournals ?? {}) },
   };
 }
 
 const cuotas = (n, name) => ({ id: String(n), label: n === 1 ? '1 cuota' : `${n} cuotas`, odooName: name });
 
+// Medio de pago en dólares; su diario sale de settings.usdJournals, no del medio.
+export const USD_METHOD_ID = 'efectivo_usd';
+export const isUsdMethod = (method) => method?.currency === 'USD';
+export const usdJournalId = (order, settings) => (order?.invoiceMode === 'internal' ? settings.usdJournals.internal : settings.usdJournals.fiscal);
+
 export const DEFAULT_PAYMENT_METHODS = [
   { id: 'efectivo', label: 'Efectivo', discountPct: 15, odooName: 'Efectivo', details: [], order: 1, active: true },
+  { id: USD_METHOD_ID, label: 'Efectivo USD', currency: 'USD', discountPct: 15, odooName: 'Efectivo', odooJournal: null, details: [], order: 1.5, active: false },
   { id: 'transferencia', label: 'Transferencia', discountPct: 20, odooName: 'Transferencia', details: [], order: 2, active: true, operation: 'required' },
   { id: 'debito', label: 'Tarjeta débito', discountPct: 0, odooName: 'Mercado Pago Debito', details: [], order: 3, active: true, operation: 'optional' },
   {
@@ -157,12 +168,15 @@ export function validateLocale(input) {
   return errors;
 }
 
-export function validatePaymentMethod(input) {
+// `id`: el del documento al guardar (el input puede no traerlo).
+export function validatePaymentMethod(input, id = input.id) {
   const errors = [];
   if (!String(input.label ?? '').trim()) errors.push('Falta el nombre');
   const pct = input.discountPct;
   if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 0 || pct > 100) errors.push('El descuento tiene que estar entre 0 y 100');
   if (input.odooJournal != null && input.odooJournal !== 'local' && !isId(input.odooJournal)) errors.push('Diario de cobro inválido');
+  if (input.currency != null && !['ARS', 'USD'].includes(input.currency)) errors.push('Moneda inválida');
+  else if (input.currency === 'USD' && id !== USD_METHOD_ID) errors.push('Solo Efectivo USD puede ser en dólares');
   if (input.operation != null && !['required', 'optional'].includes(input.operation)) errors.push('Pedido de n° de operación inválido');
   const details = input.details ?? [];
   if (!details.length && !String(input.odooName ?? '').trim()) errors.push('Falta el medio de pago de Odoo');
@@ -205,6 +219,10 @@ export function validateSettings(input) {
   if (search !== undefined && !(Number.isInteger(search) && search >= 1 && search <= 1095)) errors.push('Días de búsqueda de compras: entre 1 y 1095');
   const creditName = input.creditOdooPaymentName;
   if (creditName != null && !(typeof creditName === 'string' && creditName.trim())) errors.push('Medio de Odoo para saldo a favor inválido');
+  if (input.usdJournals !== undefined) {
+    const j = input.usdJournals;
+    if (!j || typeof j !== 'object' || !isId(j.internal) || !isId(j.fiscal)) errors.push('Diarios de dólares inválidos');
+  }
   if (input.webReturns !== undefined) validateWebReturns(input.webReturns, errors);
   return errors;
 }
@@ -398,7 +416,7 @@ export async function saveSettings(input, db) {
 }
 
 export async function savePaymentMethod(id, input) {
-  const errors = validatePaymentMethod(input);
+  const errors = validatePaymentMethod(input, id);
   if (errors.length) throw new Error(errors.join('; '));
   const { id: _omit, ...data } = input;
   await getDb().collection(PAYMENT_METHODS).doc(id).set({ ...data, updatedAt: new Date() });

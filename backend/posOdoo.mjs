@@ -349,14 +349,59 @@ export async function findDirectPaymentMethodLineId(journalId, paymentType = 'in
 // factura queda pagada o parcialmente pagada. `paymentMethodLineId`: con el
 // cobro directo de una caja, el pago va a la cuenta de la caja y queda
 // conciliado (no pasa por Recibos pendientes).
-export async function registerInvoicePayment(invoiceId, { journalId, amount, date, memo, paymentMethodLineId = null }) {
-  await ensureAuth();
+// `currencyId`: cobro en otra moneda (USD: `amount` en dólares). `writeoff =
+// { accountId, label }`: la diferencia que quede se cancela contra esa cuenta
+// (centavos de cambio); sin él, la diferencia queda abierta.
+export async function registerInvoicePayment(invoiceId, {
+  journalId, amount, date, memo, paymentMethodLineId = null, currencyId = null, writeoff = null,
+}, odoo = defaultOdoo) {
   const context = { active_model: 'account.move', active_ids: [invoiceId], active_id: invoiceId };
-  const [wizardId] = await callKw('account.payment.register', 'create', [[{
+  const [wizardId] = await odoo.write('account.payment.register', 'create', [[{
     journal_id: journalId, amount, payment_date: date, communication: memo,
     ...(paymentMethodLineId ? { payment_method_line_id: paymentMethodLineId } : {}),
+    ...(currencyId ? { currency_id: currencyId } : {}),
+    ...(writeoff
+      ? { payment_difference_handling: 'reconcile', writeoff_account_id: writeoff.accountId, writeoff_label: writeoff.label }
+      : { payment_difference_handling: 'open' }),
   }]], { context });
-  await callKw('account.payment.register', 'action_create_payments', [[wizardId]], { context });
+  await odoo.write('account.payment.register', 'action_create_payments', [[wizardId]], { context });
+}
+
+// Vuelto en pesos de un cobro en dólares: el cobro USD pagó la factura y dejó
+// un sobrante a favor del cliente; este pago saliente en pesos (desde la caja
+// de pesos) lo cancela conciliando las dos líneas de deudores. `partnerId`
+// null → el del cobro USD. Reintentable: busca el pago por su memo antes de
+// crear otro. Devuelve el id del pago.
+export async function registerChangePayment({ partnerId = null, journalId, amount, date, memo, paymentMethodLineId = null, invoiceId }, odoo = defaultOdoo) {
+  let usdLine;
+  const findUsdLine = async () => {
+    if (usdLine) return usdLine;
+    [usdLine] = await odoo.read('account.move.line', 'search_read', [[
+      ['matched_debit_ids.debit_move_id.move_id', '=', invoiceId], ['account_id.account_type', '=', 'asset_receivable'],
+      ['reconciled', '=', false], ['parent_state', '=', 'posted'], ['currency_id', '=', USD_CURRENCY_ID],
+    ]], { fields: ['id', 'partner_id'], limit: 1 });
+    if (!usdLine) throw new Error('no se encontró el cobro en dólares abierto de la factura');
+    return usdLine;
+  };
+  const [existing] = await odoo.read('account.payment', 'search_read', [[
+    ['ref', '=', memo], ['journal_id', '=', journalId], ['payment_type', '=', 'outbound'], ['partner_type', '=', 'customer'], ['state', '!=', 'cancel'],
+  ]], { fields: ['id', 'state'], limit: 1 });
+  let paymentId = existing?.id;
+  if (!paymentId) {
+    const partner = partnerId ?? (await findUsdLine()).partner_id?.[0];
+    const created = await odoo.write('account.payment', 'create', [{
+      payment_type: 'outbound', partner_type: 'customer', partner_id: partner, amount, journal_id: journalId, date, ref: memo,
+      ...(paymentMethodLineId ? { payment_method_line_id: paymentMethodLineId } : {}),
+    }]);
+    paymentId = Array.isArray(created) ? created[0] : created;
+  }
+  if (existing?.state !== 'posted') await odoo.write('account.payment', 'action_post', [[paymentId]]);
+  const [changeLine] = await odoo.read('account.move.line', 'search_read', [[
+    ['payment_id', '=', paymentId], ['account_id.account_type', '=', 'asset_receivable'], ['reconciled', '=', false],
+  ]], { fields: ['id'], limit: 1 });
+  if (!changeLine) return paymentId; // ya conciliado (un intento anterior)
+  await odoo.write('account.move.line', 'reconcile', [[(await findUsdLine()).id, changeLine.id]]);
+  return paymentId;
 }
 
 // Una sola factura para todos los pedidos de la venta (spike S1b): el
@@ -441,4 +486,35 @@ export async function findGiftCardProducts() {
   return callKwReadWithRetry('product.product', 'search_read', [[['default_code', '=like', 'GFT%'], ['active', '=', true]]], {
     fields: ['id', 'default_code', 'lst_price'],
   });
+}
+
+// ---- Cotización del dólar en Odoo ----
+export const USD_CURRENCY_ID = 2;
+const FX_COMPANY_ID = 1;
+
+const usdRateDomain = (date) => [['currency_id', '=', USD_CURRENCY_ID], ['name', '=', date], ['company_id', '=', FX_COMPANY_ID]];
+
+async function readUsdRateRow(date, read) {
+  const rows = await read('res.currency.rate', 'search_read', [usdRateDomain(date)], { fields: ['inverse_company_rate'], limit: 1 });
+  return rows?.[0] ?? null;
+}
+
+// Pesos por dólar que Odoo tiene para `date`, o null si no hay cotización.
+export async function readOdooUsdRate(date, read = callKwReadWithRetry) {
+  const row = await readUsdRateRow(date, read);
+  return row ? row.inverse_company_rate : null;
+}
+
+// Escribe la cotización USD del día sin pisar una existente: si ya hay una igual
+// devuelve su id; si hay otra distinta tira error. Devuelve el id del registro.
+export async function writeOdooUsdRate(date, rate, { read = callKwReadWithRetry, write = callKw, auth = ensureAuth } = {}) {
+  const row = await readUsdRateRow(date, read);
+  if (row) {
+    if (Math.abs(row.inverse_company_rate - rate) < 0.005) return row.id;
+    throw new Error(`Odoo ya tiene otra cotización USD para ${date}: ${row.inverse_company_rate}`);
+  }
+  await auth();
+  return write('res.currency.rate', 'create', [{
+    currency_id: USD_CURRENCY_ID, name: date, company_id: FX_COMPANY_ID, inverse_company_rate: rate,
+  }]);
 }

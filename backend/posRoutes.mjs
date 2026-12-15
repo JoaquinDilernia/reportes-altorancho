@@ -25,6 +25,7 @@ import * as cashClose from './posCashClose.mjs';
 import { computePosStats, monthsBetween } from './posStats.mjs';
 import { fetchProductImage } from './odoo.mjs';
 import { getDb } from './firestore.mjs';
+import { ensureDailyRate } from './posFx.mjs';
 import { statusOf, handle, httpError, validId } from './posHttp.mjs';
 import { createWebReturnsRouter } from './posWebReturnsRoutes.mjs';
 
@@ -112,6 +113,9 @@ export function publicLocale(locale, settings) {
     returnDestinations: returnDestinationsOf(locale, settings).map(({ id, label, default: isDefault }) => ({ id, label, default: isDefault })),
   };
 }
+
+// Cotización del dólar del día (la crea si todavía no está); 503 si dolarapi no responde.
+router.get('/fx/today', ...cajas, handle(async () => ensureDailyRate()));
 
 router.get('/config', ...auth, handle(async () => {
   const [locales, paymentMethods, promotions, settings] = await Promise.all([
@@ -362,7 +366,7 @@ const cashLocal = (req) => {
 };
 router.get('/cash/current', ...cajas, handle((req) => cash.getCurrentCash(cashLocal(req))));
 router.post('/cash/open', ...cajas, handle((req) => cash.openCashSession({ localId: cashLocal(req), openingCash: req.body?.openingCash, openingByBox: req.body?.openingByBox ?? null, user: req.posUser.name })));
-router.post('/cash/close', ...cajas, handle((req) => cash.closeCashSession({ localId: cashLocal(req), countedCash: req.body?.countedCash, countedByBox: req.body?.countedByBox ?? null, sentByBox: req.body?.sentByBox ?? null, notes: req.body?.notes, user: req.posUser.name })));
+router.post('/cash/close', ...cajas, handle((req) => cash.closeCashSession({ localId: cashLocal(req), countedCash: req.body?.countedCash, countedByBox: req.body?.countedByBox ?? null, sentByBox: req.body?.sentByBox ?? null, countedUsdByBox: req.body?.countedUsdByBox ?? null, notes: req.body?.notes, user: req.posUser.name })));
 router.post('/cash/movements', ...cajas, handle((req) => cash.addCashMovement(cashLocal(req), req.body ?? {}, req.posUser.name)));
 router.post('/cash/movements/:movementId/void', ...cajas, handle((req) => cash.voidOpenCashMovement(cashLocal(req), req.params.movementId, req.posUser.name)));
 router.patch('/cash/notes', ...cajas, handle((req) => cash.updateCashNotes(cashLocal(req), req.body?.notes)));
