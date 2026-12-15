@@ -9,7 +9,7 @@ const methodsById = new Map([
   ['efectivo', { id: 'efectivo', label: 'Efectivo', discountPct: 15, details: [] }],
   ['credito', { id: 'credito', label: 'Tarjeta crédito', discountPct: 0, details: [{ id: '6', label: '6 cuotas', odooName: 'MP 6' }] }],
 ]);
-const customer = { docNumber: '30123456', name: 'Ana Pérez', phone: '11 5555 6666', email: 'ana@mail.com', afipResponsibility: null };
+const customer = { docNumber: '30123456', name: 'Ana Pérez', phone: '11 5555 6666', email: 'ana@mail.com', afipResponsibility: null, stateId: 553 };
 
 test('orderKeys: claves para consultar sin índices compuestos', () => {
   const keys = orderKeys({ localId: 'LL', status: 'pendiente', createdAt: new Date('2026-10-13T12:00:00-03:00') });
@@ -25,6 +25,16 @@ test('validateCustomer: obligatorios y email/teléfono válidos', () => {
 test('validateCustomer: Factura A pide CUIT válido y condición de IVA', () => {
   const ri = { ...customer, docNumber: '30-71234567-1', afipResponsibility: null };
   assert.ok(validateCustomer(ri, { wantsInvoice: true }).includes('Para facturar a un CUIT falta la condición de IVA (buscalo en ARCA)'));
+});
+
+test('validateCustomer: provincia obligatoria; con Factura A la de ARCA', () => {
+  assert.ok(validateCustomer({ ...customer, stateId: null }, { wantsInvoice: false }).includes('Falta la provincia del cliente'));
+  const ri = { ...customer, docNumber: '30-71234567-1', afipResponsibility: 'responsable_inscripto', fromArca: true, arcaStateId: 554 };
+  assert.ok(validateCustomer(ri, { wantsInvoice: true }).includes('Para Factura A la provincia tiene que ser la de ARCA'));
+  assert.ok(!validateCustomer({ ...ri, stateId: 554 }, { wantsInvoice: true }).includes('Para Factura A la provincia tiene que ser la de ARCA'));
+  assert.ok(!validateCustomer(ri, { wantsInvoice: false }).includes('Para Factura A la provincia tiene que ser la de ARCA'));
+  // Consumidor final: la provincia es libre aunque ARCA traiga otra.
+  assert.ok(!validateCustomer({ ...ri, afipResponsibility: 'consumidor_final' }, { wantsInvoice: true }).includes('Para Factura A la provincia tiene que ser la de ARCA'));
 });
 
 test('validatePayments: medios válidos, detalle obligatorio en crédito, montos en pago dividido', () => {

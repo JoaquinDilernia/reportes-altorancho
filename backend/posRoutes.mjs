@@ -18,7 +18,7 @@ import { readReservationsFor, appReservedFor } from './posStock.mjs';
 import * as orders from './posOrders.mjs';
 import { addGiftCard, removeGiftCard, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
 import { claimAndConfirmPos, annulPosOrder, invoicePosOrder, invoicingEnabledFor, payInvoiceAfterRetry, isInternal } from './posConfirm.mjs';
-import { findPartnerForLookup, listOdooOptions } from './posOdoo.mjs';
+import { findPartnerForLookup, listOdooOptions, listArStates, matchArStateId } from './posOdoo.mjs';
 import { lookupArca } from './posArca.mjs';
 import * as cash from './posCash.mjs';
 import * as cashClose from './posCashClose.mjs';
@@ -184,12 +184,16 @@ router.get('/customers/lookup', ...sellers, handle(async (req) => {
   if (doc.length === 11 || !odoo) {
     try {
       arca = await lookupArca(doc);
+      // Provincia de ARCA como id de Odoo (null si no la reconoce).
+      if (arca) arca = { ...arca, stateId: matchArStateId(arca.province, await listArStates()) };
     } catch (err) {
       arcaError = `No se pudo consultar ARCA: ${err.message}`;
     }
   }
   return { odoo, arca, arcaError };
 }));
+
+router.get('/customers/states', ...sellers, handle(async () => ({ states: await listArStates() })));
 
 // ---- Carritos ----
 router.get('/carts', ...sellers, handle((req) => orders.listMyCarts(req.posUser)));

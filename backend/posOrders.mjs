@@ -57,6 +57,11 @@ export function orderGroups(lines) {
 
 export const joinOdooNames = (odooOrders) => (odooOrders ?? []).map((o) => o.odooOrderName).filter(Boolean).join(' + ');
 
+// Responsable inscripto o monotributista con CUIT: Factura A. Ahí la
+// provincia es la del domicilio fiscal que da ARCA.
+export const isFacturaA = (c) => String(c?.docNumber ?? '').replace(/\D/g, '').length === 11
+  && ['responsable_inscripto', 'monotributo'].includes(c?.afipResponsibility);
+
 export function validateCustomer(c, { wantsInvoice }) {
   const errors = [];
   if (!c?.name?.trim()) errors.push('Falta el nombre del cliente');
@@ -71,6 +76,10 @@ export function validateCustomer(c, { wantsInvoice }) {
   if (wantsInvoice && digits.length === 11) {
     if (!isValidCuit(digits)) errors.push('El CUIT no es válido');
     else if (!c.afipResponsibility) errors.push('Para facturar a un CUIT falta la condición de IVA (buscalo en ARCA)');
+  }
+  if (!c?.stateId) errors.push('Falta la provincia del cliente');
+  else if (wantsInvoice && isFacturaA(c) && c.arcaStateId && Number(c.stateId) !== Number(c.arcaStateId)) {
+    errors.push('Para Factura A la provincia tiene que ser la de ARCA');
   }
   return errors;
 }
@@ -627,6 +636,7 @@ const cleanCustomer = (c) => ({
   docNumber: String(c.docNumber).replace(/\D/g, ''), name: c.name.trim(), phone: c.phone.trim(), email: c.email.trim(),
   street: c.street?.trim() || '', city: c.city?.trim() || '', zip: c.zip?.trim() || '',
   afipResponsibility: c.afipResponsibility ?? null, fromArca: Boolean(c.fromArca),
+  stateId: Number(c.stateId) || null, arcaStateId: Number(c.arcaStateId) || null,
   odooPartnerId: c.odooPartnerId ?? null, tagIds: Array.isArray(c.tagIds) ? c.tagIds.map(Number) : [],
 });
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildPartnerVals, partnerUpdate, buildOdooOrderLines, splitByOrigin, pickupLabelFor, deliveryNoteFor, orderNoteFor,
   planOdooOrders, shippingPartnerKindFor, firstLegMoves, alignFirstLegMoves, findSaleOrdersByRef, readOrderStates, pickDirectMethodLine, findDirectPaymentMethodLineId,
-  USD_CURRENCY_ID, readOdooUsdRate, writeOdooUsdRate,
+  USD_CURRENCY_ID, readOdooUsdRate, writeOdooUsdRate, matchArStateId,
 } from '../posOdoo.mjs';
 import { DEFAULT_LOCALES, DEFAULT_SETTINGS } from '../posConfig.mjs';
 
@@ -15,6 +15,40 @@ const customer = {
   docNumber: '30712345671', name: 'Muebles SA', phone: '1155556666', email: 'compras@muebles.com',
   street: 'Av. Siempreviva 742', city: 'CABA', zip: '1428', afipResponsibility: 'responsable_inscripto', fromArca: true,
 };
+const arStates = [
+  { id: 553, name: 'Ciudad Autónoma de Buenos Aires', code: 'C', countryId: 10 },
+  { id: 554, name: 'Buenos Aires', code: 'B', countryId: 10 },
+  { id: 560, name: 'Entre Ríos', code: 'E', countryId: 10 },
+  { id: 570, name: 'Santiago Del Estero', code: 'G', countryId: 10 },
+  { id: 571, name: 'Tierra del Fuego', code: 'V', countryId: 10 },
+];
+const idsWithStates = { ...ids, arStates };
+const withState = { ...customer, stateId: 553 };
+
+test('matchArStateId: la provincia de ARCA a la provincia de Odoo', () => {
+  assert.equal(matchArStateId('CIUDAD AUTONOMA BUENOS AIRES', arStates), 553);
+  assert.equal(matchArStateId('CAPITAL FEDERAL', arStates), 553);
+  assert.equal(matchArStateId('BUENOS AIRES', arStates), 554);
+  assert.equal(matchArStateId('ENTRE RIOS', arStates), 560);
+  assert.equal(matchArStateId('SANTIAGO DEL ESTERO', arStates), 570);
+  assert.equal(matchArStateId('TIERRA DEL FUEGO, ANTARTIDA E ISLAS DEL ATLANTICO SUR', arStates), 571);
+  assert.equal(matchArStateId('', arStates), null);
+  assert.equal(matchArStateId('NARNIA', arStates), null);
+});
+
+test('buildPartnerVals: provincia y país', () => {
+  const vals = buildPartnerVals(withState, idsWithStates);
+  assert.equal(vals.state_id, 553);
+  assert.equal(vals.country_id, 10);
+  assert.equal(buildPartnerVals(customer, idsWithStates).state_id, undefined);
+});
+
+test('partnerUpdate: la provincia elegida se guarda si cambia', () => {
+  const existing = { name: 'Muebles SA', email: 'compras@muebles.com', phone: '1', street: 'Av. Siempreviva 742', city: 'CABA', zip: '1428', l10n_ar_afip_responsibility_type_id: [1, 'RI'] };
+  assert.deepEqual(partnerUpdate({ ...existing, state_id: false, country_id: false }, withState, idsWithStates), { state_id: 553, country_id: 10 });
+  assert.deepEqual(partnerUpdate({ ...existing, state_id: [554, 'Buenos Aires'], country_id: [10, 'Argentina'] }, withState, idsWithStates), { state_id: 553 });
+  assert.equal(partnerUpdate({ ...existing, state_id: [553, 'CABA'], country_id: [10, 'Argentina'] }, withState, idsWithStates), null);
+});
 
 test('buildPartnerVals: CUIT con datos de ARCA queda listo para Factura A', () => {
   const vals = buildPartnerVals(customer, ids);

@@ -40,9 +40,37 @@ export async function findResponsibilityIds() {
 }
 
 async function allIds() {
-  const [types, responsibility] = await Promise.all([findIdentificationTypeIds(), findResponsibilityIds()]);
-  return { ...types, responsibility };
+  const [types, responsibility, arStates] = await Promise.all([findIdentificationTypeIds(), findResponsibilityIds(), listArStates()]);
+  return { ...types, responsibility, arStates };
 }
+
+// Provincias de Argentina en Odoo (desplegable del cliente). Una vez por proceso.
+let arStatesCache = null;
+export async function listArStates() {
+  if (arStatesCache) return arStatesCache;
+  const rows = await callKwReadWithRetry('res.country.state', 'search_read', [
+    [['country_id.code', '=', 'AR']],
+  ], { fields: ['id', 'name', 'code', 'country_id'], order: 'name' });
+  arStatesCache = rows.map((r) => ({ id: r.id, name: r.name, code: r.code, countryId: r.country_id?.[0] ?? null }));
+  return arStatesCache;
+}
+
+const stateKey = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase()
+  .replace(/[^A-Z ]/g, ' ').split(/\s+/).filter((w) => w && !['DE', 'DEL', 'LA', 'E'].includes(w)).join(' ');
+
+// descripcionProvincia de ARCA ("CIUDAD AUTONOMA BUENOS AIRES", "ENTRE RIOS")
+// → id de la provincia en Odoo. null si no la reconoce. Puro.
+export function matchArStateId(province, states) {
+  const key = stateKey(province);
+  if (!key) return null;
+  if (/^(CIUDAD|CAPITAL)\b/.test(key)) return states.find((s) => s.code === 'C')?.id ?? null;
+  const exact = states.find((s) => s.code !== 'C' && stateKey(s.name) === key);
+  if (exact) return exact.id;
+  const prefix = states.find((s) => s.code !== 'C' && (key.startsWith(`${stateKey(s.name)} `) || stateKey(s.name).startsWith(`${key} `)));
+  return prefix?.id ?? null;
+}
+
+const countryOfState = (stateId, ids) => (ids.arStates ?? []).find((s) => s.id === Number(stateId))?.countryId ?? null;
 
 function responsibilityCode(customer) {
   if (customer.afipResponsibility) return customer.afipResponsibility;
@@ -56,6 +84,11 @@ export function buildPartnerVals(customer, ids) {
   const code = responsibilityCode(customer);
   if (code && ids.responsibility[code]) vals.l10n_ar_afip_responsibility_type_id = ids.responsibility[code];
   for (const field of ['street', 'city', 'zip']) if (customer[field]) vals[field] = customer[field];
+  if (customer.stateId) {
+    vals.state_id = Number(customer.stateId);
+    const country = countryOfState(customer.stateId, ids);
+    if (country) vals.country_id = country;
+  }
   return vals;
 }
 
@@ -75,10 +108,16 @@ export function partnerUpdate(existing, customer, ids) {
   if (wanted && (customer.fromArca || !current) && wanted !== current) update.l10n_ar_afip_responsibility_type_id = wanted;
   if (customer.email && customer.email.toLowerCase() !== (existing.email || '').toLowerCase()) update.email = customer.email;
   if (!existing.phone && customer.phone) update.phone = customer.phone;
+  // La provincia la eligió la caja (o vino de ARCA): se guarda si cambió.
+  if (customer.stateId && Number(customer.stateId) !== (existing.state_id?.[0] ?? null)) {
+    update.state_id = Number(customer.stateId);
+    const country = countryOfState(customer.stateId, ids);
+    if (country && !existing.country_id) update.country_id = country;
+  }
   return Object.keys(update).length ? update : null;
 }
 
-const PARTNER_FIELDS = ['id', 'name', 'email', 'phone', 'street', 'city', 'zip', 'category_id', 'l10n_ar_afip_responsibility_type_id'];
+const PARTNER_FIELDS = ['id', 'name', 'email', 'phone', 'street', 'city', 'zip', 'category_id', 'l10n_ar_afip_responsibility_type_id', 'state_id', 'country_id'];
 const CODE_BY_NAME = Object.fromEntries(Object.entries(AFIP_RESPONSIBILITY_NAMES).map(([code, name]) => [name, code]));
 
 export async function findPartnerForLookup(docNumber) {
@@ -89,6 +128,7 @@ export async function findPartnerForLookup(docNumber) {
   return {
     id: p.id, name: p.name, email: p.email || '', phone: p.phone || '', street: p.street || '', city: p.city || '', zip: p.zip || '',
     afipResponsibility: CODE_BY_NAME[p.l10n_ar_afip_responsibility_type_id?.[1]] ?? null, tagIds: p.category_id ?? [],
+    stateId: p.state_id?.[0] ?? null,
   };
 }
 
