@@ -521,7 +521,7 @@ test('planInvoicePayments: un cobro por medio real, con su diario; el saldo a fa
     { methodId: 'efectivo', amount: 4000 }, { methodId: 'transferencia', amount: 3000 }, { methodId: 'saldo', amount: 3000 },
   ] };
   assert.deepEqual(planInvoicePayments(order, payCtx().methodsById, DEFAULT_LOCALES[0]).map((p) => [p.key, p.journalId, p.amount]), [
-    ['efectivo:', 54, 4000], ['transferencia:', 7, 3000],
+    ['efectivo:', 54, 4000], ['transferencia:', 35, 3000],
   ]);
   const single = planInvoicePayments({ totals: { total: 1598.08 }, payments: [{ methodId: 'credito', detailId: '3', amount: null }] }, payCtx().methodsById, DEFAULT_LOCALES[1]);
   assert.deepEqual(single, [{ key: 'credito:3', label: 'Tarjeta crédito', journalId: 35, amount: 1598.08 }]);
@@ -536,7 +536,7 @@ test('payInvoiceStep: registra lo cobrado hasta lo abierto, cubre centavos y no 
   };
   const order = { id: 'o1', number: 'LL-0016', totals: { collect: 5595.76, total: 5595.76 }, payments: [{ methodId: 'transferencia', amount: null }] };
   assert.deepEqual(await payInvoiceStep(order, 400, payCtx(), deps), []);
-  assert.deepEqual(calls.filter((c) => c[0] === 'pay'), [['pay', 400, 7, 5595.75]]);
+  assert.deepEqual(calls.filter((c) => c[0] === 'pay'), [['pay', 400, 35, 5595.75]]);
   calls.length = 0;
   await payInvoiceStep({ ...order, odooPayments: { 'transferencia:': { amount: 5595.75 } } }, 400, payCtx(), deps);
   assert.equal(calls.length, 0);

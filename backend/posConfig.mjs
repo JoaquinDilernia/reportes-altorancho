@@ -333,7 +333,8 @@ export function isInternalJournal(journalId, locales, settings) {
 // Diario de Odoo donde se registra el cobro de cada medio (la factura queda
 // paga). 'local' = la caja del local (cashJournalId). Ids verificados el
 // 2026-11-03: Banco Galicia Cta Cte $ 7, Mercado Pago 35, GoCuotas 47.
-export const DEFAULT_PAYMENT_JOURNALS = { efectivo: 'local', transferencia: 7, debito: 35, credito: 35, gocuotas: 47 };
+// 2026-12-15: transferencia a Mercado Pago (los clientes transfieren al alias de MP).
+export const DEFAULT_PAYMENT_JOURNALS = { efectivo: 'local', transferencia: 35, debito: 35, credito: 35, gocuotas: 47 };
 const withMethodDefaults = (m) => ({ ...m, odooJournal: m.odooJournal !== undefined ? m.odooJournal : DEFAULT_PAYMENT_JOURNALS[m.id] ?? null });
 
 export function paymentJournalId(method, locale) {
