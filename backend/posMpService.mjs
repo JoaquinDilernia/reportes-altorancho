@@ -25,6 +25,10 @@ export const isTransferKey = (key) => key.startsWith(`${TRANSFER_METHOD_ID}:`);
 // ¿Alguna transferencia de order.mp sin acreditar (pendiente, dudosa o no encontrada)?
 export const hasUnverifiedTransfer = (mp) => Object.entries(mp ?? {})
   .some(([key, r]) => isTransferKey(key) && !CLEARED_TRANSFER_STATUSES.includes(r?.status));
+// La venta sigue en el cruce (mpOpen) mientras algún cobro no esté cerrado o
+// sus remitos lleven el aviso de transferencia pendiente sin sacar.
+export const computeMpOpen = (order) => Object.values(order?.mp ?? {}).some((r) => !CLOSED_MP_STATUSES.includes(r?.status))
+  || Boolean(order?.pickingWarningOn && !order?.pickingWarningCleared);
 
 const MIN = 60_000;
 const MAX_LOOKBACK_DAYS = 7;
@@ -81,9 +85,10 @@ async function fetchPool(entries, { mp, soldAt, confirmedAt, now }) {
 
 // { [key]: { status, paymentId?, candidates?, checkedAt, deadline?, error? } }.
 // `usedIds`: Set de ids ya ligados a otras órdenes, o función async (ids) → Set
-// para leer solo los candidatos. Nunca tira: si Mercado Pago falla, pendiente.
-export async function checkOrderMp(order, { mp, locale, methodsById, usedIds = new Set(), now = new Date() }) {
-  const entries = mpPaymentsOf(order, methodsById);
+// para leer solo los candidatos. `keys`: solo cruza esos cobros (los demás ni
+// se consultan ni toman pagos). Nunca tira: si Mercado Pago falla, pendiente.
+export async function checkOrderMp(order, { mp, locale, methodsById, usedIds = new Set(), now = new Date(), keys = null }) {
+  const entries = mpPaymentsOf(order, methodsById).filter((e) => !keys || keys.has(e.key));
   if (!entries.length) return {};
   const at = new Date(now);
   const checkedAt = at.toISOString();
@@ -158,7 +163,7 @@ export function planMpConfirm(order, entries, results, { owners, acceptPendingTr
     .filter((id) => id && !keep.has(id) && owners.get(id) === order.id);
   return {
     mp, link, unlink: [...new Set(unlink)],
-    mpOpen: Object.values(mp).some((r) => !CLOSED_MP_STATUSES.includes(r.status)),
+    mpOpen: computeMpOpen({ ...order, mp }),
     mpPendingAccepted: unverifiedTransfer && acceptPendingTransfer,
   };
 }
@@ -177,6 +182,12 @@ export async function releaseMpLinks(order, db) {
     console.warn(`[mp] no se pudieron soltar los pagos de Mercado Pago de ${order.id}: ${err.message}`);
     return { released: [], error: err.message };
   }
+}
+
+// Se puso el aviso de transferencia pendiente en los remitos: la tarea de
+// Mercado Pago lo saca cuando se acrediten (y hasta entonces la venta sigue en el cruce).
+export async function markPickingWarningOn(orderId, db = getDb()) {
+  await db.collection(ORDERS).doc(orderId).update({ pickingWarningOn: true, pickingWarningCleared: false, mpOpen: true, updatedAt: new Date() });
 }
 
 // Ids que la transacción tiene que leer de pos_mp_links.

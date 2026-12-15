@@ -8,7 +8,7 @@ import { getLocale, getPaymentMethodsById } from './posConfig.mjs';
 import { setPickingWarning } from './posOdoo.mjs';
 import {
   checkOrderMp, loadUsedMpIds, defaultMpClient, isTransferKey, hasUnverifiedTransfer,
-  MP_LINKS, MP_UNAVAILABLE, CLOSED_MP_STATUSES,
+  computeMpOpen, MP_LINKS, MP_UNAVAILABLE,
 } from './posMpService.mjs';
 
 const ORDERS = 'pos_orders';
@@ -30,9 +30,14 @@ async function recheckOrder(order, deps, ctx, now, res) {
   const open = Object.entries(order.mp ?? {}).filter(([, r]) => r?.status === 'pendiente');
   if (!open.length) return null;
   res.checked += 1;
+  // Los pagos que ya tienen los otros cobros de esta venta tampoco se usan
+  // (loadUsedMpIds deja afuera los links propios), y solo se cruzan los pendientes.
+  const own = Object.values(order.mp ?? {}).filter((r) => r?.status !== 'pendiente').map((r) => r?.paymentId)
+    .filter(Boolean).map(String);
   const found = await checkOrderMp(order, {
     mp: deps.mp, locale: await ctx.locale(order.localId), methodsById: await ctx.methodsById(), now,
-    usedIds: (ids) => deps.loadUsedMpIds(ids, order.id),
+    keys: new Set(open.map(([key]) => key)),
+    usedIds: async (ids) => new Set([...await deps.loadUsedMpIds(ids, order.id), ...own]),
   });
   const checkedAt = now.toISOString();
   const changes = {};
@@ -98,10 +103,10 @@ export async function runMpCycle(deps, now = new Date()) {
         res.expired += out.expired;
         mp = saved?.mp ?? { ...order.mp, ...out.changes };
       }
-      // Confirmada con la transferencia sin acreditar (lleva el aviso en los
-      // remitos): con todas acreditadas se saca y se anota; si Odoo falla, se
-      // reintenta en la próxima vuelta.
-      if (order.mpPendingAccepted && !order.pickingWarningCleared && !hasUnverifiedTransfer(mp)) {
+      // Los remitos llevan el aviso de transferencia pendiente: con todas
+      // acreditadas (o resueltas) se saca y se anota; si Odoo falla, se
+      // reintenta en la próxima vuelta (mpOpen sigue en true hasta sacarlo).
+      if (order.pickingWarningOn && !order.pickingWarningCleared && !hasUnverifiedTransfer(mp)) {
         const names = (order.odooOrders ?? []).map((o) => o.odooOrderName).filter(Boolean);
         await deps.setPickingWarning(names, false);
         await deps.saveOrderMp(order.id, { pickingWarningCleared: true });
@@ -121,13 +126,13 @@ export async function listOpenMpOrders(db = getDb()) {
   return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 }
 
-// Liga el pago a la venta en una transacción: libre o ya de esta venta → true;
-// de otra venta → false (no se toma).
+// Liga el pago al cobro en una transacción: libre o ya de este mismo cobro →
+// true; de otra venta o de otro cobro de esta venta → false (no se toma).
 export function linkMpPayment(db, orderId, key, paymentId) {
   const ref = db.collection(MP_LINKS).doc(String(paymentId));
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
-    if (snap.exists) return snap.data().orderId === orderId;
+    if (snap.exists) return snap.data().orderId === orderId && snap.data().key === key;
     tx.set(ref, { orderId, key, createdAt: new Date() });
     return true;
   });
@@ -136,7 +141,7 @@ export function linkMpPayment(db, orderId, key, paymentId) {
 // Guarda lo que cambió la tarea: `mpOpen` (venta anulada), `pickingWarningCleared`
 // (se sacó el aviso de los remitos) o `mp` con los cobros re-buscados. De `mp`
 // solo pisa los cobros que siguen pendientes (lo que resolvió administración
-// mientras tanto queda) y recalcula mpOpen.
+// mientras tanto queda). mpOpen se recalcula (computeMpOpen) salvo que venga dado.
 export function saveOrderMpChanges(db, orderId, { mp: changes = null, ...flags } = {}) {
   const ref = db.collection(ORDERS).doc(orderId);
   return db.runTransaction(async (tx) => {
@@ -146,14 +151,17 @@ export function saveOrderMpChanges(db, orderId, { mp: changes = null, ...flags }
     if (!changes) {
       const patch = {};
       if ('mpOpen' in flags) patch.mpOpen = Boolean(flags.mpOpen);
-      if ('pickingWarningCleared' in flags) patch.pickingWarningCleared = Boolean(flags.pickingWarningCleared);
+      if ('pickingWarningCleared' in flags) {
+        patch.pickingWarningCleared = Boolean(flags.pickingWarningCleared);
+        if (!('mpOpen' in flags)) patch.mpOpen = computeMpOpen({ ...cur, ...patch });
+      }
       tx.update(ref, { ...patch, updatedAt: new Date() });
       return { id: orderId, ...cur, ...patch };
     }
     if (cur.status !== 'confirmado') return { id: orderId, ...cur };
     const mp = { ...(cur.mp ?? {}) };
     for (const [key, r] of Object.entries(changes)) if (mp[key]?.status === 'pendiente') mp[key] = r;
-    const open = Object.values(mp).some((r) => !CLOSED_MP_STATUSES.includes(r?.status));
+    const open = computeMpOpen({ ...cur, mp });
     tx.update(ref, { mp, mpOpen: open, updatedAt: new Date() });
     return { id: orderId, ...cur, mp, mpOpen: open };
   });

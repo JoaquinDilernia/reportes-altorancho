@@ -1157,9 +1157,15 @@ test('odooPaymentOf: la clave, y transferencia:#1 cae en la vieja transferencia:
 test('runPostConfirmSteps: transferencia sin verificar → aviso en los remitos después de la nota de entrega; si falla, aviso y no tira', async () => {
   const odooOrders = [{ group: 'local', odooOrderId: 9000, odooOrderName: 'S9000' }, { group: 'rolon', odooOrderId: 9001, odooOrderName: 'S9001' }];
   const pending = { ...baseOrder(), status: 'confirmado', odooOrders, mp: { 'transferencia:#1': { status: 'pendiente' }, 'debito:': { status: 'verificado' } } };
-  const { deps, calls } = fakeDeps({ writePickingNotes: async () => { calls.push(['writePickingNotes']); }, setPickingWarning: async (...args) => { calls.push(['setPickingWarning', ...args]); } });
+  const { deps, calls } = fakeDeps({
+    writePickingNotes: async () => { calls.push(['writePickingNotes']); },
+    markPickingWarningOn: async (id) => { calls.push(['markPickingWarningOn', id]); },
+    setPickingWarning: async (...args) => { calls.push(['setPickingWarning', ...args]); },
+  });
   await runPostConfirmSteps(pending, 'Caja', ctx, deps);
   const names = calls.map((c) => c[0]);
+  assert.deepEqual(named(calls, 'markPickingWarningOn'), [['markPickingWarningOn', pending.id]]);
+  assert.ok(names.indexOf('markPickingWarningOn') < names.indexOf('setPickingWarning'), 'se anota antes de ponerla: la tarea la saca seguro');
   assert.deepEqual(named(calls, 'setPickingWarning'), [['setPickingWarning', ['S9000', 'S9001'], true]]);
   assert.ok(names.lastIndexOf('writePickingNotes') < names.indexOf('setPickingWarning'), 'la nota de entrega pisa la nota: el aviso va después');
   // Transferencias verificadas (o sin transferencia): no se llama.

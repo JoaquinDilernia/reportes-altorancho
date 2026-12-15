@@ -21,7 +21,7 @@ import { paymentsOf, addSessionMovementOnce } from './posCash.mjs';
 import { todayArg } from './posReturnsOdoo.mjs';
 import { deactivateGiftCards, markGiftCardsUsed, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
 import { receiveGiftStock } from './posGiftStock.mjs';
-import { hasUnverifiedTransfer } from './posMpService.mjs';
+import { hasUnverifiedTransfer, markPickingWarningOn } from './posMpService.mjs';
 
 const RETRY_EVERY_MS = 3 * 60 * 1000;
 
@@ -114,7 +114,7 @@ function defaultDeps() {
     confirmSaleOrder: odoo.confirmSaleOrder,
     markOrderConfirmed: orders.markOrderConfirmed, getOrder: orders.getOrder,
     alignFirstLegMoves: odoo.alignFirstLegMoves, validateTwoStep, writePickingNotes: odoo.writePickingNotes,
-    setPickingWarning: odoo.setPickingWarning,
+    setPickingWarning: odoo.setPickingWarning, markPickingWarningOn: (orderId) => markPickingWarningOn(orderId),
     markLinesDelivered: orders.markLinesDelivered, setOrderWarning: orders.setOrderWarning,
     clearPostConfirmPending: orders.clearPostConfirmPending,
     invoice: (order, locale, options) => invoicePosOrder(order, locale, undefined, options),
@@ -334,10 +334,12 @@ export async function runPostConfirmSteps(order, user, ctx, deps = defaultDeps()
   }
 
   // 3c. Transferencia sin acreditar: aviso a logística en los remitos (después
-  // de la nota de entrega, que la reescribe). La tarea de Mercado Pago lo saca.
+  // de la nota de entrega, que la reescribe). La tarea de Mercado Pago lo saca:
+  // primero se anota en la venta (pickingWarningOn) para que lo saque seguro.
   if (deps.setPickingWarning && hasUnverifiedTransfer(order.mp)) {
     const names = odooOrders.map((o) => o.odooOrderName).filter(Boolean);
     try {
+      if (deps.markPickingWarningOn) await deps.markPickingWarningOn(order.id);
       await deps.setPickingWarning(names, true);
     } catch (err) {
       warnings.push(`No se pudo poner "${odoo.PICKING_WARNING}" en los remitos de ${names.join(', ')} (${err.message}): agregalo en Odoo`);
