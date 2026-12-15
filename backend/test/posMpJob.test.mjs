@@ -302,3 +302,171 @@ test('runMpCycle: transferencia resuelta por administración → la venta sigue 
   assert.equal(after.mpOpen, false);
   assert.deepEqual(await listOpenMpOrders(db), []);
 });
+
+// ---- Conciliación (Task 7): Odoo falso, nunca se toca producción ----
+// Recibos de Odoo de la venta (odooPayments) y la conciliación inyectada.
+function fakeReconcile({ lines = {}, payments = {}, failWrite = null } = {}) {
+  const calls = [];
+  return {
+    calls,
+    reconcile: {
+      findStatementLine: async (mpId) => { calls.push(['findStatementLine', mpId]); return lines[mpId] ?? null; },
+      readOdooPayment: async (id) => { calls.push(['readOdooPayment', id]); return payments[id] ?? null; },
+      reconcileStatementLine: async (args) => {
+        calls.push(['reconcileStatementLine', args]);
+        if (failWrite) throw failWrite;
+      },
+    },
+  };
+}
+const verifiedOrder = (extra = {}) => transferOrder({
+  pickingWarningCleared: true,
+  mp: { 'transferencia:#1': { status: 'verificado', paymentId: '900', amount: 10000, checkedAt: '2026-12-15T17:30:00.000Z', deadline } },
+  odooPayments: { 'transferencia:#1': { journalId: 35, amount: 10000, paymentId: 77 } },
+  ...extra,
+});
+
+test('runMpCycle: verificado + línea importada → conciliado; si todos los cobros MP de la orden quedan conciliados → mpOpen false', async () => {
+  const db = createFakeFirestore();
+  // Transferencia (clave vieja `transferencia:` en odooPayments) y débito, los dos verificados.
+  const order = verifiedOrder({
+    payments: [{ methodId: 'transferencia', amount: 10000 }, { methodId: 'debito', detailId: '', amount: 5000 }],
+    totals: { collect: 15000, total: 15000 },
+    mp: {
+      'transferencia:#1': { status: 'verificado', paymentId: '900', amount: 10000, deadline },
+      'debito:': { status: 'verificado', paymentId: '901', amount: 5000 },
+    },
+    odooPayments: { 'transferencia:': { journalId: 35, amount: 10000, paymentId: 77 }, 'debito:': { journalId: 35, amount: 4999.5, paymentId: 78 } },
+  });
+  const { id, ...data } = order;
+  await db.collection('pos_orders').doc(id).set(data);
+  const payments = { 77: { id: 77, state: 'posted', amount: 10000 }, 78: { id: 78, state: 'posted', amount: 4999.5 } };
+  const mpClient = fakeMp([mpPay('900'), mpPay('901', { amount: 5000, kind: 'posnet' })]);
+  const depsWith = (lines) => {
+    const fake = fakeReconcile({ lines, payments });
+    return {
+      fake,
+      deps: {
+        ...defaultMpDeps(db), mp: mpClient, reconcile: fake.reconcile,
+        getPaymentMethodsById: async () => methodsById,
+        getLocale: async (lid) => DEFAULT_LOCALES.find((l) => l.id === lid),
+        setPickingWarning: async () => { throw new Error('no debería tocar los remitos'); },
+      },
+    };
+  };
+
+  // Primera vuelta: Nancy importó solo la transferencia → conciliada; el débito espera.
+  const first = depsWith({ 900: { id: 5, amount: 10000, isReconciled: false } });
+  const r1 = await runMpCycle(first.deps, new Date('2026-12-16T10:00:00-03:00'));
+  assert.deepEqual(r1, { checked: 0, verified: 0, expired: 0, reconciled: 1, errors: [] });
+  assert.deepEqual(first.fake.calls.filter((c) => c[0] === 'reconcileStatementLine'), [['reconcileStatementLine', { statementLineId: 5, paymentId: 77 }]]);
+  let after = (await db.collection('pos_orders').doc('o1').get()).data();
+  assert.equal(after.mp['transferencia:#1'].status, 'conciliado');
+  assert.equal(after.mp['transferencia:#1'].paymentId, '900');
+  assert.equal(after.mp['debito:'].status, 'verificado');
+  assert.equal(after.mpOpen, true);
+
+  // Segunda vuelta: aparece el débito ($0,50 de diferencia con el recibo) → conciliado con ajuste y la venta sale del cruce.
+  const second = depsWith({ 901: { id: 6, amount: 5000, isReconciled: false } });
+  const r2 = await runMpCycle(second.deps, new Date('2026-12-17T10:00:00-03:00'));
+  assert.deepEqual(r2, { checked: 0, verified: 0, expired: 0, reconciled: 1, errors: [] });
+  assert.deepEqual(second.fake.calls.filter((c) => c[0] === 'reconcileStatementLine'), [['reconcileStatementLine', { statementLineId: 6, paymentId: 78, writeoffAccountId: 141 }]]);
+  assert.ok(!second.fake.calls.some((c) => c[1] === '900'), 'la conciliada no se vuelve a buscar');
+  after = (await db.collection('pos_orders').doc('o1').get()).data();
+  assert.equal(after.mp['debito:'].status, 'conciliado');
+  assert.equal(after.mpOpen, false);
+  assert.deepEqual(await listOpenMpOrders(db), []);
+});
+
+test('runMpCycle: pago devuelto en Mercado Pago (status refunded/cancelled) → devuelto, sin conciliar', async () => {
+  for (const status of ['refunded', 'cancelled', 'charged_back']) {
+    const fake = fakeReconcile({ lines: { 900: { id: 5, amount: 10000, isReconciled: false } }, payments: { 77: { id: 77, state: 'posted', amount: 10000 } } });
+    const { deps, saved } = fakeDeps([verifiedOrder()], { mp: fakeMp([mpPay('900', { status })]) });
+    deps.reconcile = fake.reconcile;
+    const res = await runMpCycle(deps, new Date('2026-12-16T10:00:00-03:00'));
+    assert.deepEqual(res, { checked: 0, verified: 0, expired: 0, reconciled: 0, errors: [] });
+    assert.deepEqual(fake.calls.filter((c) => c[0] === 'reconcileStatementLine'), [], status);
+    const entry = saved.get('o1').mp['transferencia:#1'];
+    assert.equal(entry.status, 'devuelto', status);
+    assert.equal(entry.paymentId, '900');
+    assert.equal(entry.mpStatus, status);
+  }
+});
+
+test('runMpCycle: conciliar — sin línea espera; monto distinto → dudoso; recibo cancelado → resuelto (venta anulada)', async () => {
+  const lines = { 900: { id: 5, amount: 10000, isReconciled: false } };
+  // Sin línea: queda verificado, sin guardar nada.
+  const waiting = fakeDeps([verifiedOrder()], { mp: fakeMp([mpPay('900')]) });
+  waiting.deps.reconcile = fakeReconcile({ payments: { 77: { id: 77, state: 'posted', amount: 10000 } } }).reconcile;
+  assert.deepEqual(await runMpCycle(waiting.deps, new Date('2026-12-16T10:00:00-03:00')), { checked: 0, verified: 0, expired: 0, reconciled: 0, errors: [] });
+  assert.deepEqual(named(waiting.calls, 'saveOrderMp'), []);
+  // $2 de diferencia: dudoso con el pago como candidato, sin escribir en Odoo.
+  const off = fakeReconcile({ lines, payments: { 77: { id: 77, state: 'posted', amount: 9998 } } });
+  const doubt = fakeDeps([verifiedOrder()], { mp: fakeMp([mpPay('900')]) });
+  doubt.deps.reconcile = off.reconcile;
+  await runMpCycle(doubt.deps, new Date('2026-12-16T10:00:00-03:00'));
+  const d = doubt.saved.get('o1').mp['transferencia:#1'];
+  assert.equal(d.status, 'dudoso');
+  assert.deepEqual(d.candidates, ['900']);
+  assert.match(d.error, /no coincide/);
+  assert.deepEqual(off.calls.filter((c) => c[0] === 'reconcileStatementLine'), []);
+  // Recibo cancelado en Odoo: sale del cruce sin tocar la línea.
+  const cancel = fakeReconcile({ lines, payments: { 77: { id: 77, state: 'cancel', amount: 10000 } } });
+  const annulled = fakeDeps([verifiedOrder()], { mp: fakeMp([mpPay('900')]) });
+  annulled.deps.reconcile = cancel.reconcile;
+  await runMpCycle(annulled.deps, new Date('2026-12-16T10:00:00-03:00'));
+  const a = annulled.saved.get('o1').mp['transferencia:#1'];
+  assert.equal(a.status, 'resuelto');
+  assert.equal(a.resolvedReason, 'Venta anulada');
+  assert.deepEqual(cancel.calls.filter((c) => c[0] === 'findStatementLine' || c[0] === 'reconcileStatementLine'), []);
+});
+
+test('runMpCycle: conciliar — sin recibo de Odoo o si Odoo falla, queda verificado, se cuenta y sigue con las otras', async () => {
+  const other = verifiedOrder({ id: 'o3', number: 'BL-0003' });
+  const fake = fakeReconcile({
+    lines: { 900: { id: 5, amount: 10000, isReconciled: false } },
+    payments: { 77: { id: 77, state: 'posted', amount: 10000 } },
+    failWrite: new Error('Conciliación por API pendiente de la prueba técnica (Task 6)'),
+  });
+  const { deps, saved, calls } = fakeDeps([verifiedOrder({ odooPayments: { 'transferencia:#1': { journalId: 35, amount: 10000 } } }), other], { mp: fakeMp([mpPay('900')]) });
+  deps.reconcile = fake.reconcile;
+  const res = await runMpCycle(deps, new Date('2026-12-16T10:00:00-03:00'));
+  assert.deepEqual(res.errors, ['BL-0001: Falta el recibo de Odoo', 'BL-0003: Conciliación por API pendiente de la prueba técnica (Task 6)']);
+  assert.equal(res.reconciled, 0);
+  assert.equal(saved.get('o1').mp['transferencia:#1'].status, 'verificado');
+  assert.equal(saved.get('o3').mp['transferencia:#1'].status, 'verificado');
+  assert.deepEqual(named(calls, 'saveOrderMp'), []);
+});
+
+test('defaultMpDeps: la conciliación solo se arma con { reconcile: true } (MP_RECONCILE=1)', () => {
+  const db = createFakeFirestore();
+  assert.equal(defaultMpDeps(db).reconcile, null);
+  const on = defaultMpDeps(db, { reconcile: true }).reconcile;
+  assert.equal(typeof on.findStatementLine, 'function');
+  assert.equal(typeof on.readOdooPayment, 'function');
+  assert.equal(typeof on.reconcileStatementLine, 'function');
+});
+
+test('saveOrderMpChanges: con from verificado solo pisa el cobro si sigue verificado con el mismo pago', async () => {
+  const db = createFakeFirestore();
+  await db.collection('pos_orders').doc('o1').set({
+    status: 'confirmado', mpOpen: true,
+    mp: {
+      'transferencia:#1': { status: 'verificado', paymentId: '900' },
+      'debito:': { status: 'verificado', paymentId: '905' },
+      'credito:': { status: 'resuelto', paymentId: '906' },
+    },
+  });
+  await saveOrderMpChanges(db, 'o1', {
+    from: 'verificado',
+    mp: {
+      'transferencia:#1': { status: 'conciliado', paymentId: '900' },
+      'debito:': { status: 'conciliado', paymentId: '901' },
+      'credito:': { status: 'conciliado', paymentId: '906' },
+    },
+  });
+  const data = (await db.collection('pos_orders').doc('o1').get()).data();
+  assert.equal(data.mp['transferencia:#1'].status, 'conciliado');
+  assert.equal(data.mp['debito:'].status, 'verificado', 'administración le cambió el pago: no se pisa');
+  assert.equal(data.mp['credito:'].status, 'resuelto');
+});

@@ -37,7 +37,7 @@ import { jsonExceptBigBodies } from './posWebReturnsRoutes.mjs';
 import { seedSuperadminIfNeeded } from './posAuth.mjs';
 import { seedPosConfigIfNeeded } from './posConfig.mjs';
 import { dailyFxJob } from './posFx.mjs';
-import { runScheduledMpCycle } from './posMpJob.mjs';
+import { runScheduledMpCycle, defaultMpDeps } from './posMpJob.mjs';
 import { startPosAutoRetry } from './posConfirm.mjs';
 import { backgroundJobsEnabled, assertSafeDevEnv } from './runtimeFlags.mjs';
 import { syncProducts } from './sync/products.mjs';
@@ -628,8 +628,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && reportesJobs) {
     cron.schedule('0 9 * * *', () => dailyFxJob().catch((err) => console.error('[fx]', err.message)), { timezone: 'America/Argentina/Buenos_Aires' });
     // Mercado Pago: re-busca los cobros pendientes, vence los que pasaron el plazo y saca el
     // aviso de los remitos. Cada 15 min; si la vuelta anterior sigue corriendo, se saltea.
+    // Conciliar en Odoo solo con MP_RECONCILE=1 (apagado hasta la prueba técnica, Task 6).
     if (process.env.MP_ACCESS_TOKEN) {
-      cron.schedule('*/15 * * * *', () => runScheduledMpCycle().catch((err) => console.error('[mp]', err.message)), { timezone: 'America/Argentina/Buenos_Aires' });
+      const mpDeps = () => defaultMpDeps(undefined, { reconcile: process.env.MP_RECONCILE === '1' });
+      cron.schedule('*/15 * * * *', () => runScheduledMpCycle(mpDeps).catch((err) => console.error('[mp]', err.message)), { timezone: 'America/Argentina/Buenos_Aires' });
     }
     startPosAutoRetry();
   } else {

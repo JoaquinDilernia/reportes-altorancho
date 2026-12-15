@@ -1,11 +1,15 @@
 // Tarea programada de Mercado Pago (cada 15 minutos): vuelve a buscar los
-// cobros pendientes de las ventas confirmadas, vence los que pasaron el plazo
-// y saca el aviso "TRANSFERENCIA PENDIENTE – NO ENTREGAR" de los remitos
-// cuando las transferencias de la venta quedan acreditadas. Nunca frena nada:
-// un error de una venta se cuenta y se reintenta en la próxima vuelta.
+// cobros pendientes de las ventas confirmadas, vence los que pasaron el plazo,
+// concilia en Odoo los verificados cuya línea `Cobro <id>` ya se importó (si
+// la conciliación está prendida) y saca el aviso "TRANSFERENCIA PENDIENTE – NO
+// ENTREGAR" de los remitos cuando las transferencias de la venta quedan
+// acreditadas. Nunca frena nada: un error de una venta se cuenta y se
+// reintenta en la próxima vuelta.
 import { getDb } from './firestore.mjs';
 import { getLocale, getPaymentMethodsById } from './posConfig.mjs';
 import { setPickingWarning } from './posOdoo.mjs';
+import { odooPaymentOf } from './posConfirm.mjs';
+import { reconcileStep, defaultReconcileDeps } from './posMpOdoo.mjs';
 import {
   checkOrderMp, loadUsedMpIds, defaultMpClient, isTransferKey, hasUnverifiedTransfer,
   computeMpOpen, MP_LINKS, MP_UNAVAILABLE,
@@ -71,9 +75,57 @@ async function recheckOrder(order, deps, ctx, now, res) {
   return Object.keys(changes).length ? { changes, verified, expired } : null;
 }
 
+export const MISSING_ODOO_PAYMENT = 'Falta el recibo de Odoo';
+// Estados de Mercado Pago de un pago que se devolvió: no se concilia, va a administración.
+const REFUNDED_MP_STATUSES = ['refunded', 'cancelled', 'charged_back'];
+
+// Concilia en Odoo los cobros verificados de una venta. Devuelve los cambios a
+// guardar (o null). Cada cobro por separado: un error se cuenta, el cobro
+// queda verificado y se reintenta en la próxima vuelta.
+async function reconcileOrder(order, mp, deps, now, res) {
+  const entries = Object.entries(mp ?? {}).filter(([, r]) => r?.status === 'verificado' && r.paymentId);
+  if (!entries.length) return null;
+  const at = now.toISOString();
+  const changes = {};
+  let reconciled = 0;
+  for (const [key, entry] of entries) {
+    try {
+      // Ventas viejas sin el id del recibo: no hay contra qué conciliar.
+      const odooPaymentId = odooPaymentOf(order.odooPayments, key)?.paymentId;
+      if (!odooPaymentId) throw new Error(MISSING_ODOO_PAYMENT);
+      if (!deps.mp) throw new Error(MP_UNAVAILABLE);
+      const payment = await deps.mp.getPayment(entry.paymentId);
+      if (!payment) throw new Error(`El pago ${entry.paymentId} no aparece en Mercado Pago`);
+      if (REFUNDED_MP_STATUSES.includes(payment.status)) {
+        changes[key] = { ...entry, status: 'devuelto', mpStatus: payment.status, checkedAt: at };
+        continue;
+      }
+      const odooPayment = await deps.reconcile.readOdooPayment(odooPaymentId);
+      const out = await reconcileStep(entry, odooPayment, deps.reconcile);
+      if (out === 'conciliado') {
+        changes[key] = { ...entry, status: 'conciliado', reconciledAt: at };
+        reconciled += 1;
+      } else if (out === 'dudoso') {
+        changes[key] = {
+          ...entry, status: 'dudoso', candidates: [String(entry.paymentId)], checkedAt: at,
+          error: 'El recibo de Odoo no coincide con el monto de Mercado Pago (más de $1 de diferencia)',
+        };
+      } else if (out === 'anulado') {
+        // Recibo cancelado en Odoo (venta anulada): el cobro sale del cruce y su línea no se toca.
+        changes[key] = { ...entry, status: 'resuelto', resolvedBy: null, resolvedReason: 'Venta anulada', resolvedAt: at };
+      }
+      // 'esperando': la línea todavía no se importó; queda verificado.
+    } catch (err) {
+      res.errors.push(`${order.number ?? order.id}: ${err.message}`);
+    }
+  }
+  return Object.keys(changes).length ? { changes, reconciled } : null;
+}
+
 // Una vuelta. `deps`: { listOpenOrders, saveOrderMp, mp, loadUsedMpIds,
-// linkPayment, setPickingWarning, getPaymentMethodsById, getLocale, reconcile? }
-// (el paso de conciliar lo agrega Task 7).
+// linkPayment, setPickingWarning, getPaymentMethodsById, getLocale, reconcile }
+// (`reconcile`: { findStatementLine, readOdooPayment, reconcileStatementLine },
+// o null/ausente para no conciliar).
 export async function runMpCycle(deps, now = new Date()) {
   const res = { checked: 0, verified: 0, expired: 0, reconciled: 0, errors: [] };
   const orders = await deps.listOpenOrders();
@@ -102,6 +154,14 @@ export async function runMpCycle(deps, now = new Date()) {
         res.verified += out.verified;
         res.expired += out.expired;
         mp = saved?.mp ?? { ...order.mp, ...out.changes };
+      }
+      if (deps.reconcile) {
+        const rec = await reconcileOrder(order, mp, deps, now, res);
+        if (rec) {
+          const saved = await deps.saveOrderMp(order.id, { mp: rec.changes, from: 'verificado' });
+          res.reconciled += rec.reconciled;
+          mp = saved?.mp ?? { ...mp, ...rec.changes };
+        }
       }
       // Los remitos llevan el aviso de transferencia pendiente: con todas
       // acreditadas (o resueltas) se saca y se anota; si Odoo falla, se
@@ -139,10 +199,12 @@ export function linkMpPayment(db, orderId, key, paymentId) {
 }
 
 // Guarda lo que cambió la tarea: `mpOpen` (venta anulada), `pickingWarningCleared`
-// (se sacó el aviso de los remitos) o `mp` con los cobros re-buscados. De `mp`
-// solo pisa los cobros que siguen pendientes (lo que resolvió administración
-// mientras tanto queda). mpOpen se recalcula (computeMpOpen) salvo que venga dado.
-export function saveOrderMpChanges(db, orderId, { mp: changes = null, ...flags } = {}) {
+// (se sacó el aviso de los remitos) o `mp` con los cobros re-buscados (`from`
+// 'pendiente', por defecto) o conciliados (`from` 'verificado'). De `mp` solo
+// pisa los cobros que siguen en el estado `from` (y, si no es pendiente, con el
+// mismo pago): lo que resolvió administración mientras tanto queda.
+// mpOpen se recalcula (computeMpOpen) salvo que venga dado.
+export function saveOrderMpChanges(db, orderId, { mp: changes = null, from = 'pendiente', ...flags } = {}) {
   const ref = db.collection(ORDERS).doc(orderId);
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
@@ -160,15 +222,19 @@ export function saveOrderMpChanges(db, orderId, { mp: changes = null, ...flags }
     }
     if (cur.status !== 'confirmado') return { id: orderId, ...cur };
     const mp = { ...(cur.mp ?? {}) };
-    for (const [key, r] of Object.entries(changes)) if (mp[key]?.status === 'pendiente') mp[key] = r;
+    const unchanged = (prev, r) => prev?.status === from
+      && (from === 'pendiente' || String(prev.paymentId ?? '') === String(r?.paymentId ?? ''));
+    for (const [key, r] of Object.entries(changes)) if (unchanged(mp[key], r)) mp[key] = r;
     const open = computeMpOpen({ ...cur, mp });
     tx.update(ref, { mp, mpOpen: open, updatedAt: new Date() });
     return { id: orderId, ...cur, mp, mpOpen: open };
   });
 }
 
-export function defaultMpDeps(db = getDb()) {
+// `reconcile`: arma la conciliación en Odoo (index.mjs la prende con MP_RECONCILE=1).
+export function defaultMpDeps(db = getDb(), { reconcile = false } = {}) {
   return {
+    reconcile: reconcile ? defaultReconcileDeps() : null,
     mp: defaultMpClient(),
     listOpenOrders: () => listOpenMpOrders(db),
     saveOrderMp: (orderId, patch) => saveOrderMpChanges(db, orderId, patch),
@@ -190,7 +256,7 @@ export async function runScheduledMpCycle(makeDeps = defaultMpDeps, now = new Da
   running = true;
   try {
     const res = await runMpCycle(makeDeps(), now);
-    if (res.checked || res.errors.length) {
+    if (res.checked || res.reconciled || res.errors.length) {
       console.log(`[mp] ${res.checked} ventas consultadas, ${res.verified} verificados, ${res.expired} vencidos, ${res.reconciled} conciliados`
         + (res.errors.length ? `; errores: ${res.errors.join(' · ')}` : ''));
     }
