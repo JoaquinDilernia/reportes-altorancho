@@ -252,9 +252,9 @@ test('validatePaymentMethod: pedido de n° de operación: required, optional o n
   for (const operation of ['required', 'optional', null, undefined]) assert.deepEqual(validatePaymentMethod({ ...m, operation }), []);
 });
 
-test('DEFAULT_PAYMENT_METHODS: transferencia pide n° de operación; tarjetas opcional; efectivo y GoCuotas no', () => {
+test('DEFAULT_PAYMENT_METHODS: transferencia y tarjetas piden n° de operación opcional; efectivo y GoCuotas no', () => {
   const op = Object.fromEntries(DEFAULT_PAYMENT_METHODS.map((m) => [m.id, m.operation ?? null]));
-  assert.deepEqual(op, { efectivo: null, efectivo_usd: null, transferencia: 'required', debito: 'optional', credito: 'optional', gocuotas: null });
+  assert.deepEqual(op, { efectivo: null, efectivo_usd: null, transferencia: 'optional', debito: 'optional', credito: 'optional', gocuotas: null });
 });
 
 test('withSettingsDefaults: cierre de caja con la lista de gastos, retiros a CAIN/EFEPE y cuentas de diferencia', () => {

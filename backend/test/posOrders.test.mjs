@@ -478,3 +478,25 @@ test('priceOrder: Efectivo USD con 25 % da el mismo total que efectivo', () => {
   assert.equal(usd.totals.total, 75000);
   assert.equal(usd.totals.total, ars.totals.total);
 });
+
+test('validatePayments: dos transferencias con montos → válidas; dos débitos → sigue el error "está repetido"', () => {
+  assert.deepEqual(validatePayments([
+    { methodId: 'transferencia', amount: 600, operationNumber: '11' }, { methodId: 'transferencia', amount: 400 },
+  ], opMethods), [
+    { methodId: 'transferencia', detailId: null, amount: 600, operationNumber: '11' }, { methodId: 'transferencia', detailId: null, amount: 400 },
+  ]);
+  assert.throws(() => validatePayments([{ methodId: 'debito', amount: 1 }, { methodId: 'debito', amount: 1 }], opMethods), /Tarjeta débito está repetido/);
+});
+
+test('validatePayments: transferencia sin n° de operación → válida (operation optional)', async () => {
+  const { DEFAULT_PAYMENT_METHODS, withMethodDefaults } = await import('../posConfig.mjs');
+  const byId = new Map(DEFAULT_PAYMENT_METHODS.map((m) => [m.id, m]));
+  assert.equal(byId.get('transferencia').operation, 'optional');
+  const payments = validatePayments([{ methodId: 'transferencia' }], byId);
+  assert.deepEqual(payments, [{ methodId: 'transferencia', detailId: null, amount: null }]);
+  assert.equal(missingOperationError(payments, byId), null);
+  // El documento guardado no tiene `operation`: toma el valor inicial; uno explícito (null = no pide) se respeta.
+  assert.equal(withMethodDefaults({ id: 'transferencia', label: 'Transferencia' }).operation, 'optional');
+  assert.equal(withMethodDefaults({ id: 'transferencia', operation: null }).operation, null);
+  assert.equal(withMethodDefaults({ id: 'efectivo' }).operation, undefined);
+});

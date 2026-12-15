@@ -521,7 +521,7 @@ test('planInvoicePayments: un cobro por medio real, con su diario; el saldo a fa
     { methodId: 'efectivo', amount: 4000 }, { methodId: 'transferencia', amount: 3000 }, { methodId: 'saldo', amount: 3000 },
   ] };
   assert.deepEqual(planInvoicePayments(order, payCtx().methodsById, DEFAULT_LOCALES[0]).map((p) => [p.key, p.journalId, p.amount]), [
-    ['efectivo:', 54, 4000], ['transferencia:', 35, 3000],
+    ['efectivo:', 54, 4000], ['transferencia:#1', 35, 3000],
   ]);
   const single = planInvoicePayments({ totals: { total: 1598.08 }, payments: [{ methodId: 'credito', detailId: '3', amount: null }] }, payCtx().methodsById, DEFAULT_LOCALES[1]);
   assert.deepEqual(single, [{ key: 'credito:3', label: 'Tarjeta crédito', journalId: 35, amount: 1598.08 }]);
@@ -704,7 +704,7 @@ test('payInvoiceStep: USD con factura → cobro en USD en la caja 71 y vuelto en
   assert.deepEqual(only(calls, 'line'), [['line', 71, 'inbound'], ['line', 54, 'outbound']]);
   assert.deepEqual(only(calls, 'writeRate'), []);
   assert.deepEqual(only(calls, 'save').at(-1)[1], {
-    'efectivo_usd:': { journalId: 71, currencyId: 2, amount: 40, pesos: 50000 },
+    'efectivo_usd:': { journalId: 71, currencyId: 2, amount: 40, pesos: 50000, paymentId: null },
     vuelto: { journalId: 54, amount: 16600, paymentId: 900 },
   });
 });
@@ -1080,4 +1080,51 @@ test('claimAndConfirmPos: ya confirmada con gift cards → no se vuelven a desac
 
 test('annulPosOrder: las deps por defecto anulan liberando las gift cards', () => {
   assert.equal(defaultAnnulDeps().markOrderAnnulled, annulOrderReleasingGifts);
+});
+
+test('planInvoicePayments: dos transferencias → claves transferencia:#1 y transferencia:#2 con su monto y diario 35', () => {
+  const order = { totals: { total: 10000 }, payments: [
+    { methodId: 'transferencia', amount: 6000, operationNumber: '11' }, { methodId: 'efectivo', amount: 1000 }, { methodId: 'transferencia', amount: 3000 },
+  ] };
+  assert.deepEqual(planInvoicePayments(order, payCtx().methodsById, DEFAULT_LOCALES[0]), [
+    { key: 'transferencia:#1', label: 'Transferencia', journalId: 35, amount: 6000, operationNumber: '11' },
+    { key: 'efectivo:', label: 'Efectivo', journalId: 54, amount: 1000 },
+    { key: 'transferencia:#2', label: 'Transferencia 2', journalId: 35, amount: 3000 },
+  ]);
+  const single = planInvoicePayments({ totals: { total: 500 }, payments: [{ methodId: 'transferencia', amount: null }] }, payCtx().methodsById, DEFAULT_LOCALES[0]);
+  assert.deepEqual(single.map((p) => [p.key, p.label]), [['transferencia:#1', 'Transferencia']]);
+});
+
+test('payInvoiceStep: guarda paymentId de cada cobro y usa memos distintos para cada transferencia', async () => {
+  const calls = [];
+  let saved = null;
+  let nextId = 900;
+  const deps = {
+    readInvoiceResidual: async () => 1000,
+    registerInvoicePayment: async (id, vals) => { calls.push(vals); return nextId++; },
+    saveOdooPayments: async (id, done) => { saved = done; },
+  };
+  const order = { id: 'o1', number: 'BL-0019', totals: { total: 1000 }, payments: [
+    { methodId: 'transferencia', amount: 600 }, { methodId: 'transferencia', amount: 400, operationNumber: '77' },
+  ] };
+  assert.deepEqual(await payInvoiceStep(order, 400, payCtx(), deps), []);
+  assert.deepEqual(calls.map((c) => [c.journalId, c.amount, c.memo]), [
+    [35, 600, 'BL-0019 · Transferencia'], [35, 400, 'BL-0019 · Transferencia 2 · op 77'],
+  ]);
+  assert.deepEqual(saved, {
+    'transferencia:#1': { journalId: 35, amount: 600, paymentId: 900 },
+    'transferencia:#2': { journalId: 35, amount: 400, paymentId: 901 },
+  });
+});
+
+test('payInvoiceStep: venta anterior con el cobro guardado como transferencia: → no lo repite', async () => {
+  const calls = [];
+  const deps = {
+    readInvoiceResidual: async () => 0,
+    registerInvoicePayment: async (id, vals) => { calls.push(vals); return 1; },
+    saveOdooPayments: async () => { calls.push('save'); },
+  };
+  const order = { id: 'o1', number: 'LL-0016', totals: { total: 500 }, payments: [{ methodId: 'transferencia', amount: null }], odooPayments: { 'transferencia:': { journalId: 35, amount: 500 } } };
+  assert.deepEqual(await payInvoiceStep({ ...order }, 400, payCtx(), { ...deps, readInvoiceResidual: async () => 500 }), []);
+  assert.equal(calls.length, 0);
 });

@@ -7,7 +7,7 @@
 import { getDb } from './firestore.mjs';
 import {
   getLocale, getLocales, getSettings, getPaymentMethodsById, originLocationId, localeIdsOf, resolveOdooPaymentName,
-  returnDestinationsOf, isInternalJournal, isUsdMethod,
+  returnDestinationsOf, isInternalJournal, isUsdMethod, TRANSFER_METHOD_ID,
 } from './posConfig.mjs';
 import { ensureDailyRate, settleUsdPayments } from './posFx.mjs';
 import { httpError } from './posHttp.mjs';
@@ -92,7 +92,8 @@ export function validatePayments(payments, methodsById) {
     if (!method || method.active === false) throw new Error(`Medio de pago inválido: ${methodId}`);
     resolveOdooPaymentName(method, detailId); // tira si falta el detalle (cuotas)
     const key = `${methodId}:${detailId ?? ''}`;
-    if (seen.has(key)) throw new Error(`${method.label} está repetido: sumá los montos en uno solo`);
+    // Transferencia: puede repetirse (el cliente transfiere en partes).
+    if (seen.has(key) && methodId !== TRANSFER_METHOD_ID) throw new Error(`${method.label} está repetido: sumá los montos en uno solo`);
     seen.add(key);
     const op = operationNumberFor(method, operationNumber);
     const withOp = (p) => (op ? { ...p, operationNumber: op } : p);

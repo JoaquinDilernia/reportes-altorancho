@@ -498,3 +498,17 @@ test('registerChangePayment: sin cobro USD abierto en la factura → tira sin cr
   await assert.rejects(() => registerChangePayment(CHANGE, odoo), /cobro en dólares/);
   assert.deepEqual(calls.filter((c) => c[0] === 'write'), []);
 });
+
+test('registerInvoicePayment: devuelve el id del pago encontrado por memo', async () => {
+  const reads = [];
+  const odoo = {
+    write: async (model, method) => (method === 'create' ? [33] : true),
+    read: async (model, method, args, kwargs) => { reads.push([model, method, args, kwargs]); return [{ id: 777 }]; },
+  };
+  assert.equal(await registerInvoicePayment(400, { journalId: 35, amount: 600, date: '2026-12-15', memo: 'BL-0019 · Transferencia 2' }, odoo), 777);
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0][0], 'account.payment');
+  assert.deepEqual(reads[0][2][0].filter((d) => d[0] === 'ref' || d[0] === 'journal_id'), [['ref', '=', 'BL-0019 · Transferencia 2'], ['journal_id', '=', 35]]);
+  const none = { write: odoo.write, read: async () => [] };
+  assert.equal(await registerInvoicePayment(400, { journalId: 35, amount: 600, date: '2026-12-15', memo: 'X' }, none), null);
+});

@@ -389,6 +389,7 @@ export async function findDirectPaymentMethodLineId(journalId, paymentType = 'in
 // factura queda pagada o parcialmente pagada. `paymentMethodLineId`: con el
 // cobro directo de una caja, el pago va a la cuenta de la caja y queda
 // conciliado (no pasa por Recibos pendientes).
+// Devuelve el id del `account.payment` creado (o null si no se pudo leer).
 // `currencyId`: cobro en otra moneda (USD: `amount` en dólares). `writeoff =
 // { accountId, label }`: la diferencia que quede se cancela contra esa cuenta
 // (centavos de cambio); sin él, la diferencia queda abierta.
@@ -405,6 +406,17 @@ export async function registerInvoicePayment(invoiceId, {
       : { payment_difference_handling: 'open' }),
   }]], { context });
   await odoo.write('account.payment.register', 'action_create_payments', [[wizardId]], { context });
+  // El asistente no devuelve el pago: se busca por el memo (su `ref`), único en
+  // la venta. Si la búsqueda falla el cobro ya está hecho: null, nunca tira
+  // (tirar acá haría que un reintento lo repita).
+  try {
+    const [payment] = await odoo.read('account.payment', 'search_read', [[
+      ['ref', '=', memo], ['journal_id', '=', journalId], ['state', '!=', 'cancel'],
+    ]], { fields: ['id'], order: 'id desc', limit: 1 });
+    return payment?.id ?? null;
+  } catch {
+    return null;
+  }
 }
 
 // Vuelto en pesos de un cobro en dólares: el cobro USD pagó la factura y dejó

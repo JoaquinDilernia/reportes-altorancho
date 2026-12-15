@@ -6,7 +6,7 @@
 // factura) no deshace la venta: queda un aviso para resolverlo.
 import {
   getLocale, getLocales, getSettings, getPaymentMethodsById, originLocationId, resolveOdooPaymentName, paymentJournalId,
-  internalInvoiceJournalIdOf, isInternalJournal, isUsdMethod, usdJournalId, USD_METHOD_ID,
+  internalInvoiceJournalIdOf, isInternalJournal, isUsdMethod, usdJournalId, USD_METHOD_ID, TRANSFER_METHOD_ID,
 } from './posConfig.mjs';
 import { principalPayment, isDirectorio, round2 } from './posPricing.mjs';
 import { shouldAutoRetry, isConfirming, CONFIRMING_MESSAGE, webTransferItems } from './posLines.mjs';
@@ -470,8 +470,13 @@ export function cambioTransferAmount(order, { locales, settings }) {
 // dólares (`amount` en USD, `pesos` lo aplicado), al diario de dólares según
 // el modo, con el vuelto en pesos (`change`), siempre al final: así cierra la
 // factura con la diferencia de cambio aunque el cajero lo haya cargado primero. Puro.
+// Transferencias: puede haber varias, cada una con su clave `transferencia:#n`
+// (n = 1, 2… en el orden de la venta) y su nombre ("Transferencia 2"), así el
+// memo es único en la venta.
 export function planInvoicePayments(order, methodsById, locale, settings) {
-  const plan = paymentsOf(order).filter((p) => p.methodId !== 'saldo' && p.amount > 0).map((p) => {
+  let transfers = 0;
+  const numbered = paymentsOf(order).map((p) => ({ ...p, n: p.methodId === TRANSFER_METHOD_ID ? ++transfers : null }));
+  const plan = numbered.filter((p) => p.methodId !== 'saldo' && p.amount > 0).map(({ n, ...p }) => {
     const method = methodsById.get(p.methodId);
     if (isUsdMethod(method) || p.methodId === USD_METHOD_ID) {
       const raw = (order.payments ?? []).find((x) => x.methodId === p.methodId) ?? {};
@@ -481,8 +486,9 @@ export function planInvoicePayments(order, methodsById, locale, settings) {
         amount: round2(raw.usd ?? 0), pesos: round2(p.amount), change: raw.change ?? 0,
       };
     }
+    const label = method?.label ?? p.methodId;
     return {
-      key: `${p.methodId}:${p.detailId ?? ''}`, label: method?.label ?? p.methodId,
+      key: n ? `${p.methodId}:#${n}` : `${p.methodId}:${p.detailId ?? ''}`, label: n > 1 ? `${label} ${n}` : label,
       // Venta interna: todo a la Caja Interna del local.
       journalId: isInternal(order) ? locale?.internalCashJournalId ?? null : paymentJournalId(method, locale), amount: round2(p.amount),
       ...(p.operationNumber ? { operationNumber: p.operationNumber } : {}),
@@ -571,10 +577,10 @@ async function payUsdStep(order, invoiceId, p, state, ctx, deps, warnings) {
       else warnings.push(`${p.label}: no se encontró en Odoo la cuenta de diferencias de cambio (${ctx.settings?.fxWriteoffAccountCode}): la diferencia de ${pesosText(Math.abs(left))} quedó abierta en la factura`);
     }
     const paymentMethodLineId = await directLineFor(p, ctx.locale, deps, warnings);
-    await deps.registerInvoicePayment(invoiceId, {
+    const paymentId = await deps.registerInvoicePayment(invoiceId, {
       journalId: p.journalId, currencyId: p.currencyId, amount: p.amount, date, memo: paymentMemo(order, p), paymentMethodLineId, writeoff,
     });
-    state.done[p.key] = { journalId: p.journalId, currencyId: p.currencyId, amount: p.amount, pesos: p.pesos };
+    state.done[p.key] = { journalId: p.journalId, currencyId: p.currencyId, amount: p.amount, pesos: p.pesos, paymentId: paymentId ?? null };
     await deps.saveOdooPayments(order.id, state.done);
     state.residual = writeoff ? 0 : Math.max(0, left);
   }
@@ -592,19 +598,24 @@ async function payUsdStep(order, invoiceId, p, state, ctx, deps, warnings) {
     lineId = null;
   }
   if (!lineId) warnings.push(`Vuelto en pesos: la ${BOX_LABEL[box]} del local en Odoo (diario ${journalId}) no tiene pago directo; quedó en Pagos pendientes`);
-  const paymentId = await deps.registerChangePayment({
+  const changeId = await deps.registerChangePayment({
     partnerId: null, journalId, amount: p.change, date, memo: `${order.number} · Vuelto en pesos`, paymentMethodLineId: lineId, invoiceId,
   });
-  state.done.vuelto = { journalId, amount: p.change, paymentId };
+  state.done.vuelto = { journalId, amount: p.change, paymentId: changeId };
   await deps.saveOdooPayments(order.id, state.done);
 }
+
+// Ventas anteriores a las varias transferencias guardaron el cobro como
+// `transferencia:`: es el de `transferencia:#1` (no se repite).
+const LEGACY_TRANSFER_KEY = `${TRANSFER_METHOD_ID}:`;
+const isPaid = (done, key) => !!done[key] || (key === `${TRANSFER_METHOD_ID}:#1` && !!done[LEGACY_TRANSFER_KEY]);
 
 export async function payInvoiceStep(order, invoiceId, ctx, deps) {
   const warnings = [];
   const done = { ...(order.odooPayments ?? {}) };
   try {
     const plan = planInvoicePayments(order, ctx.methodsById, ctx.locale, ctx.settings)
-      .filter((p) => !done[p.key] || (p.currencyId && p.change > 0 && !done.vuelto));
+      .filter((p) => !isPaid(done, p.key) || (p.currencyId && p.change > 0 && !done.vuelto));
     if (!plan.length) return warnings;
     let residual = round2(await deps.readInvoiceResidual(invoiceId));
     for (const [i, p] of plan.entries()) {
@@ -622,8 +633,8 @@ export async function payInvoiceStep(order, invoiceId, ctx, deps) {
       const last = i === plan.length - 1;
       const amount = last && Math.abs(residual - p.amount) <= 1 ? residual : Math.min(p.amount, residual);
       const paymentMethodLineId = await directLineFor(p, ctx.locale, deps, warnings);
-      await deps.registerInvoicePayment(invoiceId, { journalId: p.journalId, amount, date: todayArg(), memo: paymentMemo(order, p), paymentMethodLineId });
-      done[p.key] = { journalId: p.journalId, amount };
+      const paymentId = await deps.registerInvoicePayment(invoiceId, { journalId: p.journalId, amount, date: todayArg(), memo: paymentMemo(order, p), paymentMethodLineId });
+      done[p.key] = { journalId: p.journalId, amount, paymentId: paymentId ?? null };
       await deps.saveOdooPayments(order.id, done);
       residual = round2(residual - amount);
     }

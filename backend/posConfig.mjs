@@ -111,12 +111,15 @@ const cuotas = (n, name) => ({ id: String(n), label: n === 1 ? '1 cuota' : `${n}
 // Medio de pago en dólares; su diario sale de settings.usdJournals, no del medio.
 export const USD_METHOD_ID = 'efectivo_usd';
 export const isUsdMethod = (method) => method?.currency === 'USD';
-export const usdJournalId = (order, settings) => (order?.invoiceMode === 'internal' ? settings.usdJournals.internal : settings.usdJournals.fiscal);
+// Transferencia: el único medio que se puede repetir en una venta (el cliente
+// transfiere en partes); cada una es un cobro propio en Odoo.
+export const TRANSFER_METHOD_ID = 'transferencia';
+export const usdJournalId =(order, settings) => (order?.invoiceMode === 'internal' ? settings.usdJournals.internal : settings.usdJournals.fiscal);
 
 export const DEFAULT_PAYMENT_METHODS = [
   { id: 'efectivo', label: 'Efectivo', discountPct: 15, odooName: 'Efectivo', details: [], order: 1, active: true },
   { id: USD_METHOD_ID, label: 'Efectivo USD', currency: 'USD', discountPct: 15, odooName: 'Efectivo', odooJournal: null, details: [], order: 1.5, active: false },
-  { id: 'transferencia', label: 'Transferencia', discountPct: 20, odooName: 'Transferencia', details: [], order: 2, active: true, operation: 'required' },
+  { id: 'transferencia', label: 'Transferencia', discountPct: 20, odooName: 'Transferencia', details: [], order: 2, active: true, operation: 'optional' },
   { id: 'debito', label: 'Tarjeta débito', discountPct: 0, odooName: 'Mercado Pago Debito', details: [], order: 3, active: true, operation: 'optional' },
   {
     id: 'credito', label: 'Tarjeta crédito', discountPct: 0, odooName: null, order: 4, active: true, operation: 'optional',
@@ -335,7 +338,14 @@ export function isInternalJournal(journalId, locales, settings) {
 // 2026-11-03: Banco Galicia Cta Cte $ 7, Mercado Pago 35, GoCuotas 47.
 // 2026-12-15: transferencia a Mercado Pago (los clientes transfieren al alias de MP).
 export const DEFAULT_PAYMENT_JOURNALS = { efectivo: 'local', transferencia: 35, debito: 35, credito: 35, gocuotas: 47 };
-const withMethodDefaults = (m) => ({ ...m, odooJournal: m.odooJournal !== undefined ? m.odooJournal : DEFAULT_PAYMENT_JOURNALS[m.id] ?? null });
+// Lo guardado en Firestore sin `odooJournal` u `operation` toma el valor
+// inicial del medio (un null guardado = no tiene / no pide: se respeta).
+const DEFAULT_OPERATIONS = Object.fromEntries(DEFAULT_PAYMENT_METHODS.filter((m) => m.operation).map((m) => [m.id, m.operation]));
+export const withMethodDefaults = (m) => ({
+  ...m,
+  odooJournal: m.odooJournal !== undefined ? m.odooJournal : DEFAULT_PAYMENT_JOURNALS[m.id] ?? null,
+  ...(m.operation === undefined && DEFAULT_OPERATIONS[m.id] ? { operation: DEFAULT_OPERATIONS[m.id] } : {}),
+});
 
 export function paymentJournalId(method, locale) {
   if (method?.odooJournal === 'local') return locale?.cashJournalId ?? null;
