@@ -64,7 +64,9 @@ export function matchTransfer({ amount, customerDoc, operationNumber, soldAt }, 
   const inWindow = pool.filter((u) => u.t >= from);
   const byDoc = inWindow.filter((u) => docMatches(customerDoc, u.p.payerDoc));
   if (byDoc.length > 0) return resolve(byDoc.map((u) => u.p.id));
-  if (inWindow.length === 1) return { status: 'dudoso', candidates: [inWindow[0].p.id] };
+  // Una sola transferencia con ese monto en la ventana, aunque venga de otra cuenta
+  // (un familiar, una empresa): se toma como de esta venta; queda marcada para admin.
+  if (inWindow.length === 1) return { status: 'verificado', paymentId: inWindow[0].p.id, otherPayer: true };
   return { status: 'pendiente' };
 }
 

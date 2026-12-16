@@ -46,9 +46,9 @@ test('matchTransfer: dos por CUIT y monto → dudoso', () => {
   assert.deepEqual(r, { status: 'dudoso', candidates: ['t1', 't2'] });
 });
 
-test('matchTransfer: ninguno por CUIT pero uno solo con el monto de otro pagador o sin pagador → dudoso con ese candidato; dos así → pendiente', () => {
-  assert.deepEqual(matchTransfer(transfer, [tp({ id: 't1', payerDoc: '27999999990' })], new Set()), { status: 'dudoso', candidates: ['t1'] });
-  assert.deepEqual(matchTransfer(transfer, [tp({ id: 't1' })], new Set()), { status: 'dudoso', candidates: ['t1'] });
+test('matchTransfer: ninguno por CUIT pero uno solo con el monto de otro pagador o sin pagador → verificado (otherPayer); dos así → pendiente', () => {
+  assert.deepEqual(matchTransfer(transfer, [tp({ id: 't1', payerDoc: '27999999990' })], new Set()), { status: 'verificado', paymentId: 't1', otherPayer: true });
+  assert.deepEqual(matchTransfer(transfer, [tp({ id: 't1' })], new Set()), { status: 'verificado', paymentId: 't1', otherPayer: true });
   assert.deepEqual(matchTransfer(transfer, [tp({ id: 't1' }), tp({ id: 't2', payerDoc: '27999999990' })], new Set()), { status: 'pendiente' });
 });
 

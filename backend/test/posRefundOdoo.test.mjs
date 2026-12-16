@@ -76,3 +76,13 @@ test('defaultRefundOdooDeps expone las dependencias', () => {
   const d = defaultRefundOdooDeps({});
   for (const k of ['readMoveResiduals', 'findPaymentByMemo', 'registerInvoicePayment', 'today']) assert.equal(typeof d[k], 'function');
 });
+
+test('redondeo: NC de $ 79,99 por un reintegro de $ 80 paga sin aviso; $ 0,06 sí avisa', async () => {
+  const a = fake({ 1: 79.99 });
+  const r = await payRefundInOdoo(order({ a: NC(1) }, 80), '777', a.deps);
+  assert.equal(r.warning, null);
+  assert.equal(r.odooPaymentIds.length, 1);
+  const b = fake({ 1: 79.94 });
+  const r2 = await payRefundInOdoo(order({ a: NC(1) }, 80), '777', b.deps);
+  assert.match(r2.warning, /Quedaron \$ 0.06/);
+});

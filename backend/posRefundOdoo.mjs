@@ -31,6 +31,8 @@ export function defaultRefundOdooDeps(odoo = defaultOdoo) {
   };
 }
 
+const MAX_ROUNDING = 0.05;
+
 export async function payRefundInOdoo(order, paymentId, deps = defaultRefundOdooDeps()) {
   const odooPaymentIds = [];
   try {
@@ -58,7 +60,8 @@ export async function payRefundInOdoo(order, paymentId, deps = defaultRefundOdoo
       if (id) odooPaymentIds.push(id);
       left = round2(left - pay);
     }
-    if (left >= 0.01) {
+    // Hasta $ 0,05 es redondeo (la NC de Odoo puede quedar en $ 79,99 por $ 80): no se avisa.
+    if (left > MAX_ROUNDING || (left >= 0.01 && !odooPaymentIds.length)) {
       return {
         odooPaymentIds,
         warning: odooPaymentIds.length
