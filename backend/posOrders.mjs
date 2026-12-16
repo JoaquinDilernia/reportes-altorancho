@@ -885,6 +885,29 @@ function withoutOwnReservation(refundedByPurchase, reserved) {
   return out;
 }
 
+// Anular un pedido con reintegro: lee el índice (antes de escribir) y devuelve
+// el commit que resta lo reservado y saca los reintegros por aprobar. Si alguno
+// ya salió hacia Mercado Pago no se anula.
+async function releaseRefundReservationInTx(tx, db, order) {
+  const entries = Object.values(order.mpRefunds ?? {});
+  if (entries.some((r) => !MP_REFUND_UNTOUCHED.includes(r.status))) {
+    throw new Error('El reintegro ya se está devolviendo por Mercado Pago: no se puede anular');
+  }
+  const reserved = order.refundReserved ?? {};
+  const ids = Object.keys(reserved);
+  if (!ids.length && !order.mpRefunds) return null;
+  const snaps = await Promise.all(ids.map((pid) => tx.get(db.collection(PURCHASE_REFUNDS).doc(pid))));
+  return () => {
+    snaps.forEach((snap, i) => {
+      if (!snap.exists) return;
+      const current = { [ids[i]]: { ...(snap.data().byKey ?? {}) } };
+      const byKey = withoutOwnReservation(current, reserved)[ids[i]];
+      tx.set(db.collection(PURCHASE_REFUNDS).doc(ids[i]), { byKey, updatedAt: new Date() }, { merge: true });
+    });
+    return { mpRefunds: null, mpRefundOpen: false, refundReserved: null };
+  };
+}
+
 // GET /orders/:id/refund-options: topes por medio para la pantalla de caja.
 export async function refundOptions(orderId, deps = {}) {
   const db = deps.db ?? getDb();
@@ -1049,16 +1072,19 @@ export async function markLinesDelivered(id, lineIds, user) {
 }
 
 // Anulación en la app (Odoo ya se canceló): libera reservas si quedaban.
-export async function markOrderAnnulled(id, user, reason) {
-  const db = getDb();
+// Con reintegro reservado lo suelta del índice de la compra (si ninguno salió hacia Mercado Pago).
+// `deps` (db, lineCtx) se inyecta en los tests.
+export async function markOrderAnnulled(id, user, reason, deps = {}) {
+  const db = deps.db ?? getDb();
   const ref = db.collection(COLLECTION).doc(id);
-  const ctx = await lineCtx((await getOrder(id)).localId);
+  const ctx = await (deps.lineCtx ?? lineCtx)((await getOrderFrom(db, id)).localId);
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists) throw new Error('Pedido no encontrado');
     const order = withId(snap);
     if (!['pendiente', 'error', 'confirmado'].includes(order.status)) throw new Error('Este pedido no se puede anular');
     if (hasReturnDocsInOdoo(order.returnSteps)) throw new Error('Parte de la devolución ya está en Odoo: resolvelo en Odoo');
+    const releaseRefund = await releaseRefundReservationInTx(tx, db, order);
     const after = { ...order, status: 'anulado' };
     const toRestore = creditsToRestore(order);
     const restore = toRestore
@@ -1067,7 +1093,8 @@ export async function markOrderAnnulled(id, user, reason) {
     const commit = await reserveInTx(tx, db, ctx, new Map(), order, after);
     commit();
     if (restore) restore();
-    const update = { creditAllocation: null, status: 'anulado', annulledAt: new Date(), annulledBy: user, annulReason: reason ?? '', ...orderKeys(after), updatedAt: new Date() };
+    const refundUpdate = releaseRefund ? releaseRefund() : {};
+    const update = { ...refundUpdate, creditAllocation: null, status: 'anulado', annulledAt: new Date(), annulledBy: user, annulReason: reason ?? '', ...orderKeys(after), updatedAt: new Date() };
     tx.update(ref, update);
     return { ...order, ...update };
   });

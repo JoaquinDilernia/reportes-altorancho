@@ -90,6 +90,7 @@ export function createFakeFirestore() {
     runTransaction(fn) {
       const run = chain.then(() => fn({
         get: (ref) => ref.get(),
+        getAll: (...refs) => Promise.all(refs.map((r) => r.get())),
         set: (ref, data, opts) => ref.set(data, opts),
         update: (ref, patch) => ref.update(patch),
         delete: (ref) => ref.delete(),

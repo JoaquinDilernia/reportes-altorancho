@@ -793,3 +793,45 @@ test('refundOptions: topes por medio de la compra menos lo ya reintegrado; venta
   const plain = await claimSetup();
   assert.deepEqual(await refundOptions('o1', plain.deps), { restricted: false, caps: {} });
 });
+
+// ---- Anular un pedido con reintegro reservado ----
+import { markOrderAnnulled } from '../posOrders.mjs';
+const annulCtx = async () => ({ locate: () => 1 });
+
+test('markOrderAnnulled: pedido en error con reintegro por aprobar → suelta la reserva del índice y saca mpRefunds', async () => {
+  const { db, deps, stored, index } = await refundSetup({
+    ...creditPaid, refunded: { 'credito:1': 5000 }, returnValue: 20000, refund: { cashBack: [{ methodId: 'credito', amount: 20000 }], credit: 0 },
+  });
+  await claimOrderForConfirm('d1', user, {}, deps);
+  assert.deepEqual((await index()).byKey, { 'credito:1': 25000 });
+  await db.collection('pos_orders').doc('d1').update({ status: 'error', confirmingSince: null });
+  const annulled = await markOrderAnnulled('d1', 'Caja BL', 'x', { db, lineCtx: annulCtx });
+  assert.equal(annulled.status, 'anulado');
+  assert.deepEqual((await index()).byKey, { 'credito:1': 5000 }, 'queda solo lo de otras devoluciones');
+  const saved = await stored();
+  assert.equal(saved.mpRefunds, null);
+  assert.equal(saved.mpRefundOpen, false);
+  assert.equal(saved.refundReserved, null);
+});
+
+test('markOrderAnnulled: con un reintegro que ya salió hacia Mercado Pago → error y no toca nada', async () => {
+  const { db, deps, stored, index } = await refundSetup({ ...creditPaid, refund: { cashBack: [{ methodId: 'credito', amount: 30000 }], credit: 0 } });
+  await claimOrderForConfirm('d1', user, {}, deps);
+  const saved = await stored();
+  await db.collection('pos_orders').doc('d1').update({ status: 'error', mpRefunds: { 900: { ...saved.mpRefunds['900'], status: 'devolviendo' } } });
+  await assert.rejects(markOrderAnnulled('d1', 'Caja BL', 'x', { db, lineCtx: annulCtx }), {
+    message: 'El reintegro ya se está devolviendo por Mercado Pago: no se puede anular',
+  });
+  assert.equal((await stored()).status, 'error');
+  assert.deepEqual((await index()).byKey, { 'credito:1': 30000 });
+});
+
+test('markOrderAnnulled: venta sin reintegro no lee pos_purchase_refunds', async () => {
+  const { db } = await claimSetup();
+  const read = [];
+  const spyDb = { ...db, collection: (name) => { read.push(name); return db.collection(name); }, runTransaction: (fn) => db.runTransaction(fn) };
+  const annulled = await markOrderAnnulled('o1', 'Caja BL', 'x', { db: spyDb, lineCtx: annulCtx });
+  assert.equal(annulled.status, 'anulado');
+  assert.equal(annulled.mpRefunds, undefined);
+  assert.ok(!read.includes('pos_purchase_refunds'));
+});
