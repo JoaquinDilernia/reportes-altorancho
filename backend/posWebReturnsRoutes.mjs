@@ -236,6 +236,7 @@ export function webReturnActions(deps = defaultDeps()) {
         ref: purchase.ref, date: purchase.date,
         late: purchase.date ? isLate(purchase.date, deps.now().toISOString(), settings) : false,
         customerName: tn?.customer?.name ?? '',
+        address: tn?.shippingAddress ?? '',
         returnable: (returnable ?? []).map((l) => ({ purchaseLineId: l.purchaseLineId, sku: l.sku, name: l.name, available: l.available, unitValue: l.unitValue })),
       };
     },

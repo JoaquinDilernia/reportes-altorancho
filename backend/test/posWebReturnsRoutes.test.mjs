@@ -344,7 +344,7 @@ test('bot: compra con identidad válida devuelve lo mínimo; si no, 403', async 
   const a = webReturnActions(deps);
   const r = await a.botPurchase({ ref: '#123', phone: '11 5555 1234' });
   assert.deepEqual(r, {
-    ref: '123', date: '2026-11-02T13:00:00.000Z', late: false, customerName: 'Ana Perez',
+    ref: '123', date: '2026-11-02T13:00:00.000Z', late: false, customerName: 'Ana Perez', address: 'Calle 1, CABA',
     returnable: [{ purchaseLineId: 10, sku: 'S1', name: 'Zapa', available: 2, unitValue: 100 }],
   });
   await assert.rejects(a.botPurchase({ ref: '123', phone: '11 4444 0000' }), (err) => err.status === 403 && /No pudimos validar que el pedido sea tuyo/.test(err.message));
