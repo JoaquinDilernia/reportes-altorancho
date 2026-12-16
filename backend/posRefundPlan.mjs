@@ -175,3 +175,23 @@ export function planRefunds({ order, refund, purchasesById, methodsById, refunde
   }
   return { mpRefunds, refundedDelta };
 }
+
+// Migración: devoluciones confirmadas desde esta fecha (anteriores a los reintegros por Mercado Pago).
+export const MIGRATION_FROM = new Date('2026-12-01T00:00:00-03:00');
+export const MIGRATION_REASON = 'Anterior a los reintegros por Mercado Pago';
+
+// Cambio para una devolución confirmada desde el 2026-12-01 con reintegros no efectivo
+// (`refund.cashBack`) y sin `mpRefunds`: cada medio queda `a_mano`. null si no hay nada que hacer.
+export function migrationPatchOf(order, methodsById) {
+  if (!order || order.status !== 'confirmado' || order.mpRefunds) return null;
+  const at = order.confirmedAt?.toDate ? order.confirmedAt.toDate() : order.confirmedAt ? new Date(order.confirmedAt) : null;
+  if (!at || Number.isNaN(at.getTime()) || at < MIGRATION_FROM) return null;
+  const mpRefunds = {};
+  for (const { methodId, amount } of order.refund?.cashBack ?? []) {
+    if (methodId === CASH_METHOD_ID || !(Number(amount) > 0)) continue;
+    const k = `manual:${methodId}`;
+    mpRefunds[k] = { amount: round2((mpRefunds[k]?.amount ?? 0) + Number(amount)), status: 'a_mano', reason: MIGRATION_REASON };
+  }
+  if (!Object.keys(mpRefunds).length) return null;
+  return { mpRefunds, mpRefundOpen: true };
+}

@@ -236,3 +236,20 @@ test('mpRefundsEnabled: prendido salvo MP_REFUNDS=0', (t) => {
   process.env.MP_REFUNDS = '1';
   assert.equal(mpRefundsEnabled(), true);
 });
+
+test('migrationPatchOf: devoluciones desde el 2026-12-01 con reintegro no efectivo pasan a a_mano', async () => {
+  const { migrationPatchOf } = await import('../posRefundPlan.mjs');
+  const o = (extra = {}) => ({
+    status: 'confirmado', confirmedAt: new Date('2026-12-05T15:00:00Z'),
+    refund: { cashBack: [{ methodId: 'efectivo', amount: 100 }, { methodId: 'tarjeta', amount: 300 }, { methodId: 'tarjeta', amount: 50 }] },
+    ...extra,
+  });
+  assert.deepEqual(migrationPatchOf(o(), methodsById), {
+    mpRefunds: { 'manual:tarjeta': { amount: 350, status: 'a_mano', reason: 'Anterior a los reintegros por Mercado Pago' } },
+    mpRefundOpen: true,
+  });
+  assert.equal(migrationPatchOf(o({ mpRefunds: {} }), methodsById), null, 'ya tiene mpRefunds');
+  assert.equal(migrationPatchOf(o({ confirmedAt: new Date('2026-11-30T20:00:00Z') }), methodsById), null, 'anterior al 1/12');
+  assert.equal(migrationPatchOf(o({ status: 'borrador' }), methodsById), null);
+  assert.equal(migrationPatchOf(o({ refund: { cashBack: [{ methodId: 'efectivo', amount: 100 }] } }), methodsById), null, 'solo efectivo');
+});
