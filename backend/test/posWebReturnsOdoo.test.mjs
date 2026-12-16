@@ -75,7 +75,8 @@ test('aprobar un cambio: sale.order confirmado, evidencia y devolución sin vali
   const [, , [[wizard]]] = callOf(calls, 'stock.return.picking.create');
   assert.equal(wizard.picking_id, 192311);
   assert.equal(wizard.location_id, 192);
-  assert.deepEqual(callOf(calls, 'stock.picking.search_read')[2][0][0], ['origin', '=', 'CW-000123 · pick:192311:fallas']);
+  const searches = calls.filter(([mo, me]) => mo === 'stock.picking' && me === 'search_read').map((c) => c[2][0][0]);
+  assert.deepEqual(searches, [['sale_id', '=', 1000], ['origin', '=', 'CW-000123 · pick:192311:fallas']]);
   assert.deepEqual(callOf(calls, 'stock.picking.write')[2], [[4321], { origin: 'CW-000123 · pick:192311:fallas' }]);
   // Pasos.
   assert.deepEqual(steps.saleOrder, { id: 1000, name: 'S12000', confirmed: true });
@@ -470,4 +471,23 @@ test('reintento después de crear la propia devolución: reusa el plan, no tira 
   const { odoo: o2 } = fakeOdoo({ ...returnMovesOf([retRow(4321)]), ...originsById({ 4321: OURS }), 'stock.picking.search_read': () => [{ id: 4321, name: 'EC/RET/00100', state: 'assigned' }] });
   const again = await runApprovalSteps(request({ evidence: [] }), settings, depsFor(o2));
   assert.equal(again.pickings['pick:192311:fallas'].id, 4321);
+});
+
+test('aprobar un cambio: el texto de la nota va a Notas del EC/PICK (no al OUT), una sola vez', async () => {
+  const { odoo, calls } = fakeOdoo({
+    'stock.picking.search_read': ([dom]) => (dom.some(([f]) => f === 'sale_id')
+      ? [{ id: 501, picking_type_code: 'internal', note: false }, { id: 502, picking_type_code: 'outgoing', note: false }]
+      : []),
+  });
+  const req = request({ evidence: [] });
+  const steps = await runApprovalSteps(req, settings, depsFor(odoo));
+  const noteWrites = calls.filter(([mo, me, args]) => mo === 'stock.picking' && me === 'write' && args[1]?.note !== undefined);
+  assert.equal(noteWrites.length, 1);
+  assert.deepEqual(noteWrites[0][2][0], [501]);
+  assert.match(noteWrites[0][2][1].note, /PEDIDO ORIGINAL/);
+  assert.equal(steps.pickNote, true);
+  // Reintento: no vuelve a escribir
+  const again = fakeOdoo();
+  await runApprovalSteps(request({ evidence: [], odoo: { steps } }), settings, depsFor(again.odoo));
+  assert.ok(!again.calls.some(([mo, me, args]) => mo === 'stock.picking' && me === 'write' && args[1]?.note !== undefined));
 });

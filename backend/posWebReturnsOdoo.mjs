@@ -128,6 +128,31 @@ async function saleOrderStep(request, settings, steps, deps, save) {
   await save();
 }
 
+const escapeHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const htmlText = (h) => String(h ?? '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+
+// Notas del pick (Entregas → Notas): el equipo arma el reemplazo mirando el
+// EC/PICK, así que ahí va el mismo texto largo de la nota del pedido (motivo,
+// envío, pedido original, cliente, dirección). Si no hay pick, en las demás
+// entregas abiertas del pedido.
+async function pickNoteStep(request, steps, deps, save) {
+  const so = steps.saleOrder;
+  if (!so?.id || steps.pickNote || isDryId(so.id)) return;
+  const text = buildOdooNoteLines(request).at(-1);
+  if (!text) return;
+  const pickings = await deps.odoo.read('stock.picking', 'search_read',
+    [[['sale_id', '=', so.id], ['state', 'not in', ['done', 'cancel']]]], { fields: ['id', 'picking_type_code', 'note'] });
+  const picks = pickings.filter((p) => p.picking_type_code === 'internal');
+  const targets = picks.length ? picks : pickings;
+  for (const p of targets) {
+    if (htmlText(p.note).includes(htmlText(escapeHtml(text)))) continue;
+    const prev = htmlText(p.note) ? `${p.note}` : '';
+    await deps.odoo.write('stock.picking', 'write', [[p.id], { note: `${prev}<p>${escapeHtml(text)}</p>` }]);
+  }
+  steps.pickNote = true;
+  await save();
+}
+
 async function evidenceStep(request, steps, deps, save) {
   const evidence = request.evidence ?? [];
   if (!evidence.length) return;
@@ -283,7 +308,10 @@ export async function runApprovalSteps(request, settings, deps = defaultWebRetur
     await save();
   }
 
-  if (request.kind === 'cambio') await saleOrderStep(request, settings, steps, deps, save);
+  if (request.kind === 'cambio') {
+    await saleOrderStep(request, settings, steps, deps, save);
+    await pickNoteStep(request, steps, deps, save);
+  }
   await evidenceStep(request, steps, deps, save);
   await pickingsStep(request, steps, deps, save); // nunca se valida al aprobar
   return steps;
