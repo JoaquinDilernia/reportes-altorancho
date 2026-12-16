@@ -33,6 +33,7 @@ import {
   mpPaymentsOf, mpLinkIdsOf, planMpConfirm, checkOrderMp, loadUsedMpIds, defaultMpClient, MP_LINKS,
   mpVerifyEnabled, MP_VERIFY_OFF, CONFIRM_MP_BUDGET_MS,
 } from './posMpService.mjs';
+import { PURCHASE_REFUNDS, refundCaps, validateRefundMethods, planRefunds } from './posRefundPlan.mjs';
 
 export const COLLECTION = 'pos_orders';
 const COUNTERS = 'pos_counters';
@@ -804,6 +805,8 @@ export async function claimOrderForConfirm(orderId, user, { mp: mpResults, accep
       assertHolder(order);
       refund = validateRefund(order.refund, totals.net, methodsById);
     }
+    // Reintegro por el mismo medio: lecturas (compras del POS y lo ya reintegrado) antes de cualquier escritura.
+    const refundPlan = exchange ? await planOrderRefunds(order, refund, methodsById, (r) => tx.get(r), db) : null;
     const saldo = saldoAmount(payments, totals);
     assertCreditAllocationMatches(creditAllocation, saldo);
     if (saldo > 0 && !creditAllocation?.length) {
@@ -830,6 +833,11 @@ export async function claimOrderForConfirm(orderId, user, { mp: mpResults, accep
       for (const { paymentId, key } of mpPlan.link) tx.set(db.collection(MP_LINKS).doc(paymentId), { orderId: order.id, key, createdAt: new Date() });
       for (const paymentId of mpPlan.unlink) tx.delete(db.collection(MP_LINKS).doc(paymentId));
     }
+    if (refundPlan) {
+      for (const [purchaseId, byKey] of Object.entries(refundPlan.index)) {
+        tx.set(db.collection(PURCHASE_REFUNDS).doc(purchaseId), { byKey, updatedAt: new Date() }, { merge: true });
+      }
+    }
     const update = {
       confirmingSince: new Date(), cashSessionId, payments, extraDiscount, totals, refund, creditAllocation,
       fx: hasUsdPayment(payments, methodsById) ? fx : null,
@@ -837,11 +845,82 @@ export async function claimOrderForConfirm(orderId, user, { mp: mpResults, accep
       // Ya en Odoo (reintento): el modo no cambia; los de antes no tenían venta interna.
       invoiceMode: order.odooOrderId ? (order.invoiceMode ?? (wantsInvoice ? 'fiscal' : 'none')) : invoiceModeOf({ ...order, wantsInvoice }),
       ...(mpPlan ? { mp: mpPlan.mp, mpOpen: mpPlan.mpOpen, mpPendingAccepted: mpPlan.mpPendingAccepted } : {}),
+      ...(refundPlan ? refundPlan.update : {}),
       updatedAt: new Date(),
     };
     tx.update(ref, update);
     return { order: { ...order, ...update }, alreadyConfirmed: false };
   });
+}
+
+// ---- Reintegro por el mismo medio ----
+const MP_REFUND_CLOSED = ['conciliado', 'hecho'];
+const MP_REFUND_UNTOUCHED = ['por_aprobar', 'a_mano'];
+
+// Compras del POS de la devolución y lo ya reintegrado de cada una. `getDoc`
+// es tx.get dentro de la transacción y ref.get fuera. Una compra que falta
+// tira: sin ella el reparto saldría torcido.
+async function readRefundContext(order, getDoc, db) {
+  const ids = [...new Set((order.returnLines ?? []).filter((l) => l.source === 'app').map((l) => String(l.purchaseId)))];
+  const purchasesById = new Map();
+  const refundedByPurchase = {};
+  await Promise.all(ids.map(async (id) => {
+    const [purchase, refunded] = await Promise.all([
+      getDoc(db.collection(COLLECTION).doc(id)), getDoc(db.collection(PURCHASE_REFUNDS).doc(id)),
+    ]);
+    if (!purchase.exists) throw new Error(`No se encontró la compra ${id}`);
+    purchasesById.set(id, withId(purchase));
+    refundedByPurchase[id] = refunded.exists ? { ...(refunded.data().byKey ?? {}) } : {};
+  }));
+  return { purchasesById, refundedByPurchase };
+}
+
+// Lo ya reintegrado sin lo que reservó este mismo pedido en un reclamo anterior (reintento).
+function withoutOwnReservation(refundedByPurchase, reserved) {
+  const out = {};
+  for (const [id, byKey] of Object.entries(refundedByPurchase)) {
+    out[id] = { ...byKey };
+    for (const [k, v] of Object.entries(reserved?.[id] ?? {})) out[id][k] = Math.max(0, round2((out[id][k] ?? 0) - v));
+  }
+  return out;
+}
+
+// GET /orders/:id/refund-options: topes por medio para la pantalla de caja.
+export async function refundOptions(orderId, deps = {}) {
+  const db = deps.db ?? getDb();
+  const order = await getOrderFrom(db, orderId);
+  if (!order.returnLines?.length) return { restricted: false, caps: {} };
+  const methodsById = await (deps.getPaymentMethodsById ?? getPaymentMethodsById)();
+  const { purchasesById, refundedByPurchase } = await readRefundContext(order, (r) => r.get(), db);
+  return refundCaps(order.returnLines, purchasesById, methodsById, withoutOwnReservation(refundedByPurchase, order.refundReserved));
+}
+
+// Valida que el reintegro vaya por el mismo medio y arma `mpRefunds` (lo de
+// Mercado Pago queda por aprobar) y el índice de lo reintegrado por compra.
+// Devuelve null si no hay nada que reservar. Solo lecturas: escribe quien llama.
+async function planOrderRefunds(order, refund, methodsById, getDoc, db) {
+  // Algún reintegro ya salió hacia Mercado Pago: no se rearma (el monto no se edita).
+  if (Object.values(order.mpRefunds ?? {}).some((r) => !MP_REFUND_UNTOUCHED.includes(r.status))) return null;
+  const hasCashBack = Boolean(refund?.cashBack?.length);
+  if (!hasCashBack && !order.refundReserved) return null;
+  const read = await readRefundContext(order, getDoc, db);
+  const refundedByPurchase = withoutOwnReservation(read.refundedByPurchase, order.refundReserved);
+  validateRefundMethods(refund, refundCaps(order.returnLines, read.purchasesById, methodsById, refundedByPurchase), methodsById);
+  const { mpRefunds, refundedDelta } = hasCashBack
+    ? planRefunds({ order, refund, purchasesById: read.purchasesById, methodsById, refundedByPurchase })
+    : { mpRefunds: {}, refundedDelta: {} };
+  // Índice: lo de los demás pedidos más lo de este (también suelta lo que este ya no usa).
+  const index = {};
+  for (const id of new Set([...Object.keys(refundedDelta), ...Object.keys(order.refundReserved ?? {})])) {
+    const byKey = { ...(refundedByPurchase[id] ?? {}) };
+    for (const [k, v] of Object.entries(refundedDelta[id] ?? {})) byKey[k] = round2((byKey[k] ?? 0) + v);
+    index[id] = byKey;
+  }
+  const hasMp = Object.keys(mpRefunds).length > 0;
+  const update = { refundReserved: refundedDelta };
+  if (hasMp) Object.assign(update, { mpRefunds, mpRefundOpen: Object.values(mpRefunds).some((r) => !MP_REFUND_CLOSED.includes(r.status)) });
+  else if (order.mpRefunds) Object.assign(update, { mpRefunds: null, mpRefundOpen: false });
+  return { index, update };
 }
 
 // ---- Mercado Pago en caja ----

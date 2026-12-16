@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  purchaseRefundables, refundCaps, validateRefundMethods, planRefunds, PURCHASE_REFUNDS,
+  purchaseRefundables, refundCaps, validateRefundMethods, planRefunds, PURCHASE_REFUNDS, mpRefundsEnabled,
 } from '../posRefundPlan.mjs';
 import { DEFAULT_PAYMENT_METHODS, withMethodDefaults } from '../posConfig.mjs';
 import { SALDO_METHOD } from '../posCredits.mjs';
@@ -224,4 +224,15 @@ test('planRefunds: dos transferencias de una compra se usan en orden, con lo ya 
     },
     refundedDelta: { p: { 'transferencia:#1': 2000, 'transferencia:#2': 1500 } },
   });
+});
+
+test('mpRefundsEnabled: prendido salvo MP_REFUNDS=0', (t) => {
+  const prev = process.env.MP_REFUNDS;
+  t.after(() => { if (prev === undefined) delete process.env.MP_REFUNDS; else process.env.MP_REFUNDS = prev; });
+  delete process.env.MP_REFUNDS;
+  assert.equal(mpRefundsEnabled(), true);
+  process.env.MP_REFUNDS = '0';
+  assert.equal(mpRefundsEnabled(), false);
+  process.env.MP_REFUNDS = '1';
+  assert.equal(mpRefundsEnabled(), true);
 });

@@ -30,6 +30,7 @@ import { statusOf, handle, httpError, validId } from './posHttp.mjs';
 import { createWebReturnsRouter } from './posWebReturnsRoutes.mjs';
 import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus, listPendingTransfers, listMpDay } from './posMpAdmin.mjs';
 import { mpVerifyEnabled } from './posMpService.mjs';
+import { mpRefundsEnabled } from './posRefundPlan.mjs';
 
 const router = Router();
 const auth = [requirePosAuth];
@@ -137,6 +138,8 @@ router.get('/config', ...auth, handle(async () => {
       internalJournalIds: [...new Set([settings.internalInvoiceJournalId, ...locales.map((l) => l.internalInvoiceJournalId)].filter(Boolean))],
       // Verificación de cobros con Mercado Pago (MP_VERIFY=0 la apaga): sin ella, la caja no muestra "Buscar en Mercado Pago".
       mpVerify: mpVerifyEnabled(),
+      // Reintegros por Mercado Pago (MP_REFUNDS=0 apaga la aprobación: quedan en el listado).
+      mpRefunds: mpRefundsEnabled(),
     },
   };
 }));
@@ -340,6 +343,12 @@ router.post('/orders/:id/confirm', ...cajas, handle(async (req) => {
   return claimAndConfirmPos(req.params.id, actingUser(req, order.localId), undefined, {
     acceptPendingTransfer: req.body?.acceptPendingTransfer === true,
   });
+}));
+
+// Reintegro de una devolución: medios de la compra del POS y hasta cuánto por cada uno ({ restricted, caps }).
+router.get('/orders/:id/refund-options', ...cajas, handle(async (req) => {
+  await orderFor(req);
+  return orders.refundOptions(req.params.id);
 }));
 
 // "Buscar en Mercado Pago": consulta los cobros de Mercado Pago del borrador y lo guarda en `order.mp`.

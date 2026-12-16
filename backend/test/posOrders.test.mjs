@@ -658,3 +658,138 @@ test('updateDraft: si no se pueden soltar los pagos ligados, guarda igual y no t
   }
   assert.equal((await stored()).payments[0].methodId, 'efectivo');
 });
+
+// ---- Reintegro por el mismo medio al confirmar la devolución ----
+import { refundOptions } from '../posOrders.mjs';
+import { SALDO_METHOD } from '../posCredits.mjs';
+
+const refundMethods = new Map([...mpMethods, [SALDO_METHOD.id, SALDO_METHOD]]);
+const appLine = (purchaseId, unitValue, extra = {}) => ({
+  rlId: 'R1', source: 'app', purchaseId, purchaseLineId: 'L1', productId: 1, sku: 'A1', name: 'Mesa', qty: 1, qtyBought: 1, qtyReturnedBefore: 0,
+  unitValue, partnerVat: '30123456', destinationId: 'stock', reason: 'Falla', ...extra,
+});
+
+// Compra del POS p1 (30.000) y una devolución d1 de esa compra con el reintegro dado.
+async function refundSetup({ purchasePayments, purchaseMp = {}, refund, returnValue = 30000, refunded = null }) {
+  const db = createFakeFirestore();
+  await db.collection('pos_counters').doc('cash_BL').set({ openSessionId: 'S1' });
+  await db.collection('pos_orders').doc('p1').set({
+    localId: 'BL', status: 'confirmado', number: 'BL-0001', payments: purchasePayments, totals: { collect: 30000, total: 30000, net: 30000 }, mp: purchaseMp,
+  });
+  if (refunded) await db.collection('pos_purchase_refunds').doc('p1').set({ byKey: refunded, updatedAt: new Date() });
+  await db.collection('pos_orders').doc('d1').set({
+    localId: 'BL', status: 'pendiente', number: 'BL-0002', createdAt: new Date('2026-12-15T14:30:00-03:00'), wantsInvoice: false,
+    customer: { ...customer }, discountChoice: null, shipping: null, lines: [], payments: [], returnLines: [appLine('p1', returnValue)],
+    refund, holderChangeReason: '',
+  });
+  const locales = DEFAULT_LOCALES;
+  const deps = {
+    db, getPaymentMethodsById: async () => refundMethods, listActivePromotions: async () => [],
+    getLocale: async (id) => locales.find((l) => l.id === id), getSettings: async () => withSettingsDefaults({}), getLocales: async () => locales,
+  };
+  const stored = async () => (await db.collection('pos_orders').doc('d1').get()).data();
+  const index = async () => (await db.collection('pos_purchase_refunds').doc('p1').get()).data();
+  return { db, deps, stored, index };
+}
+const creditPaid = { purchasePayments: [{ methodId: 'credito', detailId: '1', amount: null }], purchaseMp: { 'credito:1': { status: 'verificado', paymentId: '900', amount: 30000 } } };
+
+test('claimOrderForConfirm: reintegro por un medio que no se usó en la compra → error "no se usó en la compra"', async () => {
+  const { deps, stored, index } = await refundSetup({
+    purchasePayments: [{ methodId: 'efectivo', detailId: null, amount: null }], refund: { cashBack: [{ methodId: 'credito', amount: 30000 }], credit: 0 },
+  });
+  await assert.rejects(claimOrderForConfirm('d1', user, {}, deps), /no se usó en la compra/);
+  assert.equal((await stored()).confirmingSince, undefined);
+  assert.equal(await index(), undefined);
+});
+
+test('claimOrderForConfirm: reintegro por crédito de una compra pagada con su pago 900 → mpRefunds["900"] por_aprobar, mpRefundOpen true y pos_purchase_refunds/<compra>.byKey["credito:1"] = monto', async () => {
+  const { deps, stored, index } = await refundSetup({ ...creditPaid, refund: { cashBack: [{ methodId: 'credito', amount: 30000 }], credit: 0 } });
+  const { order } = await claimOrderForConfirm('d1', user, {}, deps);
+  const expected = { 900: { purchaseOrderId: 'p1', purchaseNumber: 'BL-0001', key: 'credito:1', amount: 30000, status: 'por_aprobar' } };
+  assert.deepEqual(order.mpRefunds, expected);
+  assert.equal(order.mpRefundOpen, true);
+  const saved = await stored();
+  assert.deepEqual(saved.mpRefunds, expected);
+  assert.equal(saved.mpRefundOpen, true);
+  assert.deepEqual((await index()).byKey, { 'credito:1': 30000 });
+});
+
+test('claimOrderForConfirm: segunda devolución de la misma compra no puede pasarse de lo que queda', async () => {
+  const { deps, stored, index } = await refundSetup({
+    ...creditPaid, refunded: { 'credito:1': 20000 }, returnValue: 15000, refund: { cashBack: [{ methodId: 'credito', amount: 15000 }], credit: 0 },
+  });
+  await assert.rejects(claimOrderForConfirm('d1', user, {}, deps), { message: 'El reintegro por Tarjeta crédito puede ser hasta $ 10.000' });
+  assert.equal((await stored()).confirmingSince, undefined);
+  assert.deepEqual((await index()).byKey, { 'credito:1': 20000 }, 'no reservó nada');
+});
+
+test('claimOrderForConfirm: dos devoluciones seguidas de la misma compra: la segunda ve lo que reservó la primera', async () => {
+  const { db, deps, index } = await refundSetup({ ...creditPaid, returnValue: 20000, refund: { cashBack: [{ methodId: 'credito', amount: 20000 }], credit: 0 } });
+  await claimOrderForConfirm('d1', user, {}, deps);
+  await db.collection('pos_orders').doc('d2').set({
+    ...(await db.collection('pos_orders').doc('d1').get()).data(), status: 'pendiente', number: 'BL-0003', confirmingSince: null,
+    mpRefunds: null, mpRefundOpen: null, refundReserved: null,
+    returnLines: [appLine('p1', 15000)], refund: { cashBack: [{ methodId: 'credito', amount: 15000 }], credit: 0 },
+  });
+  await assert.rejects(claimOrderForConfirm('d2', user, {}, deps), { message: 'El reintegro por Tarjeta crédito puede ser hasta $ 10.000' });
+  assert.deepEqual((await index()).byKey, { 'credito:1': 20000 });
+});
+
+test('claimOrderForConfirm: reintentar el reclamo (pedido en error) no reserva dos veces', async () => {
+  const { db, deps, stored, index } = await refundSetup({ ...creditPaid, refund: { cashBack: [{ methodId: 'credito', amount: 30000 }], credit: 0 } });
+  await claimOrderForConfirm('d1', user, {}, deps);
+  await db.collection('pos_orders').doc('d1').update({ status: 'error', confirmingSince: null });
+  const { order } = await claimOrderForConfirm('d1', user, {}, deps);
+  assert.equal(order.mpRefunds['900'].amount, 30000);
+  assert.deepEqual((await index()).byKey, { 'credito:1': 30000 });
+  assert.deepEqual((await stored()).refundReserved, { p1: { 'credito:1': 30000 } });
+});
+
+test('claimOrderForConfirm: reintegro solo en efectivo → sin mpRefunds; el índice suma el efectivo', async () => {
+  const { deps, stored, index } = await refundSetup({
+    purchasePayments: [{ methodId: 'efectivo', detailId: null, amount: null }], refunded: { 'efectivo:': 1000 },
+    returnValue: 20000, refund: { cashBack: [{ methodId: 'efectivo', amount: 12000 }], credit: 8000 },
+  });
+  const { order } = await claimOrderForConfirm('d1', user, {}, deps);
+  assert.equal(order.mpRefunds, undefined);
+  assert.equal(order.mpRefundOpen, undefined);
+  const saved = await stored();
+  assert.equal(saved.mpRefunds, undefined);
+  assert.deepEqual((await index()).byKey, { 'efectivo:': 13000 });
+});
+
+test('claimOrderForConfirm: todo a saldo a favor → no lee ni escribe el índice', async () => {
+  const { deps, index } = await refundSetup({ ...creditPaid, refund: { cashBack: [], credit: 30000 } });
+  const { order } = await claimOrderForConfirm('d1', user, {}, deps);
+  assert.ok(order.confirmingSince);
+  assert.equal(order.mpRefunds, undefined);
+  assert.equal(await index(), undefined);
+});
+
+test('claimOrderForConfirm: compra del POS que no existe → error "No se encontró la compra p9"', async () => {
+  const { db, deps } = await refundSetup({ ...creditPaid, refund: { cashBack: [{ methodId: 'credito', amount: 30000 }], credit: 0 } });
+  await db.collection('pos_orders').doc('d1').update({ returnLines: [appLine('p9', 30000)] });
+  await assert.rejects(claimOrderForConfirm('d1', user, {}, deps), { message: 'No se encontró la compra p9' });
+});
+
+test('claimOrderForConfirm: venta común (sin devolución) no lee pos_purchase_refunds', async () => {
+  const { db, deps } = await claimSetup('ahora');
+  await db.collection('pos_orders').doc('o1').update({ payments: [{ methodId: 'efectivo', detailId: null, amount: null }] });
+  const read = [];
+  const spyDb = {
+    ...db,
+    collection: (name) => { read.push(name); return db.collection(name); },
+    runTransaction: (fn) => db.runTransaction(fn),
+  };
+  const { order } = await claimOrderForConfirm('o1', user, {}, { ...deps, db: spyDb });
+  assert.ok(order.confirmingSince);
+  assert.ok(!read.includes('pos_purchase_refunds'));
+  assert.equal(order.mpRefunds, undefined);
+});
+
+test('refundOptions: topes por medio de la compra menos lo ya reintegrado; venta sin devolución → sin restricción', async () => {
+  const { deps } = await refundSetup({ ...creditPaid, refunded: { 'credito:1': 20000 }, refund: null });
+  assert.deepEqual(await refundOptions('d1', deps), { restricted: true, caps: { credito: 10000 } });
+  const plain = await claimSetup();
+  assert.deepEqual(await refundOptions('o1', plain.deps), { restricted: false, caps: {} });
+});

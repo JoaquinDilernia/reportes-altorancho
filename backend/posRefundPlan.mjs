@@ -11,6 +11,9 @@ import { pesos } from './posFormat.mjs';
 // Índice `pos_purchase_refunds/{purchaseId}` = { byKey: { [key]: monto reintegrado } }.
 export const PURCHASE_REFUNDS = 'pos_purchase_refunds';
 
+// Interruptor MP_REFUNDS=0: no se aprueban reintegros (todo queda en el listado). Sin definir: prendido.
+export const mpRefundsEnabled = () => process.env.MP_REFUNDS !== '0';
+
 const REFUNDABLE_MP_STATUSES = ['verificado', 'conciliado'];
 const NO_MP_PAYMENT = 'Sin pago de Mercado Pago para devolver';
 const NOT_POS_PURCHASE = 'La compra no es del POS';
