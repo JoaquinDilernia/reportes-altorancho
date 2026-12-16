@@ -11,6 +11,7 @@ import { mpRefundsEnabled } from './posRefundPlan.mjs';
 import { httpError } from './posHttp.mjs';
 import { pesos } from './posFormat.mjs';
 import { round2 } from './posPricing.mjs';
+import { payRefundInOdoo, defaultRefundOdooDeps } from './posRefundOdoo.mjs';
 
 const ORDERS = 'pos_orders';
 export const REFUND_STATUSES = ['por_aprobar', 'devolviendo', 'devuelto', 'conciliado', 'a_mano', 'hecho'];
@@ -38,8 +39,8 @@ const isoOf = (v) => {
 // true mientras algún reintegro no esté conciliado o hecho.
 export const computeMpRefundOpen = (mpRefunds) => Object.values(mpRefunds ?? {}).some((r) => !CLOSED.includes(r?.status));
 
-// Hasta que la Task 6 conecte el pago en Odoo: no registra nada.
-const payRefundInOdooStub = async () => ({ odooPaymentIds: [], warning: null });
+// Pago de la nota de crédito en el diario 35 (Task 6); los tests lo inyectan.
+const defaultPayRefundInOdoo = (order, paymentId) => payRefundInOdoo(order, paymentId, defaultRefundOdooDeps());
 
 const mpOrNotConnected = (mp) => {
   if (!mp) throw httpError(MP_NOT_CONNECTED, 503);
@@ -89,7 +90,7 @@ export async function approveRefund(orderId, { paymentId } = {}, user, deps = {}
   if (isManualKey(id)) throw new Error('Ese reintegro se hace a mano');
   const db = deps.db ?? getDb();
   const mp = mpOrNotConnected('mp' in deps ? deps.mp : defaultMpClient());
-  const payRefundInOdoo = deps.payRefundInOdoo ?? payRefundInOdooStub;
+  const payInOdoo = deps.payRefundInOdoo ?? defaultPayRefundInOdoo;
 
   // 1. por_aprobar → devolviendo en una transacción: un solo clic devuelve.
   const approvedAt = new Date().toISOString();
@@ -138,7 +139,7 @@ export async function approveRefund(orderId, { paymentId } = {}, user, deps = {}
   // 4. Pago de la nota de crédito en Odoo (nunca deshace la devolución).
   let odoo;
   try {
-    odoo = await payRefundInOdoo(done, id);
+    odoo = await payInOdoo(done, id);
   } catch (err) {
     odoo = { odooPaymentIds: [], warning: `No se pudo registrar en Odoo: ${err.message}` };
   }

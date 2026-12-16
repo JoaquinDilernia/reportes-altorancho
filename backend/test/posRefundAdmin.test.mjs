@@ -65,12 +65,14 @@ test('approveRefund: por_aprobar → devuelto con refundId y llama a Odoo', asyn
   assert.equal(res.mpRefunds['555'].status, 'devuelto');
 });
 
-test('approveRefund: sin Odoo conectado (stub por defecto) → devuelto sin pago de Odoo; aviso de Odoo se guarda', async () => {
+test('approveRefund: Odoo sin pago (aviso) o con error → devuelto igual; el aviso se guarda', async () => {
   const db = await seed({ r1: ret(), r2: ret() });
-  await approveRefund('r1', { paymentId: '555' }, admin, { db, mp: fakeMp() });
+  const noPayment = async () => ({ odooPaymentIds: [], warning: 'Sin nota de crédito: registrá el reintegro a mano en Odoo' });
+  await approveRefund('r1', { paymentId: '555' }, admin, { db, mp: fakeMp(), payRefundInOdoo: noPayment });
   const e1 = (await readOrder(db, 'r1')).mpRefunds['555'];
   assert.equal(e1.status, 'devuelto');
   assert.equal(e1.odooPaymentId, null);
+  assert.match(e1.odooWarning, /Sin nota de crédito/);
   const failing = async () => { throw new Error('Odoo caído'); };
   await approveRefund('r2', { paymentId: '555' }, admin, { db, mp: fakeMp(), payRefundInOdoo: failing });
   const e2 = (await readOrder(db, 'r2')).mpRefunds['555'];
@@ -106,7 +108,7 @@ test('approveRefund: el pago ya tiene 20000 devueltos a mano de 30000 y se piden
 
   const db2 = await seed({ r1: ret() });
   const mp2 = fakeMp({ pay: payment({ status: 'refunded', refundedAmount: 30000 }) });
-  await approveRefund('r1', { paymentId: '555' }, admin, { db: db2, mp: mp2 });
+  await approveRefund('r1', { paymentId: '555' }, admin, { db: db2, mp: mp2, payRefundInOdoo: odooOk() });
   assert.equal((await readOrder(db2, 'r1')).mpRefunds['555'].reason, 'En Mercado Pago queda $ 0 para devolver de ese pago');
 });
 
