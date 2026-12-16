@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  reconcileStep, findStatementLine, readOdooPayment, reconcileStatementLine, WRITEOFF_ACCOUNT_ID,
+  reconcileStep, findStatementLine, findRefundStatementLine, readOdooPayment, reconcileStatementLine, WRITEOFF_ACCOUNT_ID,
 } from '../posMpOdoo.mjs';
 
 const entry = { status: 'verificado', paymentId: '900', amount: 10000 };
@@ -94,6 +94,24 @@ test('findStatementLine: busca "Cobro", "Ingreso de dinero" o "Dinero recibido" 
   assert.equal(await findStatementLine('900', fakeOdoo([]).odoo), null);
   await assert.rejects(
     findStatementLine('900', fakeOdoo([{ id: 5, amount: 1, is_reconciled: false }, { id: 6, amount: 1, is_reconciled: false }]).odoo),
+    /más de una línea/,
+  );
+});
+
+test('findRefundStatementLine: las cuatro referencias de devolución, monto negativo; dos iguales → tira', async () => {
+  const { odoo, calls } = fakeOdoo([{ id: 8, amount: -15000, is_reconciled: false }]);
+  assert.deepEqual(await findRefundStatementLine('555', 15000, odoo), { id: 8, amount: -15000, isReconciled: false });
+  assert.deepEqual(calls, [[
+    'account.bank.statement.line', 'search_read',
+    [[['journal_id', '=', 35], ['payment_ref', 'in', [
+      'Devolución de cobro 555', 'Devolución parcial de cobro 555',
+      'Devolución de dinero recibido 555', 'Devolución parcial de dinero recibido 555',
+    ]], ['amount', '=', -15000]]],
+    { fields: ['id', 'amount', 'is_reconciled'] },
+  ]]);
+  assert.equal(await findRefundStatementLine('555', 15000, fakeOdoo([]).odoo), null);
+  await assert.rejects(
+    findRefundStatementLine('555', 15000, fakeOdoo([{ id: 8, amount: -15000, is_reconciled: false }, { id: 9, amount: -15000, is_reconciled: false }]).odoo),
     /más de una línea/,
   );
 });

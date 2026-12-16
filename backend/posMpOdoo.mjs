@@ -31,6 +31,24 @@ export async function findStatementLine(mpPaymentId, odoo = defaultOdoo) {
   return { id: l.id, amount: Number(l.amount), isReconciled: Boolean(l.is_reconciled) };
 }
 
+// Cómo nombra el extracto la devolución de un pago (línea negativa), con el id del pago.
+export const REFUND_STATEMENT_PREFIXES = [
+  'Devolución de cobro', 'Devolución parcial de cobro', 'Devolución de dinero recibido', 'Devolución parcial de dinero recibido',
+];
+export const refundStatementRefsOf = (mpPaymentId) => REFUND_STATEMENT_PREFIXES.map((p) => `${p} ${mpPaymentId}`);
+
+// Línea de la devolución de un reintegro en el extracto del diario 35 (amount = −monto),
+// o null si todavía no se importó. Más de una: no se sabe cuál es, tira.
+export async function findRefundStatementLine(mpPaymentId, amount, odoo = defaultOdoo) {
+  const rows = await odoo.read('account.bank.statement.line', 'search_read',
+    [[['journal_id', '=', MP_JOURNAL_ID], ['payment_ref', 'in', refundStatementRefsOf(mpPaymentId)], ['amount', '=', -cents(amount) / 100]]],
+    { fields: ['id', 'amount', 'is_reconciled'] });
+  if (!rows?.length) return null;
+  if (rows.length > 1) throw new Error(`Hay más de una línea de devolución del pago ${mpPaymentId} en el extracto`);
+  const [l] = rows;
+  return { id: l.id, amount: Number(l.amount), isReconciled: Boolean(l.is_reconciled) };
+}
+
 // Recibo del cobro en Odoo: estado y monto (cancelado = venta anulada), o null.
 export async function readOdooPayment(paymentId, odoo = defaultOdoo) {
   const rows = await odoo.read('account.payment', 'read', [[paymentId]], { fields: ['state', 'amount'] });
@@ -70,6 +88,7 @@ export async function reconcileStep(entry, odooPayment, deps) {
 export function defaultReconcileDeps(odoo = defaultOdoo) {
   return {
     findStatementLine: (mpPaymentId) => findStatementLine(mpPaymentId, odoo),
+    findRefundStatementLine: (mpPaymentId, amount) => findRefundStatementLine(mpPaymentId, amount, odoo),
     readOdooPayment: (paymentId) => readOdooPayment(paymentId, odoo),
     reconcileStatementLine,
   };

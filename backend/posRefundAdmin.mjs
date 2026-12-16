@@ -40,7 +40,7 @@ const isoOf = (v) => {
 export const computeMpRefundOpen = (mpRefunds) => Object.values(mpRefunds ?? {}).some((r) => !CLOSED.includes(r?.status));
 
 // Pago de la nota de crédito en el diario 35 (Task 6); los tests lo inyectan.
-const defaultPayRefundInOdoo = (order, paymentId) => payRefundInOdoo(order, paymentId, defaultRefundOdooDeps());
+export const defaultPayRefundInOdoo = (order, paymentId) => payRefundInOdoo(order, paymentId, defaultRefundOdooDeps());
 
 const mpOrNotConnected = (mp) => {
   if (!mp) throw httpError(MP_NOT_CONNECTED, 503);
@@ -58,7 +58,7 @@ function refundEntryOf(order, key) {
 // Cambia un reintegro de la devolución en una transacción (y recalcula
 // mpRefundOpen). `apply(entry)` devuelve el nuevo reintegro, o null para no
 // escribir nada (devuelve la devolución como está).
-function updateRefund(db, orderId, key, apply) {
+export function updateRefund(db, orderId, key, apply) {
   const ref = db.collection(ORDERS).doc(orderId);
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
@@ -74,13 +74,38 @@ function updateRefund(db, orderId, key, apply) {
 
 // Escribe el resultado de la devolución solo si el reintegro sigue `devolviendo`
 // con esta aprobación (si otro proceso ya lo resolvió, no lo pisa).
-const finishRefund = (db, orderId, key, approvedAt, apply) => updateRefund(db, orderId, key, (e) => (
+export const finishRefund = (db, orderId, key, approvedAt, apply) => updateRefund(db, orderId, key, (e) => (
   e.status === 'devolviendo' && e.approvedAt === approvedAt ? apply(e) : null
 ));
 
 // Error sin respuesta clara de Mercado Pago (red, tiempo agotado, 5xx, 408/409/429):
 // la devolución pudo haberse hecho, no se pasa a mano.
-const isUnknownOutcome = (err) => !err?.status || err.status >= 500 || [408, 409, 429].includes(err.status);
+export const isUnknownOutcome = (err) => !err?.status || err.status >= 500 || [408, 409, 429].includes(err.status);
+
+// Clave de idempotencia de la devolución en Mercado Pago: la misma en la aprobación y en los reintentos.
+export const refundIdempotencyKey = (orderId, paymentId) => `pos-refund-${orderId}-${paymentId}`;
+export const rejectedReason = (err) => `Mercado Pago rechazó la devolución: ${err.mpMessage || err.message}`;
+
+// Devuelto: monto e id del reembolso de Mercado Pago (sin el error de un intento anterior).
+export function refundedEntry(e, refund, refundedAt) {
+  const { error: _e, ...base } = e;
+  const refundAmount = Number.isFinite(Number(refund?.amount)) && refund?.amount != null ? Number(refund.amount) : Number(e.amount);
+  return { ...base, status: 'devuelto', refundId: refund?.id != null ? String(refund.id) : null, refundedAt, refundAmount };
+}
+
+// Paga la nota de crédito en Odoo (nunca tira ni deshace la devolución) y guarda
+// el pago o el aviso en el reintegro, si sigue devuelto.
+export async function payRefundAndSave(db, order, paymentId, payInOdoo) {
+  let odoo;
+  try {
+    odoo = await payInOdoo(order, paymentId);
+  } catch (err) {
+    odoo = { odooPaymentIds: [], warning: `No se pudo registrar en Odoo: ${err.message}` };
+  }
+  return updateRefund(db, order.id, paymentId, (e) => (e.status !== 'devuelto' ? null : {
+    ...e, odooPaymentId: odoo?.odooPaymentIds?.[0] ?? null, odooWarning: odoo?.warning ?? null,
+  }));
+}
 
 // Administración aprueba: el POS devuelve el reintegro por Mercado Pago al mismo pago.
 export async function approveRefund(orderId, { paymentId } = {}, user, deps = {}) {
@@ -101,6 +126,8 @@ export async function approveRefund(orderId, { paymentId } = {}, user, deps = {}
     return { ...base, status: 'devolviendo', approvedBy, approvedAt };
   });
   const amount = Number(started.mpRefunds[id].amount);
+  const toManual = (reason) => finishRefund(db, orderId, id, approvedAt, (e) => ({ ...e, status: 'a_mano', reason }));
+  if (!(cents(amount) > 0)) return toManual('Monto inválido');
 
   // 2. Lo que queda por devolver de ese pago en Mercado Pago (cubre devoluciones hechas a mano desde el panel).
   let payment;
@@ -111,7 +138,6 @@ export async function approveRefund(orderId, { paymentId } = {}, user, deps = {}
     await finishRefund(db, orderId, id, approvedAt, ({ approvedBy: _b, approvedAt: _a, ...e }) => ({ ...e, status: 'por_aprobar' }));
     throw httpError(MP_UNAVAILABLE, 502);
   }
-  const toManual = (reason) => finishRefund(db, orderId, id, approvedAt, (e) => ({ ...e, status: 'a_mano', reason }));
   if (!payment) return toManual('No existe ese pago en Mercado Pago');
   const leftCents = REFUNDABLE_PAYMENT.includes(payment.status)
     ? Math.max(0, cents(payment.amount) - cents(payment.refundedAmount ?? 0)) : 0;
@@ -120,32 +146,20 @@ export async function approveRefund(orderId, { paymentId } = {}, user, deps = {}
   // 3. Devolución con clave de idempotencia (un reintento no devuelve dos veces).
   let refund;
   try {
-    refund = await mp.refundPayment(id, amount, `pos-refund-${orderId}-${id}`);
+    refund = await mp.refundPayment(id, amount, refundIdempotencyKey(orderId, id));
   } catch (err) {
     if (isUnknownOutcome(err)) {
       await finishRefund(db, orderId, id, approvedAt, (e) => ({ ...e, error: MP_NO_ANSWER }));
       throw httpError(MP_NO_ANSWER, 502);
     }
-    return toManual(`Mercado Pago rechazó la devolución: ${err.mpMessage || err.message}`);
+    return toManual(rejectedReason(err));
   }
   const refundedAt = new Date().toISOString();
-  const refundAmount = Number.isFinite(Number(refund?.amount)) && refund?.amount != null ? Number(refund.amount) : amount;
-  const done = await finishRefund(db, orderId, id, approvedAt, (e) => {
-    const { error: _e, ...base } = e;
-    return { ...base, status: 'devuelto', refundId: refund?.id != null ? String(refund.id) : null, refundedAt, refundAmount };
-  });
+  const done = await finishRefund(db, orderId, id, approvedAt, (e) => refundedEntry(e, refund, refundedAt));
   if (done.mpRefunds?.[id]?.status !== 'devuelto') return done;
 
   // 4. Pago de la nota de crédito en Odoo (nunca deshace la devolución).
-  let odoo;
-  try {
-    odoo = await payInOdoo(done, id);
-  } catch (err) {
-    odoo = { odooPaymentIds: [], warning: `No se pudo registrar en Odoo: ${err.message}` };
-  }
-  return updateRefund(db, orderId, id, (e) => (e.status !== 'devuelto' ? null : {
-    ...e, odooPaymentId: odoo?.odooPaymentIds?.[0] ?? null, odooWarning: odoo?.warning ?? null,
-  }));
+  return payRefundAndSave(db, done, id, payInOdoo);
 }
 
 // Administración rechaza un reintegro por aprobar (devolución cargada con error): no sale plata, queda a mano.

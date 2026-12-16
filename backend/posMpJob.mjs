@@ -14,6 +14,11 @@ import {
   checkOrderMp, loadUsedMpIds, defaultMpClient, isTransferKey, hasUnverifiedTransfer,
   computeMpOpen, verifiedSinceMs, MP_LINKS, MP_UNAVAILABLE,
 } from './posMpService.mjs';
+import { PURCHASE_REFUNDS, mpRefundsEnabled } from './posRefundPlan.mjs';
+import {
+  updateRefund, finishRefund, isUnknownOutcome, refundIdempotencyKey, rejectedReason, refundedEntry,
+  payRefundAndSave, defaultPayRefundInOdoo, MP_NO_ANSWER,
+} from './posRefundAdmin.mjs';
 
 const ORDERS = 'pos_orders';
 const cents = (n) => Math.round(Number(n) * 100);
@@ -82,6 +87,16 @@ const DAY_MS = 24 * 60 * 60_000;
 // Estados de Mercado Pago de un pago que se devolvió: no se concilia, va a administración.
 const REFUNDED_MP_STATUSES = ['refunded', 'cancelled', 'charged_back'];
 
+// Pago devuelto entero (refunded) y cubierto por los reintegros del POS de ese
+// cobro (índice pos_purchase_refunds de la venta): no es un problema, el cobro
+// se concilia como siempre (la devolución tiene su propia línea en el extracto).
+async function refundedByPos(order, key, payment, deps, ctx) {
+  if (payment.status !== 'refunded' || !deps.loadPurchaseRefunds) return false;
+  ctx.byKey ??= (await deps.loadPurchaseRefunds(order.id)) ?? {};
+  const refunded = Number(payment.refundedAmount) || Number(payment.amount) || 0;
+  return refunded > 0 && cents(ctx.byKey[key] ?? 0) >= cents(refunded);
+}
+
 // Concilia en Odoo los cobros verificados de una venta. Devuelve los cambios a
 // guardar (o null). Cada cobro por separado: un error se cuenta, el cobro
 // queda verificado y se reintenta en la próxima vuelta.
@@ -91,6 +106,7 @@ async function reconcileOrder(order, mp, deps, now, res) {
   const at = now.toISOString();
   const changes = {};
   let reconciled = 0;
+  const ctx = {};
   for (const [key, entry] of entries) {
     try {
       // Ventas viejas sin el id del recibo: no hay contra qué conciliar.
@@ -106,7 +122,7 @@ async function reconcileOrder(order, mp, deps, now, res) {
       if (!deps.mp) throw new Error(MP_UNAVAILABLE);
       const payment = await deps.mp.getPayment(entry.paymentId);
       if (!payment) throw new Error(`El pago ${entry.paymentId} no aparece en Mercado Pago`);
-      if (REFUNDED_MP_STATUSES.includes(payment.status)) {
+      if (REFUNDED_MP_STATUSES.includes(payment.status) && !(await refundedByPos(order, key, payment, deps, ctx))) {
         changes[key] = { ...entry, status: 'devuelto', mpStatus: payment.status, checkedAt: at };
         continue;
       }
@@ -132,10 +148,96 @@ async function reconcileOrder(order, mp, deps, now, res) {
   return Object.keys(changes).length ? { changes, reconciled } : null;
 }
 
+// ---- Reintegros por Mercado Pago (devoluciones con mpRefundOpen) ----
+
+// Un devolviendo sin error recién aprobado lo está esperando administración: la tarea no lo toca.
+export const REFUND_RETRY_AFTER_MS = 2 * 60_000;
+// Diferencia de reloj aceptada entre el POS y Mercado Pago al buscar el reembolso ya hecho.
+const REFUND_CLOCK_SKEW_MS = 5 * 60_000;
+const FAILED_MP_REFUNDS = ['rejected', 'cancelled'];
+
+// Un reintegro: devolviendo → busca el reembolso en Mercado Pago (o reintenta con
+// la misma clave), devuelto → paga en Odoo, y con la conciliación prendida, la
+// línea "Devolución … <id>" del extracto → conciliado. Cada escritura solo pisa
+// el reintegro si sigue en el estado que se leyó.
+async function settleRefund(order, id, entry, deps, now, res, claimed) {
+  const { db, payRefundInOdoo, reconcile } = deps.refunds;
+  let cur = order;
+  let e = entry;
+  if (e?.status === 'devolviendo') {
+    const approvedMs = Date.parse(e.approvedAt);
+    if (!e.error && !(now.getTime() - approvedMs >= REFUND_RETRY_AFTER_MS)) return;
+    if (!deps.mp) throw new Error(MP_UNAVAILABLE);
+    const payment = await deps.mp.getPayment(id);
+    if (!payment) throw new Error(`El pago ${id} no aparece en Mercado Pago`);
+    // Reembolso de ese monto hecho desde la aprobación (la devolución se hizo pero no llegó la respuesta).
+    // No se vuelve a mirar lo que queda por devolver: vería este mismo reembolso.
+    const since = approvedMs - REFUND_CLOCK_SKEW_MS;
+    let refund = (payment.refunds ?? []).find((r) => r?.id != null && !claimed.has(String(r.id))
+      && !FAILED_MP_REFUNDS.includes(r.status) && cents(r.amount) === cents(e.amount) && Date.parse(r.createdAt) >= since);
+    let refundedAt = refund?.createdAt ?? now.toISOString();
+    if (!refund) {
+      // Con los reintegros apagados (MP_REFUNDS=0) no sale plata.
+      if (!mpRefundsEnabled()) return;
+      try {
+        refund = await deps.mp.refundPayment(id, Number(e.amount), refundIdempotencyKey(order.id, id));
+        refundedAt = now.toISOString();
+      } catch (err) {
+        if (isUnknownOutcome(err)) {
+          await finishRefund(db, order.id, id, e.approvedAt, (x) => ({ ...x, error: MP_NO_ANSWER }));
+          throw new Error(MP_NO_ANSWER);
+        }
+        await finishRefund(db, order.id, id, e.approvedAt, (x) => ({ ...x, status: 'a_mano', reason: rejectedReason(err) }));
+        return;
+      }
+    }
+    if (refund?.id != null) claimed.add(String(refund.id));
+    cur = await finishRefund(db, order.id, id, e.approvedAt, (x) => refundedEntry(x, refund, refundedAt));
+    e = cur?.mpRefunds?.[id];
+    if (e?.status !== 'devuelto') return;
+    res.refunds.refunded += 1;
+  }
+  // Devuelto sin el pago de Odoo ni el aviso: se paga la nota de crédito (una vez).
+  if (e?.status === 'devuelto' && e.odooPaymentId == null && !e.odooWarning) {
+    cur = await payRefundAndSave(db, cur, id, payRefundInOdoo);
+    e = cur?.mpRefunds?.[id];
+  }
+  // Conciliación (MP_RECONCILE=1): la línea negativa del extracto contra el pago de Odoo.
+  if (reconcile && e?.status === 'devuelto' && e.odooPaymentId != null) {
+    const line = await reconcile.findRefundStatementLine(id, e.refundAmount ?? e.amount);
+    if (!line) return;
+    if (!line.isReconciled) await reconcile.reconcileStatementLine({ statementLineId: line.id, paymentId: e.odooPaymentId });
+    const at = now.toISOString();
+    await updateRefund(db, order.id, id, (x) => (x.status === 'devuelto' && String(x.odooPaymentId) === String(e.odooPaymentId)
+      ? { ...x, status: 'conciliado', reconciledAt: at } : null));
+    res.refunds.reconciled += 1;
+  }
+}
+
+async function settleRefunds(deps, now, res) {
+  const orders = await deps.refunds.listOpenOrders();
+  // Reembolsos de Mercado Pago que ya son de algún reintegro: no se toman para otro.
+  const claimed = new Set(orders.flatMap((o) => Object.values(o.mpRefunds ?? {}).map((r) => r?.refundId))
+    .filter((v) => v != null).map(String));
+  for (const order of orders) {
+    // Solo devoluciones confirmadas (las que quedaron en error no se devuelven).
+    if (order.status !== 'confirmado') continue;
+    for (const [id, entry] of Object.entries(order.mpRefunds ?? {})) {
+      try {
+        await settleRefund(order, id, entry, deps, now, res, claimed);
+      } catch (err) {
+        res.errors.push(`${order.number ?? order.id}: ${err.message}`);
+      }
+    }
+  }
+}
+
 // Una vuelta. `deps`: { listOpenOrders, saveOrderMp, mp, loadUsedMpIds,
 // linkPayment, setPickingWarning, getPaymentMethodsById, getLocale, reconcile }
 // (`reconcile`: { findStatementLine, readOdooPayment, reconcileStatementLine },
-// o null/ausente para no conciliar).
+// o null/ausente para no conciliar), loadPurchaseRefunds(ventaId) → byKey (opcional),
+// refunds: { db, listOpenOrders, payRefundInOdoo, reconcile: { findRefundStatementLine,
+// reconcileStatementLine } | null } (opcional: sin él no se tocan los reintegros).
 export async function runMpCycle(deps, now = new Date()) {
   const res = { checked: 0, verified: 0, expired: 0, reconciled: 0, errors: [] };
   const orders = await deps.listOpenOrders();
@@ -192,6 +294,16 @@ export async function runMpCycle(deps, now = new Date()) {
       res.errors.push(`${order.number ?? order.id}: ${err.message}`);
     }
   }
+  // Reintegros: el resultado solo los nombra si la vuelta hizo algo con ellos.
+  if (deps.refunds) {
+    res.refunds = { refunded: 0, reconciled: 0 };
+    try {
+      await settleRefunds(deps, now, res);
+    } catch (err) {
+      res.errors.push(`Reintegros: ${err.message}`);
+    }
+    if (!res.refunds.refunded && !res.refunds.reconciled) delete res.refunds;
+  }
   return res;
 }
 
@@ -201,6 +313,18 @@ export async function runMpCycle(deps, now = new Date()) {
 export async function listOpenMpOrders(db = getDb()) {
   const snap = await db.collection(ORDERS).where('mpOpen', '==', true).get();
   return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+}
+
+// Devoluciones con reintegros abiertos (índice de un campo: mpRefundOpen).
+export async function listOpenRefundOrders(db = getDb()) {
+  const snap = await db.collection(ORDERS).where('mpRefundOpen', '==', true).get();
+  return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+}
+
+// Lo que el POS ya reintegró de cada cobro de una venta (índice pos_purchase_refunds).
+export async function loadPurchaseRefunds(db, purchaseId) {
+  const snap = await db.collection(PURCHASE_REFUNDS).doc(String(purchaseId)).get();
+  return snap.exists ? { ...(snap.data().byKey ?? {}) } : {};
 }
 
 // Liga el pago al cobro en una transacción: libre o ya de este mismo cobro →
@@ -252,8 +376,16 @@ export function saveOrderMpChanges(db, orderId, { mp: changes = null, from = 'pe
 
 // `reconcile`: arma la conciliación en Odoo (index.mjs la prende con MP_RECONCILE=1).
 export function defaultMpDeps(db = getDb(), { reconcile = false } = {}) {
+  const odooReconcile = reconcile ? defaultReconcileDeps() : null;
   return {
-    reconcile: reconcile ? defaultReconcileDeps() : null,
+    reconcile: odooReconcile,
+    loadPurchaseRefunds: (purchaseId) => loadPurchaseRefunds(db, purchaseId),
+    refunds: {
+      db,
+      listOpenOrders: () => listOpenRefundOrders(db),
+      payRefundInOdoo: defaultPayRefundInOdoo,
+      reconcile: odooReconcile,
+    },
     mp: defaultMpClient(),
     listOpenOrders: () => listOpenMpOrders(db),
     saveOrderMp: (orderId, patch) => saveOrderMpChanges(db, orderId, patch),
@@ -275,8 +407,9 @@ export async function runScheduledMpCycle(makeDeps = defaultMpDeps, now = new Da
   running = true;
   try {
     const res = await runMpCycle(makeDeps(), now);
-    if (res.checked || res.reconciled || res.errors.length) {
+    if (res.checked || res.reconciled || res.refunds || res.errors.length) {
       console.log(`[mp] ${res.checked} ventas consultadas, ${res.verified} verificados, ${res.expired} vencidos, ${res.reconciled} conciliados`
+        + (res.refunds ? `; reintegros: ${res.refunds.refunded} devueltos, ${res.refunds.reconciled} conciliados` : '')
         + (res.errors.length ? `; errores: ${res.errors.join(' · ')}` : ''));
     }
     return res;

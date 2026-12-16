@@ -255,3 +255,17 @@ test('approveRefund: Mercado Pago no responde al consultar el pago → vuelve a 
   assert.equal(e.status, 'por_aprobar');
   assert.equal(e.approvedBy, undefined);
 });
+
+test('approveRefund: monto 0, negativo o no numérico → a_mano "Monto inválido" sin llamar a Mercado Pago', async () => {
+  for (const amount of [0, -100, 'abc', null]) {
+    const db = await seed({ r1: ret({ mpRefunds: { 555: mpEntry({ amount }) } }) });
+    const mp = fakeMp();
+    const payRefundInOdoo = odooOk();
+    await approveRefund('r1', { paymentId: '555' }, admin, { db, mp, payRefundInOdoo });
+    assert.deepEqual(mp.calls, [], String(amount));
+    const e = (await readOrder(db, 'r1')).mpRefunds['555'];
+    assert.equal(e.status, 'a_mano', String(amount));
+    assert.equal(e.reason, 'Monto inválido');
+    assert.equal(payRefundInOdoo.calls.length, 0);
+  }
+});
