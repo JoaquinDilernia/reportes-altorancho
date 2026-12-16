@@ -18,9 +18,12 @@ function payerDocOf(raw) {
   return null;
 }
 
+// Transferencias al alias: desde un banco (account_fund, cvu), desde otra cuenta
+// de Mercado Pago (money_transfer, INTRA_PSP) o por DEBIN — todas PSP_TRANSFER.
+// Visto con datos reales el 2026-12-16.
 function kindOf(raw) {
-  if (raw.operation_type === 'account_fund') return 'transfer';
   const poiType = raw.point_of_interaction?.type;
+  if (raw.operation_type === 'account_fund' || poiType === 'PSP_TRANSFER') return 'transfer';
   if (poiType === 'POINT' || poiType === 'INSTORE') return 'posnet';
   return 'other';
 }

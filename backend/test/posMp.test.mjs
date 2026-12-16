@@ -60,6 +60,19 @@ test('normalizeMpPayment: posnet POINT o INSTORE → kind posnet con storeId com
   }
 });
 
+test('normalizeMpPayment: transferencia desde otra cuenta de Mercado Pago o DEBIN (PSP_TRANSFER) → kind transfer', () => {
+  for (const [op, sub, method] of [['money_transfer', 'INTRA_PSP', 'account_money'], ['money_transfer', 'INTER_PSP', 'debin_transfer']]) {
+    const p = normalizeMpPayment({
+      id: 555, status: 'approved', transaction_amount: 1000, date_created: '2026-12-16T10:00:00.000-03:00',
+      operation_type: op, payment_method_id: method,
+      point_of_interaction: { type: 'PSP_TRANSFER', sub_type: sub },
+      payer: { identification: { type: 'DNI', number: '30.123.456' } },
+    });
+    assert.equal(p.kind, 'transfer');
+    assert.equal(p.payerDoc, '30123456');
+  }
+});
+
 test('normalizeMpPayment: otro tipo (web) → kind other', () => {
   const p = normalizeMpPayment(webRaw);
   assert.equal(p.kind, 'other');
