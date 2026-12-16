@@ -252,9 +252,9 @@ test('validatePaymentMethod: pedido de n° de operación: required, optional o n
   for (const operation of ['required', 'optional', null, undefined]) assert.deepEqual(validatePaymentMethod({ ...m, operation }), []);
 });
 
-test('DEFAULT_PAYMENT_METHODS: transferencia pide n° de operación; tarjetas opcional; efectivo y GoCuotas no', () => {
+test('DEFAULT_PAYMENT_METHODS: transferencia y tarjetas piden n° de operación opcional; efectivo y GoCuotas no', () => {
   const op = Object.fromEntries(DEFAULT_PAYMENT_METHODS.map((m) => [m.id, m.operation ?? null]));
-  assert.deepEqual(op, { efectivo: null, efectivo_usd: null, transferencia: 'required', debito: 'optional', credito: 'optional', gocuotas: null });
+  assert.deepEqual(op, { efectivo: null, efectivo_usd: null, transferencia: 'optional', debito: 'optional', credito: 'optional', gocuotas: null });
 });
 
 test('withSettingsDefaults: cierre de caja con la lista de gastos, retiros a CAIN/EFEPE y cuentas de diferencia', () => {
@@ -318,4 +318,15 @@ test('usdJournals: diarios de dólares por defecto, validados y elegidos según 
   assert.ok(!validateSettings({ ...s }).some((e) => /dólares/.test(e)));
   assert.ok(validateSettings({ ...s, usdJournals: { internal: 0, fiscal: 71 } }).some((e) => /dólares/.test(e)));
   assert.ok(validateSettings({ ...s, usdJournals: { internal: 45, fiscal: 'x' } }).some((e) => /dólares/.test(e)));
+});
+
+test('locales: store_id de Mercado Pago por defecto (también en los guardados sin el campo) y validado', async () => {
+  const { DEFAULT_LOCALES: locs, withLocaleDefaults: withDefaults, validateLocale: validate } = await import('../posConfig.mjs');
+  assert.deepEqual(locs.map((l) => [l.id, l.mpStoreId]), [['LL', '47430197'], ['BL', '72892788'], ['AL', '83180306']]);
+  const { mpStoreId: _omit, ...stored } = locs[1];
+  assert.equal(withDefaults(stored).mpStoreId, '72892788');
+  assert.equal(withDefaults({ ...stored, mpStoreId: '123' }).mpStoreId, '123');
+  assert.deepEqual(validate({ ...locs[0], mpStoreId: '47430197' }), []);
+  assert.deepEqual(validate({ ...locs[0], mpStoreId: null }), []);
+  assert.ok(validate({ ...locs[0], mpStoreId: 'abc' }).includes('Local de Mercado Pago (store_id) inválido'));
 });

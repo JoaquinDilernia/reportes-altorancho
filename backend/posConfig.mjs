@@ -13,11 +13,12 @@ const CACHE_MS = 30 * 1000;
 // con defaultReturnDestinations si el local no tiene los suyos.
 // Diario de venta interna (sin factura) de cada local, verificado el
 // 2026-11-17: Ventas Internas San Isidro (VINSI) 85, Belgrano (VINBE) 86,
-// Alcorta (VINAL) 87.
+// Alcorta (VINAL) 87. `mpStoreId`: store_id de Mercado Pago del posnet de
+// cada local (docs/cobros/README.md), para cruzar sus cobros.
 export const DEFAULT_LOCALES = [
-  { id: 'LL', name: 'Las Lomas', warehouseId: 1, stockLocationId: 8, exhibicionLocationId: 324, teamId: 6, invoiceJournalId: 32, internalInvoiceJournalId: 85, cashJournalId: 54, internalCashJournalId: 33, address: '', active: true, returnPickingTypeId: 6, internalPickingTypeId: 5 },
-  { id: 'BL', name: 'Belgrano', warehouseId: 40, stockLocationId: 372, exhibicionLocationId: 379, teamId: 18, invoiceJournalId: 65, internalInvoiceJournalId: 86, cashJournalId: 67, internalCashJournalId: 66, address: '', active: true, returnPickingTypeId: 308, internalPickingTypeId: 307 },
-  { id: 'AL', name: 'Alcorta', warehouseId: 41, stockLocationId: 397, exhibicionLocationId: 415, teamId: 25, invoiceJournalId: 78, internalInvoiceJournalId: 87, cashJournalId: 79, internalCashJournalId: 80, address: '', active: true, returnPickingTypeId: 352, internalPickingTypeId: 351 },
+  { id: 'LL', name: 'Las Lomas', warehouseId: 1, stockLocationId: 8, exhibicionLocationId: 324, teamId: 6, invoiceJournalId: 32, internalInvoiceJournalId: 85, cashJournalId: 54, internalCashJournalId: 33, address: '', active: true, returnPickingTypeId: 6, internalPickingTypeId: 5, mpStoreId: '47430197' },
+  { id: 'BL', name: 'Belgrano', warehouseId: 40, stockLocationId: 372, exhibicionLocationId: 379, teamId: 18, invoiceJournalId: 65, internalInvoiceJournalId: 86, cashJournalId: 67, internalCashJournalId: 66, address: '', active: true, returnPickingTypeId: 308, internalPickingTypeId: 307, mpStoreId: '72892788' },
+  { id: 'AL', name: 'Alcorta', warehouseId: 41, stockLocationId: 397, exhibicionLocationId: 415, teamId: 25, invoiceJournalId: 78, internalInvoiceJournalId: 87, cashJournalId: 79, internalCashJournalId: 80, address: '', active: true, returnPickingTypeId: 352, internalPickingTypeId: 351, mpStoreId: '83180306' },
 ];
 
 export const DEFAULT_SETTINGS = {
@@ -111,12 +112,15 @@ const cuotas = (n, name) => ({ id: String(n), label: n === 1 ? '1 cuota' : `${n}
 // Medio de pago en dólares; su diario sale de settings.usdJournals, no del medio.
 export const USD_METHOD_ID = 'efectivo_usd';
 export const isUsdMethod = (method) => method?.currency === 'USD';
+// Transferencia: el único medio que se puede repetir en una venta (el cliente
+// transfiere en partes); cada una es un cobro propio en Odoo.
+export const TRANSFER_METHOD_ID = 'transferencia';
 export const usdJournalId = (order, settings) => (order?.invoiceMode === 'internal' ? settings.usdJournals.internal : settings.usdJournals.fiscal);
 
 export const DEFAULT_PAYMENT_METHODS = [
   { id: 'efectivo', label: 'Efectivo', discountPct: 15, odooName: 'Efectivo', details: [], order: 1, active: true },
   { id: USD_METHOD_ID, label: 'Efectivo USD', currency: 'USD', discountPct: 15, odooName: 'Efectivo', odooJournal: null, details: [], order: 1.5, active: false },
-  { id: 'transferencia', label: 'Transferencia', discountPct: 20, odooName: 'Transferencia', details: [], order: 2, active: true, operation: 'required' },
+  { id: 'transferencia', label: 'Transferencia', discountPct: 20, odooName: 'Transferencia', details: [], order: 2, active: true, operation: 'optional' },
   { id: 'debito', label: 'Tarjeta débito', discountPct: 0, odooName: 'Mercado Pago Debito', details: [], order: 3, active: true, operation: 'optional' },
   {
     id: 'credito', label: 'Tarjeta crédito', discountPct: 0, odooName: null, order: 4, active: true, operation: 'optional',
@@ -164,6 +168,7 @@ export function validateLocale(input) {
   if (input.internalCashJournalId != null && !isId(input.internalCashJournalId)) errors.push('Caja interna inválida');
   if (input.returnPickingTypeId != null && !isId(input.returnPickingTypeId)) errors.push('Tipo de remito de devolución inválido');
   if (input.internalPickingTypeId != null && !isId(input.internalPickingTypeId)) errors.push('Tipo de transferencia interna inválido');
+  if (input.mpStoreId != null && input.mpStoreId !== '' && !/^\d{1,20}$/.test(String(input.mpStoreId))) errors.push('Local de Mercado Pago (store_id) inválido');
   errors.push(...validateDestinations(input.returnDestinations));
   return errors;
 }
@@ -318,6 +323,7 @@ export function withLocaleDefaults(locale) {
     internalPickingTypeId: locale.internalPickingTypeId ?? base.internalPickingTypeId ?? null,
     cashJournalId: locale.cashJournalId ?? base.cashJournalId ?? null,
     internalCashJournalId: locale.internalCashJournalId ?? base.internalCashJournalId ?? null,
+    mpStoreId: locale.mpStoreId ?? base.mpStoreId ?? null,
   };
 }
 
@@ -335,7 +341,14 @@ export function isInternalJournal(journalId, locales, settings) {
 // 2026-11-03: Banco Galicia Cta Cte $ 7, Mercado Pago 35, GoCuotas 47.
 // 2026-12-15: transferencia a Mercado Pago (los clientes transfieren al alias de MP).
 export const DEFAULT_PAYMENT_JOURNALS = { efectivo: 'local', transferencia: 35, debito: 35, credito: 35, gocuotas: 47 };
-const withMethodDefaults = (m) => ({ ...m, odooJournal: m.odooJournal !== undefined ? m.odooJournal : DEFAULT_PAYMENT_JOURNALS[m.id] ?? null });
+// Lo guardado en Firestore sin `odooJournal` u `operation` toma el valor
+// inicial del medio (un null guardado = no tiene / no pide: se respeta).
+const DEFAULT_OPERATIONS = Object.fromEntries(DEFAULT_PAYMENT_METHODS.filter((m) => m.operation).map((m) => [m.id, m.operation]));
+export const withMethodDefaults = (m) => ({
+  ...m,
+  odooJournal: m.odooJournal !== undefined ? m.odooJournal : DEFAULT_PAYMENT_JOURNALS[m.id] ?? null,
+  ...(m.operation === undefined && DEFAULT_OPERATIONS[m.id] ? { operation: DEFAULT_OPERATIONS[m.id] } : {}),
+});
 
 export function paymentJournalId(method, locale) {
   if (method?.odooJournal === 'local') return locale?.cashJournalId ?? null;

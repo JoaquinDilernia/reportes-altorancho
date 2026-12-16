@@ -7,7 +7,7 @@
 import { getDb } from './firestore.mjs';
 import {
   getLocale, getLocales, getSettings, getPaymentMethodsById, originLocationId, localeIdsOf, resolveOdooPaymentName,
-  returnDestinationsOf, isInternalJournal, isUsdMethod,
+  returnDestinationsOf, isInternalJournal, isUsdMethod, TRANSFER_METHOD_ID,
 } from './posConfig.mjs';
 import { ensureDailyRate, settleUsdPayments } from './posFx.mjs';
 import { httpError } from './posHttp.mjs';
@@ -29,6 +29,10 @@ import { readReservations, checkAvailability, writeReservations } from './posSto
 import { isValidCuit } from './feriaOdoo.mjs';
 import { findVariosProductId } from './posOdoo.mjs';
 import { giftTotal } from './posGiftCards.mjs';
+import {
+  mpPaymentsOf, mpLinkIdsOf, planMpConfirm, checkOrderMp, loadUsedMpIds, defaultMpClient, MP_LINKS,
+  mpVerifyEnabled, MP_VERIFY_OFF, CONFIRM_MP_BUDGET_MS,
+} from './posMpService.mjs';
 
 export const COLLECTION = 'pos_orders';
 const COUNTERS = 'pos_counters';
@@ -92,7 +96,8 @@ export function validatePayments(payments, methodsById) {
     if (!method || method.active === false) throw new Error(`Medio de pago inválido: ${methodId}`);
     resolveOdooPaymentName(method, detailId); // tira si falta el detalle (cuotas)
     const key = `${methodId}:${detailId ?? ''}`;
-    if (seen.has(key)) throw new Error(`${method.label} está repetido: sumá los montos en uno solo`);
+    // Transferencia: puede repetirse (el cliente transfiere en partes).
+    if (seen.has(key) && methodId !== TRANSFER_METHOD_ID) throw new Error(`${method.label} está repetido: sumá los montos en uno solo`);
     seen.add(key);
     const op = operationNumberFor(method, operationNumber);
     const withOp = (p) => (op ? { ...p, operationNumber: op } : p);
@@ -672,8 +677,10 @@ export async function submitCart(orderId, user, { customer, shipping, holderChan
   });
 }
 
-export async function getOrder(id) {
-  const snap = await getDb().collection(COLLECTION).doc(id).get();
+export const getOrder = (id) => getOrderFrom(getDb(), id);
+
+async function getOrderFrom(db, id) {
+  const snap = await db.collection(COLLECTION).doc(id).get();
   if (!snap.exists) throw new Error('Pedido no encontrado');
   return withId(snap);
 }
@@ -686,11 +693,12 @@ export async function listQueue(localId) {
 
 // Caja completa el pedido antes de confirmar. `patch` puede traer:
 // customer, shipping, payments, discountChoice, wantsInvoice, notes.
-export async function updateDraft(orderId, user, patch) {
-  const methodsById = await getPaymentMethodsById();
-  const db = getDb();
+// `deps` ({ db, getPaymentMethodsById }) se inyecta en los tests.
+export async function updateDraft(orderId, user, patch, deps = {}) {
+  const methodsById = await (deps.getPaymentMethodsById ?? getPaymentMethodsById)();
+  const db = deps.db ?? getDb();
   const ref = db.collection(COLLECTION).doc(orderId);
-  return db.runTransaction(async (tx) => {
+  const saved = await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists) throw new Error('Pedido no encontrado');
     const order = withId(snap);
@@ -708,7 +716,14 @@ export async function updateDraft(orderId, user, patch) {
       update.customer = cleanCustomer(patch.customer);
     }
     if (patch.shipping !== undefined) update.shipping = patch.shipping;
-    if (patch.payments !== undefined) update.payments = validatePayments(patch.payments, methodsById);
+    if (patch.payments !== undefined) {
+      update.payments = validatePayments(patch.payments, methodsById);
+      // Otros cobros: lo consultado en Mercado Pago ya no vale, ni la
+      // transferencia aceptada como pendiente; los pagos ligados se sueltan abajo.
+      update.mp = null;
+      update.mpOpen = false;
+      update.mpPendingAccepted = false;
+    }
     if (patch.discountChoice !== undefined) update.discountChoice = patch.discountChoice;
     if (patch.wantsInvoice !== undefined) {
       if (patch.wantsInvoice && isDirectorio(order)) throw new Error('Las ventas a Directorio no se facturan');
@@ -723,17 +738,33 @@ export async function updateDraft(orderId, user, patch) {
     tx.update(ref, update);
     return { ...order, ...update };
   });
+  if (patch.payments !== undefined) await releaseDraftMpLinks(db, orderId);
+  return saved;
+}
+
+// Cambió el pago de un borrador que ya había ligado pagos de Mercado Pago (una
+// confirmación que falló): se sueltan para otra venta. Nunca tira.
+async function releaseDraftMpLinks(db, orderId) {
+  try {
+    const snap = await db.collection(MP_LINKS).where('orderId', '==', orderId).get();
+    await Promise.all(snap.docs.map((d) => db.collection(MP_LINKS).doc(d.id).delete()));
+  } catch (err) {
+    console.warn(`[mp] no se pudieron soltar los pagos de Mercado Pago de ${orderId}: ${err.message}`);
+  }
 }
 
 // Reclama el pedido para confirmarlo: valida todo, fija precios y totales, y
 // lo ata a la caja abierta del local. Si ya está confirmado, lo devuelve.
-export async function claimOrderForConfirm(orderId, user) {
+// `mp`: cobros de Mercado Pago ya consultados (checkOrderMp, antes de la
+// transacción); acá solo se validan y se ligan. `deps` se inyecta en los tests.
+export async function claimOrderForConfirm(orderId, user, { mp: mpResults, acceptPendingTransfer = false } = {}, deps = {}) {
+  const d = { getPaymentMethodsById, listActivePromotions, getLocale, getSettings, getLocales, ...deps };
   const [methodsById, promotions, locale, settings, locales] = await Promise.all([
-    getPaymentMethodsById(), listActivePromotions(), getLocale(user.localId), getSettings(), getLocales(),
+    d.getPaymentMethodsById(), d.listActivePromotions(), d.getLocale(user.localId), d.getSettings(), d.getLocales(),
   ]);
+  const db = d.db ?? getDb();
   // Venta en dólares: la cotización se pide fuera de la transacción (puede ir a dolarapi y Odoo).
-  const fx = await orderFx(await getOrder(orderId), { methodsById });
-  const db = getDb();
+  const fx = await orderFx(await getOrderFrom(db, orderId), { methodsById });
   const ref = db.collection(COLLECTION).doc(orderId);
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
@@ -782,18 +813,84 @@ export async function claimOrderForConfirm(orderId, user) {
       creditAllocation = consumed.allocation;
       creditCommit = consumed.commit;
     }
+    // Cobros de Mercado Pago: lecturas de los links antes de cualquier escritura.
+    // Con la verificación apagada (MP_VERIFY=0) no se cruza ni se frena nada.
+    const verifyMp = mpVerifyEnabled();
+    const mpEntries = verifyMp ? mpPaymentsOf({ ...order, payments, totals }, methodsById) : [];
+    let mpPlan = null;
+    if (verifyMp && (mpEntries.length || order.mp)) {
+      const linkSnaps = await Promise.all(mpLinkIdsOf(order, mpResults).map((id) => tx.get(db.collection(MP_LINKS).doc(id))));
+      const owners = new Map(linkSnaps.filter((s) => s.exists).map((s) => [s.id, s.data().orderId]));
+      mpPlan = planMpConfirm(order, mpEntries, mpResults, {
+        owners, acceptPendingTransfer: acceptPendingTransfer || order.mpPendingAccepted === true, enforce: !order.odooOrderId,
+      });
+    }
     if (creditCommit) creditCommit();
+    if (mpPlan) {
+      for (const { paymentId, key } of mpPlan.link) tx.set(db.collection(MP_LINKS).doc(paymentId), { orderId: order.id, key, createdAt: new Date() });
+      for (const paymentId of mpPlan.unlink) tx.delete(db.collection(MP_LINKS).doc(paymentId));
+    }
     const update = {
       confirmingSince: new Date(), cashSessionId, payments, extraDiscount, totals, refund, creditAllocation,
       fx: hasUsdPayment(payments, methodsById) ? fx : null,
       kind: orderKind(order), wantsInvoice, priceList: order.priceList ?? 'normal', lateReturn: hasLateReturn(order.returnLines),
       // Ya en Odoo (reintento): el modo no cambia; los de antes no tenían venta interna.
       invoiceMode: order.odooOrderId ? (order.invoiceMode ?? (wantsInvoice ? 'fiscal' : 'none')) : invoiceModeOf({ ...order, wantsInvoice }),
+      ...(mpPlan ? { mp: mpPlan.mp, mpOpen: mpPlan.mpOpen, mpPendingAccepted: mpPlan.mpPendingAccepted } : {}),
       updatedAt: new Date(),
     };
     tx.update(ref, update);
     return { order: { ...order, ...update }, alreadyConfirmed: false };
   });
+}
+
+// ---- Mercado Pago en caja ----
+const OPEN_DRAFT = ['pendiente', 'error'];
+
+// Montos con los que se va a confirmar (pago único: lo que se cobra hoy). Si
+// no se puede calcular (falta algo), los guardados: el reclamo dirá qué falta.
+function pricedForMp(order, { methodsById, promotions, now }) {
+  if (!OPEN_DRAFT.includes(order.status)) return order;
+  try {
+    const { payments, totals } = claimPricing(order, { methodsById, promotions, now: now.getTime(), fx: order.fx ?? null });
+    return { ...order, payments, totals };
+  } catch {
+    return order;
+  }
+}
+
+// Consulta en Mercado Pago los cobros de la venta (antes de la transacción de
+// confirmar, y "Buscar en Mercado Pago" en caja). No escribe. Nunca tira por
+// Mercado Pago (tiene `budgetMs`, 8 s, para todo: pasado eso, pendiente).
+// Venta ya confirmada o anulada: devuelve lo guardado.
+export async function checkMpForOrder(orderId, deps = {}) {
+  const { mp = defaultMpClient(), now = new Date(), db = getDb(), budgetMs = CONFIRM_MP_BUDGET_MS } = deps;
+  const order = await getOrderFrom(db, orderId);
+  if (!OPEN_DRAFT.includes(order.status)) return { order, results: order.mp ?? {} };
+  const d = { getPaymentMethodsById, listActivePromotions, getLocale, ...deps };
+  const [methodsById, promotions, locale] = await Promise.all([d.getPaymentMethodsById(), d.listActivePromotions(), d.getLocale(order.localId)]);
+  const results = await checkOrderMp(pricedForMp(order, { methodsById, promotions, now }), {
+    mp, locale, methodsById, now, budgetMs, usedIds: (ids) => loadUsedMpIds(db, { ids, exceptOrderId: order.id }),
+  });
+  return { order, results };
+}
+
+// POST /orders/:id/mp-check: consulta y guarda `mp` en el borrador (sin ligar
+// pagos: eso pasa al confirmar). Devuelve { mp }.
+export async function checkDraftMp(orderId, deps = {}) {
+  if (!mpVerifyEnabled()) throw httpError(MP_VERIFY_OFF, 409);
+  const db = deps.db ?? getDb();
+  const { order, results } = await checkMpForOrder(orderId, { ...deps, db });
+  if (!OPEN_DRAFT.includes(order.status)) return { mp: results };
+  const ref = db.collection(COLLECTION).doc(orderId);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    // Si mientras tanto se confirmó o cambió el pago, no se pisa.
+    const now = snap.exists ? withId(snap) : null;
+    if (!now || !OPEN_DRAFT.includes(now.status) || isConfirming(now) || JSON.stringify(now.payments ?? []) !== JSON.stringify(order.payments ?? [])) return;
+    tx.update(ref, { mp: results, updatedAt: new Date() });
+  });
+  return { mp: results };
 }
 
 async function patchOrder(id, update) {

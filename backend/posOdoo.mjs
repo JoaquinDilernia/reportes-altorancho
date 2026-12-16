@@ -204,6 +204,29 @@ export async function writePickingNotes(odooOrderId, note, odoo = defaultOdoo) {
   if (pickings.length) await odoo.write('stock.picking', 'write', [pickings.map((p) => p.id), { note }]);
 }
 
+// Aviso a logística mientras una transferencia de la venta no está acreditada.
+export const PICKING_WARNING = 'TRANSFERENCIA PENDIENTE – NO ENTREGAR';
+// La línea del aviso en la nota (HTML en Odoo 16, el párrafo puede traer atributos
+// como style), con la raya tal cual o escapada.
+const WARNING_LINE = /<p(?:\s[^>]*)?>\s*TRANSFERENCIA PENDIENTE (?:–|&ndash;|&#8211;) NO ENTREGAR\s*<\/p>/g;
+const noteText = (note) => (typeof note === 'string' ? note : '');
+
+// Agrega (on) o saca el aviso al principio de la nota de los remitos abiertos
+// (no hechos ni cancelados) de esos pedidos, sin tocar el resto. Idempotente:
+// solo escribe los remitos que cambian.
+export async function setPickingWarning(odooOrderNames, on, odoo = defaultOdoo) {
+  const names = [...new Set((odooOrderNames ?? []).filter(Boolean))];
+  if (!names.length) return;
+  const pickings = await odoo.read('stock.picking', 'search_read', [[['origin', 'in', names], ['state', 'not in', ['done', 'cancel']]]], { fields: ['id', 'note'] });
+  for (const p of pickings) {
+    const note = noteText(p.note);
+    const has = note.search(WARNING_LINE) !== -1;
+    if (has === on) continue;
+    const next = on ? `<p>${PICKING_WARNING}</p>${note}` : note.replace(WARNING_LINE, '');
+    await odoo.write('stock.picking', 'write', [[p.id], { note: next }]);
+  }
+}
+
 // Venta interna (sin factura fiscal, diario VINTE): precio con IVA incluido y
 // sin impuestos, como las facturas internas de administración.
 const priceOf = (gross, internal) => round2(internal ? gross : netOfIva(gross));
@@ -389,6 +412,7 @@ export async function findDirectPaymentMethodLineId(journalId, paymentType = 'in
 // factura queda pagada o parcialmente pagada. `paymentMethodLineId`: con el
 // cobro directo de una caja, el pago va a la cuenta de la caja y queda
 // conciliado (no pasa por Recibos pendientes).
+// Devuelve el id del `account.payment` creado (o null si no se pudo leer).
 // `currencyId`: cobro en otra moneda (USD: `amount` en dólares). `writeoff =
 // { accountId, label }`: la diferencia que quede se cancela contra esa cuenta
 // (centavos de cambio); sin él, la diferencia queda abierta.
@@ -405,6 +429,17 @@ export async function registerInvoicePayment(invoiceId, {
       : { payment_difference_handling: 'open' }),
   }]], { context });
   await odoo.write('account.payment.register', 'action_create_payments', [[wizardId]], { context });
+  // El asistente no devuelve el pago: se busca por el memo (su `ref`), único en
+  // la venta. Si la búsqueda falla el cobro ya está hecho: null, nunca tira
+  // (tirar acá haría que un reintento lo repita).
+  try {
+    const [payment] = await odoo.read('account.payment', 'search_read', [[
+      ['ref', '=', memo], ['journal_id', '=', journalId], ['state', '!=', 'cancel'],
+    ]], { fields: ['id'], order: 'id desc', limit: 1 });
+    return payment?.id ?? null;
+  } catch {
+    return null;
+  }
 }
 
 // Vuelto en pesos de un cobro en dólares: el cobro USD pagó la factura y dejó

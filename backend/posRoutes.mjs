@@ -28,6 +28,8 @@ import { getDb } from './firestore.mjs';
 import { ensureDailyRate } from './posFx.mjs';
 import { statusOf, handle, httpError, validId } from './posHttp.mjs';
 import { createWebReturnsRouter } from './posWebReturnsRoutes.mjs';
+import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus, listPendingTransfers } from './posMpAdmin.mjs';
+import { mpVerifyEnabled } from './posMpService.mjs';
 
 const router = Router();
 const auth = [requirePosAuth];
@@ -133,6 +135,8 @@ router.get('/config', ...auth, handle(async () => {
       returnWindowDays: settings.returnWindowDays,
       // Diarios de venta interna: una compra facturada en estos fue "sin factura".
       internalJournalIds: [...new Set([settings.internalInvoiceJournalId, ...locales.map((l) => l.internalInvoiceJournalId)].filter(Boolean))],
+      // Verificación de cobros con Mercado Pago (MP_VERIFY=0 la apaga): sin ella, la caja no muestra "Buscar en Mercado Pago".
+      mpVerify: mpVerifyEnabled(),
     },
   };
 }));
@@ -294,6 +298,13 @@ router.get('/orders/queue', ...cajas, handle((req) => {
   return orders.listQueue(localId);
 }));
 
+// Caja del día: transferencias del local sin acreditar (pendiente, dudosa o no encontrada).
+router.get('/orders/mp-pending', ...cajas, handle((req) => {
+  const localId = scopeLocalId(req.posUser, req.query.localId);
+  if (!localId) throw new Error('Elegí el local');
+  return listPendingTransfers(localId);
+}));
+
 // { order, preview } de una orden: lo que devuelve GET /orders/:id y las rutas de gift cards.
 async function orderWithPreview(order) {
   if (!['pendiente', 'error', 'carrito'].includes(order.status)) return { order, preview: null };
@@ -326,7 +337,15 @@ router.patch('/orders/:id', ...cajas, handle(async (req) => {
 
 router.post('/orders/:id/confirm', ...cajas, handle(async (req) => {
   const order = await orderFor(req);
-  return claimAndConfirmPos(req.params.id, actingUser(req, order.localId));
+  return claimAndConfirmPos(req.params.id, actingUser(req, order.localId), undefined, {
+    acceptPendingTransfer: req.body?.acceptPendingTransfer === true,
+  });
+}));
+
+// "Buscar en Mercado Pago": consulta los cobros de Mercado Pago del borrador y lo guarda en `order.mp`.
+router.post('/orders/:id/mp-check', ...cajas, handle(async (req) => {
+  await orderFor(req);
+  return orders.checkDraftMp(req.params.id);
 }));
 
 router.post('/orders/:id/invoice', ...cajas, handle(async (req) => {
@@ -387,6 +406,12 @@ router.get('/admin/credits', ...admins, handle((req) => listCreditsForAdmin({
   docNumber: req.query.doc ? String(req.query.doc).replace(/\D/g, '') : null, expiredOnly: req.query.expired === '1',
 })));
 router.post('/admin/credits/:id/extend', ...admins, validId(CONFIG_ID, 'Id de saldo'), handle((req) => extendCredit(req.params.id, req.body ?? {}, req.posUser.name)));
+
+// Mercado Pago: lo que el cruce automático no cerró y los sobrantes del posnet.
+router.get('/admin/mp', ...admins, handle((req) => listMpIssues({ localId: req.query.localId ? String(req.query.localId) : null, status: req.query.status ? String(req.query.status) : null })));
+router.get('/admin/mp/surplus', ...admins, handle((req) => listMpSurplus({ localId: String(req.query.localId ?? ''), date: String(req.query.date ?? '') })));
+router.post('/admin/mp/:id/assign', ...admins, validId(CONFIG_ID, 'Id de venta'), handle((req) => assignMpPayment(req.params.id, req.body ?? {}, req.posUser)));
+router.post('/admin/mp/:id/resolve', ...admins, validId(CONFIG_ID, 'Id de venta'), handle((req) => resolveMpPayment(req.params.id, req.body ?? {}, req.posUser)));
 
 router.get('/admin/options', ...admins, handle(() => listOdooOptions()));
 router.get('/admin/locales', ...admins, handle(() => getLocales()));

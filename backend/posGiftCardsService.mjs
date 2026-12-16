@@ -6,6 +6,7 @@ import { findGiftCardProducts as odooFindGiftCardProducts } from './posOdoo.mjs'
 import { pesos } from './posFormat.mjs';
 import { isDirectorio } from './posPricing.mjs';
 import { assertDraftEditable, COLLECTION, markOrderAnnulled, setOrderWarning } from './posOrders.mjs';
+import { releaseMpLinks } from './posMpService.mjs';
 import { normalizeGiftCode, isGiftCode, giftCouponError, giftAmountOf, pickGiftProduct } from './posGiftCards.mjs';
 
 export const GIFT_COLLECTION = 'pos_gift_cards';
@@ -234,7 +235,12 @@ export async function annulOrderReleasingGifts(id, user, reason, deps = {}) {
   const annul = deps.markOrderAnnulled ?? markOrderAnnulled;
   const release = deps.releaseGiftCards ?? releaseGiftCards;
   const saveWarning = deps.setOrderWarning ?? setOrderWarning;
-  const annulled = await annul(id, user, reason);
+  let annulled = await annul(id, user, reason);
+  // Cobros de Mercado Pago: sus pagos ligados quedan libres (nunca tira).
+  if (annulled.mp || annulled.mpOpen) {
+    await (deps.releaseMpLinks ?? releaseMpLinks)(annulled, deps.db);
+    annulled = { ...annulled, mpOpen: false };
+  }
   if (!(annulled.giftCards ?? []).length) return annulled;
   const { warnings } = await release(annulled, Object.fromEntries(["db", "setCouponValid"].filter((k) => deps[k]).map((k) => [k, deps[k]])));
   if (!warnings.length) return annulled;
