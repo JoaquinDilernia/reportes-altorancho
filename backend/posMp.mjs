@@ -1,4 +1,4 @@
-// Cliente de solo lectura de la API de pagos de Mercado Pago (cruce de transferencias y posnet del POS).
+// Cliente de la API de pagos de Mercado Pago: lectura (cruce de transferencias y posnet del POS) y devoluciones.
 const API = 'https://api.mercadopago.com';
 const PAGE = 50;
 const TIMEOUT_MS = 10_000;
@@ -44,6 +44,13 @@ export function normalizeMpPayment(raw) {
     kind: kindOf(raw),
     storeId: raw.store_id == null ? null : String(raw.store_id),
     payerDoc: payerDocOf(raw),
+    refundedAmount: Number(raw.transaction_amount_refunded) || 0,
+    refunds: (raw.refunds ?? []).map((r) => ({
+      id: String(r.id),
+      amount: r.amount == null ? null : Number(r.amount),
+      createdAt: isoOrNull(r.date_created),
+      status: r.status,
+    })),
   };
 }
 
@@ -64,6 +71,26 @@ export function createMpClient({ token = process.env.MP_ACCESS_TOKEN, fetchImpl 
       if (res.status === 404) return null;
       if (!res.ok) throw apiError(res);
       return normalizeMpPayment(await res.json());
+    },
+
+    // Devuelve `amount` del pago `id`. La clave de idempotencia evita devolver dos veces si se reintenta.
+    async refundPayment(id, amount, idempotencyKey) {
+      const res = await fetchImpl(`${API}/v1/payments/${encodeURIComponent(id)}/refunds`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'X-Idempotency-Key': idempotencyKey,
+        },
+        body: JSON.stringify({ amount }),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw Object.assign(apiError(res), { mpMessage: body?.message });
+      }
+      const r = await res.json();
+      return { id: String(r.id), amount: Number(r.amount), status: r.status };
     },
 
     // Sin repetidos: un pago que se corre de página entre dos pedidos aparece una sola vez.

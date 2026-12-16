@@ -161,3 +161,40 @@ test('searchPayments / getPayment: con signal abortado cortan el pedido', async 
   await assert.rejects(p, { message: 'Tiempo agotado' });
   await assert.rejects(c.getPayment('1', { signal: ctrl.signal }), { message: 'Tiempo agotado' });
 });
+
+test('normalizeMpPayment: trae lo devuelto (refundedAmount, refunds)', () => {
+  const p = normalizeMpPayment({ ...webRaw, transaction_amount_refunded: 43819.32,
+    refunds: [{ id: 7, amount: 43819.32, date_created: '2026-12-10T10:00:00Z', status: 'approved' }] });
+  assert.equal(p.refundedAmount, 43819.32);
+  assert.equal(p.refunds[0].id, '7');
+  assert.equal(p.refunds[0].amount, 43819.32);
+  assert.equal(p.refunds[0].createdAt, '2026-12-10T10:00:00.000Z');
+  assert.equal(p.refunds[0].status, 'approved');
+  const q = normalizeMpPayment(webRaw);
+  assert.equal(q.refundedAmount, 0);
+  assert.deepEqual(q.refunds, []);
+});
+
+test('refundPayment: POST con monto y clave de idempotencia', async () => {
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, opts });
+    return { ok: true, status: 201, json: async () => ({ id: 55, amount: 80, status: 'approved' }) };
+  };
+  const out = await createMpClient({ token: 't', fetchImpl }).refundPayment('900', 80, 'pos-refund-o1-900');
+  assert.equal(calls[0].url, 'https://api.mercadopago.com/v1/payments/900/refunds');
+  assert.equal(calls[0].opts.method, 'POST');
+  assert.equal(calls[0].opts.body, '{"amount":80}');
+  assert.equal(calls[0].opts.headers['X-Idempotency-Key'], 'pos-refund-o1-900');
+  assert.equal(calls[0].opts.headers['Content-Type'], 'application/json');
+  assert.equal(calls[0].opts.headers.Authorization, 'Bearer t');
+  assert.deepEqual(out, { id: '55', amount: 80, status: 'approved' });
+});
+
+test('refundPayment: rechazo → error con status y mpMessage', async () => {
+  const fetchImpl = async () => ({ ok: false, status: 400, json: async () => ({ message: 'Payment not refundable' }) });
+  await assert.rejects(
+    createMpClient({ token: 't', fetchImpl }).refundPayment('900', 80, 'k'),
+    (e) => e.status === 400 && e.mpMessage === 'Payment not refundable',
+  );
+});
