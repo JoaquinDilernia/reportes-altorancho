@@ -199,3 +199,81 @@ test('setLabel: solo en aprobada, con historial label', async () => {
   assert.equal(s.history.at(-1).action, 'label');
   assert.equal((await getWebReturn(r.id, db)).logistics.labelPath, 'pos-web-returns/x/l.pdf');
 });
+
+// ---- Pedido de Cami: prioridad, responsable y notas ----
+import { updateMeta, addNote } from '../posWebReturnsStore.mjs';
+
+test('alta: prioridad, responsable, CAMBIO LOCAL y notas por defecto', async () => {
+  const db = createFakeFirestore();
+  const r = await createWebReturn(draft(), user, new Date(), db);
+  assert.equal(r.priority, 'normal');
+  assert.equal(r.assignee, null);
+  assert.equal(r.cambioLocal, false);
+  assert.deepEqual(r.notes, []);
+  const l = await createWebReturn(draft({ priority: 'critica', cambioLocal: true, notes: [{ text: 'colada' }] }), user, new Date(), db);
+  assert.equal(l.priority, 'critica');
+  assert.equal(l.cambioLocal, true);
+  assert.deepEqual(l.notes, [], 'las notas no vienen en el alta');
+});
+
+test('updateDraft no toca notas, responsable, prioridad ni CAMBIO LOCAL', async () => {
+  const db = createFakeFirestore();
+  const r = await createWebReturn(draft(), user, new Date(), db);
+  const u = await updateDraft(r.id, { notes: [{ text: 'x' }], assignee: 'Cami', priority: 'critica', cambioLocal: true, reasonNote: 'y' }, user, undefined, db);
+  assert.deepEqual(u.notes, []);
+  assert.equal(u.assignee, null);
+  assert.equal(u.priority, 'normal');
+  assert.equal(u.cambioLocal, false);
+  assert.deepEqual(u.history.at(-1).diff, ['reasonNote']);
+});
+
+test('updateMeta: en cualquier estado, con diff en el historial; sin cambios no escribe', async () => {
+  const db = createFakeFirestore();
+  const r = await createWebReturn(draft(), user, new Date(), db);
+  await claimTransition(r.id, 'reject', user, {}, undefined, db);
+  await finishTransition(r.id, { status: 'rechazada', patch: {}, user, action: 'reject' }, db);
+  const m = await updateMeta(r.id, { priority: 'alta', assignee: 'Cami' }, 'Juan', undefined, db);
+  assert.equal(m.priority, 'alta');
+  assert.equal(m.assignee, 'Cami');
+  assert.equal(m.history.at(-1).action, 'meta');
+  assert.equal(m.history.at(-1).by, 'Juan');
+  assert.deepEqual(m.history.at(-1).diff, { priority: { from: 'normal', to: 'alta' }, assignee: { from: null, to: 'Cami' } });
+  const g = await getWebReturn(r.id, db);
+  assert.equal(g.status, 'rechazada');
+  assert.equal(g.assignee, 'Cami');
+  const n = await updateMeta(r.id, {}, 'Juan', undefined, db);
+  assert.equal(n.history.length, g.history.length);
+  const o = await updateMeta(r.id, { status: 'cerrada', assignee: null }, 'Juan', undefined, db);
+  assert.equal(o.status, 'rechazada', 'solo prioridad y responsable');
+  assert.equal(o.assignee, null);
+  // Con la solicitud reclamada (busy) también se puede.
+  const b = await createWebReturn(draft(), user, new Date(), db);
+  await claimTransition(b.id, 'approve', user, {}, undefined, db);
+  assert.equal((await updateMeta(b.id, { priority: 'critica' }, 'Juan', undefined, db)).priority, 'critica');
+  await assert.rejects(updateMeta('nada', { priority: 'alta' }, 'Juan', undefined, db), /no encontrada/);
+});
+
+test('addNote: suma notas con fecha y autor, en cualquier estado', async () => {
+  const db = createFakeFirestore();
+  const r = await createWebReturn(draft(), user, new Date(), db);
+  await claimTransition(r.id, 'approve', user, {}, undefined, db);
+  await finishTransition(r.id, { status: 'aprobada', patch: {}, user, action: 'approve' }, db);
+  await addNote(r.id, 'Llamé y no atendió', 'Cami', Date.parse('2026-12-16T12:00:00Z'), db);
+  const n = await addNote(r.id, 'Segunda', 'Juan', Date.parse('2026-12-16T13:00:00Z'), db);
+  assert.deepEqual(n.notes, [
+    { at: '2026-12-16T12:00:00.000Z', by: 'Cami', text: 'Llamé y no atendió' },
+    { at: '2026-12-16T13:00:00.000Z', by: 'Juan', text: 'Segunda' },
+  ]);
+  const g = await getWebReturn(r.id, db);
+  assert.equal(g.notes.length, 2);
+  assert.equal(g.history.at(-1).action, 'note');
+  assert.equal(g.status, 'aprobada');
+});
+
+test('listWebReturns: q busca también en nombres de producto', async () => {
+  const db = createFakeFirestore();
+  const a = await createWebReturn(draft({ returnLines: [{ name: 'Silla Tube' }] }), user, new Date(1000), db);
+  await createWebReturn(draft({ requestedNewLines: [{ name: 'Mesa Ratona' }] }), user, new Date(2000), db);
+  assert.deepEqual((await listWebReturns({ q: 'tube' }, db)).map((x) => x.id), [a.id]);
+  assert.equal((await listWebReturns({ q: 'ratona' }, db)).length, 1);
+});

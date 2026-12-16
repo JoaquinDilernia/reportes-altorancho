@@ -97,3 +97,157 @@ test('historyEntry', () => {
   const now = new Date();
   assert.deepEqual(historyEntry('approve', 'u', undefined, now), { at: now, by: 'u', action: 'approve', diff: null });
 });
+
+// ---- Pedido de Cami: prioridad, color, motivo por línea, reemplazo pedido ----
+import {
+  validateLocalDraft, normalizePriority, normalizeRequestedLines, findDuplicate, metaPatch, cleanNote,
+  filterAndSortWebReturns, matchesQuery, sourceOf, NOTE_MAX,
+} from '../posWebReturns.mjs';
+
+test('validateDraft: prioridad, color y motivo por línea, reemplazo pedido', () => {
+  const d = validateDraft(baseDraft({
+    priority: 'Crítica',
+    returnLines: [{ productId: 1, qty: 1, unitValue: 100, color: ' Verde ', reasonNote: ' Pata floja ' }],
+    requestedNewLines: [{ name: ' Silla Tube ', color: 'negro', qty: '2' }, { name: '', qty: 1 }, { name: 'Mesa', qty: 0 }],
+  }), { settings });
+  assert.equal(d.priority, 'critica');
+  assert.equal(d.cambioLocal, false);
+  assert.equal(d.returnLines[0].color, 'Verde');
+  assert.equal(d.returnLines[0].reasonNote, 'Pata floja');
+  assert.deepEqual(d.requestedNewLines, [{ name: 'Silla Tube', color: 'negro', qty: 2 }, { name: 'Mesa', color: '', qty: 1 }]);
+  assert.equal(validateDraft(baseDraft({ priority: 'urgentísima' }), { settings }).priority, 'normal');
+  assert.equal(validateDraft(baseDraft(), { settings }).priority, 'normal');
+  assert.deepEqual(validateDraft(baseDraft(), { settings }).requestedNewLines, []);
+});
+
+test('normalizePriority y normalizeRequestedLines', () => {
+  assert.equal(normalizePriority('ALTA'), 'alta');
+  assert.equal(normalizePriority(' critica '), 'critica');
+  assert.equal(normalizePriority(null), 'normal');
+  assert.equal(normalizePriority('baja'), 'normal');
+  assert.deepEqual(normalizeRequestedLines('x'), []);
+  assert.deepEqual(normalizeRequestedLines([{ name: 'A', qty: 2.7 }]), [{ name: 'A', color: '', qty: 2 }]);
+});
+
+test('validateDraft: cambio con solo reemplazo pedido pasa como borrador, no para aprobar', () => {
+  const draft = baseDraft({ newLines: [], requestedNewLines: [{ name: 'Silla', color: 'verde', qty: 1 }] });
+  assert.doesNotThrow(() => validateDraft(draft, { settings }));
+  assert.throws(() => validateDraft(draft, { settings, forApproval: true }), /Elegí el producto nuevo/);
+  assert.throws(() => validateDraft(baseDraft({ newLines: [{ productId: 0, name: 'x', qty: 1 }] }), { settings, forApproval: true }), /Elegí el producto nuevo/);
+  assert.doesNotThrow(() => validateDraft(baseDraft(), { settings, forApproval: true }));
+  assert.doesNotThrow(() => validateDraft(baseDraft({ kind: 'devolucion', newLines: [] }), { settings, forApproval: true }));
+  assert.throws(() => validateDraft(baseDraft({ newLines: [], requestedNewLines: [] }), { settings }), /Elegí el producto nuevo/);
+});
+
+const localInput = (o = {}) => ({
+  kind: 'cambio', reason: 'disconformidad', reasonNote: 'No le gustó', channel: 'whatsapp', botConversationId: 'c1',
+  customer: { name: ' Ana Perez ', phone: '1155' },
+  purchase: { localName: 'Alcorta', ref: 'T-123' }, localReason: 'Vive en Córdoba',
+  returnLines: [{ name: 'Silla Tube', color: 'verde', qty: 2, reasonNote: 'Color distinto', purchaseLineId: 9, unitValue: 999 }],
+  requestedNewLines: [{ name: 'Silla Tube', color: 'negro', qty: 2 }],
+  priority: 'alta',
+  ...o,
+});
+
+test('validateLocalDraft: CAMBIO LOCAL en texto libre, sin valores ni compra de Odoo', () => {
+  const d = validateLocalDraft(localInput());
+  assert.equal(d.cambioLocal, true);
+  assert.equal(d.localReason, 'Vive en Córdoba');
+  assert.equal(d.priority, 'alta');
+  assert.equal(d.customer.name, 'Ana Perez');
+  assert.deepEqual(d.purchase, { source: 'local', localName: 'Alcorta', ref: 'T-123', purchaseId: null, tnOrderId: null, date: null, late: false });
+  assert.deepEqual(d.returnLines, [{ name: 'Silla Tube', color: 'verde', qty: 2, reasonNote: 'Color distinto', productId: 0 }]);
+  assert.deepEqual(d.newLines, []);
+  assert.deepEqual(d.requestedNewLines, [{ name: 'Silla Tube', color: 'negro', qty: 2 }]);
+  assert.equal(d.logistics.mode, null);
+  assert.equal(d.logistics.payer, 'cliente');
+  assert.equal(validateLocalDraft(localInput({ reason: 'falla' })).logistics.payer, 'altorancho');
+  assert.equal(validateLocalDraft(localInput({ logistics: { mode: 'envio_cliente' } })).logistics.mode, 'envio_cliente');
+  assert.equal(validateLocalDraft(localInput({ priority: 'x' })).priority, 'normal');
+  assert.equal(validateLocalDraft(localInput({ purchase: {} })).purchase.ref, '');
+});
+
+test('validateLocalDraft: obligatorios', () => {
+  assert.throws(() => validateLocalDraft(localInput({ localReason: ' ' })), /no puede ir al local/);
+  assert.throws(() => validateLocalDraft(localInput({ customer: { name: '' } })), /nombre del cliente/);
+  assert.throws(() => validateLocalDraft(localInput({ returnLines: [] })), /qué producto vuelve/);
+  assert.throws(() => validateLocalDraft(localInput({ returnLines: [{ name: '', qty: 1 }] })), /nombre y cantidad/);
+  assert.throws(() => validateLocalDraft(localInput({ returnLines: [{ name: 'Silla', qty: 0 }] })), /nombre y cantidad/);
+  assert.throws(() => validateLocalDraft(localInput({ kind: 'otro' })), /Tipo inválido/);
+  assert.throws(() => validateLocalDraft(localInput({ reason: 'otro' })), /Motivo inválido/);
+  assert.throws(() => validateLocalDraft(localInput({ logistics: { mode: 'avion' } })), /Modo de envío/);
+});
+
+test('findDuplicate: misma conversación activa (web: mismo pedido; local: otra CAMBIO LOCAL)', () => {
+  const active = [
+    { id: 'a', status: 'pendiente_aprobacion', botConversationId: 'c1', purchase: { ref: '123' } },
+    { id: 'b', status: 'aprobada', botConversationId: 'c1', cambioLocal: true, purchase: { source: 'local', ref: '' } },
+    { id: 'c', status: 'rechazada', botConversationId: 'c2', purchase: { ref: '555' } },
+  ];
+  assert.equal(findDuplicate(active, { botConversationId: 'c1', ref: '#123' })?.id, 'a');
+  assert.equal(findDuplicate(active, { botConversationId: 'c1', ref: '999' }), null);
+  assert.equal(findDuplicate(active, { botConversationId: 'c1', cambioLocal: true })?.id, 'b');
+  assert.equal(findDuplicate(active, { botConversationId: 'c2', ref: '555' }), null, 'rechazada no cuenta');
+  assert.equal(findDuplicate(active, { botConversationId: 'c9', ref: '123' }), null);
+  assert.equal(findDuplicate(active, { botConversationId: '', ref: '123' }), null);
+  assert.equal(findDuplicate([active[1]], { botConversationId: 'c1', ref: '' }), null, 'una CAMBIO LOCAL no frena una web');
+});
+
+test('metaPatch y cleanNote', () => {
+  assert.deepEqual(metaPatch({ priority: 'normal', assignee: null }, { priority: 'Crítica', assignee: ' Cami ' }), { priority: 'critica', assignee: 'Cami' });
+  assert.deepEqual(metaPatch({ priority: 'alta', assignee: 'Cami' }, { priority: 'alta', assignee: 'Cami' }), {});
+  assert.deepEqual(metaPatch({}, { priority: 'normal' }), {}, 'sin prioridad = normal');
+  assert.deepEqual(metaPatch({ assignee: 'Cami' }, { assignee: '' }), { assignee: null });
+  assert.deepEqual(metaPatch({ assignee: 'Cami' }, {}), {});
+  assert.throws(() => metaPatch({}, { priority: 'baja' }), /Prioridad inválida/);
+  assert.equal(cleanNote('  hola '), 'hola');
+  assert.throws(() => cleanNote(' '), /Escribí la nota/);
+  assert.equal(cleanNote('x'.repeat(NOTE_MAX)).length, NOTE_MAX);
+  assert.throws(() => cleanNote('x'.repeat(NOTE_MAX + 1)), /hasta 2000 caracteres/);
+});
+
+const row = (id, o = {}) => ({
+  id, number: `CW-00000${id}`, kind: 'cambio', reason: 'disconformidad', priority: 'normal', assignee: null,
+  customer: { name: 'Ana', phone: '1155' }, purchase: { source: 'web', ref: `R${id}` },
+  returnLines: [{ name: 'Taza' }], logistics: { payer: 'cliente' }, createdAt: `2026-12-0${id}T10:00:00.000Z`, ...o,
+});
+
+test('filterAndSortWebReturns: orden por prioridad y antigüedad', () => {
+  const rows = [
+    row(1), row(2, { priority: 'critica' }), row(3, { priority: 'alta' }), row(4, { priority: 'critica' }), row(5, { priority: undefined }),
+  ];
+  assert.deepEqual(filterAndSortWebReturns(rows).map((r) => r.id), [2, 4, 3, 1, 5]);
+  assert.deepEqual(filterAndSortWebReturns(rows, { sort: 'recent' }).map((r) => r.id), [4, 2, 3, 5, 1]);
+  assert.deepEqual(rows.map((r) => r.id), [1, 2, 3, 4, 5], 'no muta la entrada');
+  assert.throws(() => filterAndSortWebReturns(rows, { sort: 'raro' }), /Filtro inválido: sort/);
+});
+
+test('filterAndSortWebReturns: filtros', () => {
+  const rows = [
+    row(1, { priority: 'alta', assignee: 'Cami' }),
+    row(2, { kind: 'devolucion', reason: 'falla', logistics: { payer: 'altorancho' } }),
+    row(3, { cambioLocal: true, purchase: { source: 'local', localName: 'Belgrano', ref: '' }, returnLines: [{ name: 'Silla Tube' }] }),
+    row(4, { requestedNewLines: [{ name: 'Mesa Ratona' }], customer: { name: 'Zoe', phone: '22' } }),
+  ];
+  const ids = (q) => filterAndSortWebReturns(rows, q).map((r) => r.id);
+  assert.deepEqual(ids({ priority: 'alta' }), [1]);
+  assert.deepEqual(ids({ priority: 'alta,normal' }), [1, 2, 3, 4]);
+  assert.deepEqual(ids({ kind: 'devolucion' }), [2]);
+  assert.deepEqual(ids({ reason: 'falla' }), [2]);
+  assert.deepEqual(ids({ source: 'local' }), [3]);
+  assert.deepEqual(ids({ source: 'web' }), [1, 2, 4]);
+  assert.deepEqual(ids({ payer: 'altorancho' }), [2]);
+  assert.deepEqual(ids({ assignee: 'cami' }), [1]);
+  assert.deepEqual(ids({ assignee: 'sin_asignar' }), [2, 3, 4]);
+  assert.deepEqual(ids({ q: 'silla' }), [3], 'busca en productos');
+  assert.deepEqual(ids({ q: 'ratona' }), [4], 'y en el reemplazo pedido');
+  assert.deepEqual(ids({ q: 'zoe' }), [4]);
+  assert.deepEqual(ids({ q: 'CW-000002' }), [2]);
+  assert.deepEqual(ids({ q: 'r1' }), [1], 'número de pedido');
+  assert.deepEqual(ids({ priority: 'normal', kind: 'cambio', source: 'web' }), [4]);
+  for (const k of ['priority', 'kind', 'reason', 'source', 'payer']) {
+    assert.throws(() => filterAndSortWebReturns(rows, { [k]: 'cualquiera' }), new RegExp(`Filtro inválido: ${k}`));
+  }
+  assert.equal(sourceOf({}), 'web');
+  assert.equal(matchesQuery({ number: 'CW-1' }, ''), true);
+});

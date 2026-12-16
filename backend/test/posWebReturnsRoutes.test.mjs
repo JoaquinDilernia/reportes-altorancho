@@ -180,6 +180,7 @@ test('buildDraftFromInput: la misma línea en dos filas suma contra lo disponibl
 function mkDeps(over = {}) {
   const calls = [];
   const resolveCalls = [];
+  const active = [];
   let current = {
     id: 'r1', number: 'CW-000001', status: 'pendiente_aprobacion', kind: 'devolucion', reason: 'falla', channel: 'manual',
     customer: { name: 'Ana Perez', phone: '11', email: '', doc: '', address: '', zone: 'amba' },
@@ -190,11 +191,15 @@ function mkDeps(over = {}) {
   };
   const deps = {
     calls,
+    active,
     get current() { return current; },
     set current(v) { current = v; },
     store: {
       getWebReturn: async () => current,
       listWebReturns: async (q) => { calls.push(['list', q]); return [{ ...current, busy: { by: 'x' } }]; },
+      listActiveWebReturns: async () => active,
+      updateMeta: async (id, patch, user) => { calls.push(['meta', id, patch, user]); return { ...current, ...patch }; },
+      addNote: async (id, text, user) => { calls.push(['note', id, text, user]); return current; },
       countPending: async () => 3,
       createWebReturn: async (draft, user) => { calls.push(['create', draft, user]); return { ...draft, id: 'new', number: 'CW-000002', status: 'pendiente_aprobacion' }; },
       updateDraft: async (id, patch, user) => { calls.push(['update', id, patch, user]); return { ...current, ...patch }; },
@@ -248,13 +253,17 @@ test('lista: items livianos y estados separados por coma', async () => {
   const deps = mkDeps();
   const a = webReturnActions(deps);
   const rows = await a.list({ status: 'aprobada,recibida', q: 'ana' });
-  assert.deepEqual(deps.calls.at(-1), ['list', { status: ['aprobada', 'recibida'], q: 'ana' }]);
+  assert.deepEqual(deps.calls.at(-1), ['list', { status: ['aprobada', 'recibida'], q: 'ana', limit: 500 }]);
   assert.deepEqual(rows[0], {
-    id: 'r1', number: 'CW-000001', status: 'pendiente_aprobacion', kind: 'devolucion', reason: 'falla',
-    customer: { name: 'Ana Perez' }, purchase: { ref: '123' }, createdAt: '2026-11-03T10:00:00.000Z', late: false, busy: true,
+    id: 'r1', number: 'CW-000001', status: 'pendiente_aprobacion', kind: 'devolucion', reason: 'falla', reasonNote: '',
+    priority: 'normal', assignee: null, cambioLocal: false, channel: 'manual', botConversationId: null,
+    customer: { name: 'Ana Perez' }, purchase: { ref: '123', source: 'web', localName: '' },
+    firstLine: { name: 'Zapa', color: '', qty: 1 }, returnLinesCount: 1, botUntouched: false, requestedNewLines: [], newLines: [],
+    logistics: { mode: 'envio_cliente', payer: 'altorancho' },
+    createdAt: '2026-11-03T10:00:00.000Z', late: false, busy: true,
   });
   await a.list({ status: 'aprobada' });
-  assert.deepEqual(deps.calls.at(-1), ['list', { status: 'aprobada', q: '' }]);
+  assert.deepEqual(deps.calls.at(-1), ['list', { status: 'aprobada', q: '', limit: 500 }]);
   await assert.rejects(a.list({ status: 'inventado' }), /Estado inválido/);
   assert.deepEqual(await a.count(), { pending: 3 });
 });
@@ -347,7 +356,7 @@ test('bot: alta con canal válido, conversación e identidad; usuario bot', asyn
   const a = webReturnActions(deps);
   const body = input({ channel: 'whatsapp', botConversationId: 'conv-1', phone: '1155551234' });
   const r = await a.botCreate(body);
-  assert.deepEqual(r, { id: 'new', number: 'CW-000002', status: 'pendiente_aprobacion' });
+  assert.deepEqual(r, { id: 'new', number: 'CW-000002', status: 'pendiente_aprobacion', duplicate: false });
   const [, draft, user] = deps.calls.find((c) => c[0] === 'create');
   assert.equal(draft.channel, 'whatsapp');
   assert.equal(draft.botConversationId, 'conv-1');
@@ -463,5 +472,225 @@ test('router: buscar el pedido al editar descuenta todo menos la propia solicitu
     const fresh = await fetch(`${base}/admin/web-returns/purchase/123`, { headers });
     assert.match((await fresh.json()).error, /ya no tiene productos para devolver/);
     assert.equal((await fetch(`${base}/admin/web-returns/purchase/123?exclude=a.b`, { headers })).status, 400);
+  } finally { server.close(); }
+});
+
+
+// ---- Pedido de Cami: duplicados, CAMBIO LOCAL, prioridad/responsable, notas, lista ----
+test('bot: alta con prioridad, color/motivo por línea y reemplazo pedido (sin newLines)', async () => {
+  const deps = mkDeps();
+  const body = input({
+    channel: 'whatsapp', botConversationId: 'conv-1', phone: '1155551234', kind: 'cambio', priority: 'Alta',
+    returnLines: [{ purchaseLineId: 10, qty: 1, color: 'verde', reasonNote: 'Pata floja' }],
+    requestedNewLines: [{ name: 'Silla Tube', color: 'negro', qty: 1 }],
+  });
+  const r = await webReturnActions(deps).botCreate(body);
+  assert.deepEqual(r, { id: 'new', number: 'CW-000002', status: 'pendiente_aprobacion', duplicate: false });
+  const [, draft] = deps.calls.find((c) => c[0] === 'create');
+  assert.equal(draft.priority, 'alta');
+  assert.equal(draft.returnLines[0].color, 'verde');
+  assert.equal(draft.returnLines[0].reasonNote, 'Pata floja');
+  assert.deepEqual(draft.requestedNewLines, [{ name: 'Silla Tube', color: 'negro', qty: 1 }]);
+  assert.deepEqual(draft.newLines, []);
+  await assert.rejects(webReturnActions(deps).botCreate({ ...body, requestedNewLines: [] }), /Elegí el producto nuevo/);
+});
+
+test('bot: duplicado (misma conversación y pedido) devuelve la existente sin buscar ni crear', async () => {
+  const deps = mkDeps();
+  deps.active.push(
+    { id: 'old', number: 'CW-000001', status: 'aprobada', botConversationId: 'conv-1', purchase: { ref: '123' } },
+    { id: 'rej', number: 'CW-000005', status: 'rechazada', botConversationId: 'conv-2', purchase: { ref: '123' } },
+  );
+  const a = webReturnActions(deps);
+  const body = input({ channel: 'whatsapp', botConversationId: 'conv-1', phone: '1155551234', tnNumber: '#123' });
+  assert.deepEqual(await a.botCreate(body), { id: 'old', number: 'CW-000001', status: 'aprobada', duplicate: true });
+  assert.equal(deps.resolveCalls.length, 0);
+  assert.equal(deps.calls.some((c) => c[0] === 'create'), false);
+  // Otra conversación (o la anterior rechazada) crea una nueva.
+  const r = await a.botCreate({ ...body, botConversationId: 'conv-2' });
+  assert.equal(r.duplicate, false);
+  assert.equal(deps.calls.filter((c) => c[0] === 'create').length, 1);
+});
+
+const localBody = (o = {}) => ({
+  channel: 'whatsapp', botConversationId: 'conv-9', phone: '5491155551234',
+  customer: { name: 'Ana Perez' }, localName: 'Alcorta', localReason: 'Vive en Córdoba',
+  kind: 'cambio', reason: 'disconformidad', reasonNote: 'No le gustó el color',
+  returnLines: [{ name: 'Silla Tube', color: 'verde', qty: 2, reasonNote: 'Color' }],
+  requestedNewLines: [{ name: 'Silla Tube', color: 'negro', qty: 2 }], priority: 'critica',
+  ...o,
+});
+
+test('bot: CAMBIO LOCAL crea sin identidad ni Odoo, con el teléfono de la charla', async () => {
+  const deps = mkDeps();
+  const a = webReturnActions(deps);
+  const r = await a.botCreateLocal(localBody());
+  assert.deepEqual(r, { id: 'new', number: 'CW-000002', status: 'pendiente_aprobacion', duplicate: false });
+  assert.equal(deps.resolveCalls.length, 0);
+  const [, draft, user] = deps.calls.find((c) => c[0] === 'create');
+  assert.equal(user, 'bot');
+  assert.equal(draft.cambioLocal, true);
+  assert.equal(draft.channel, 'whatsapp');
+  assert.equal(draft.botConversationId, 'conv-9');
+  assert.equal(draft.customer.phone, '5491155551234');
+  assert.equal(draft.customer.name, 'Ana Perez');
+  assert.deepEqual(draft.purchase, { source: 'local', localName: 'Alcorta', ref: '', purchaseId: null, tnOrderId: null, date: null, late: false });
+  assert.equal(draft.localReason, 'Vive en Córdoba');
+  assert.equal(draft.priority, 'critica');
+  assert.deepEqual(draft.returnLines, [{ name: 'Silla Tube', color: 'verde', qty: 2, reasonNote: 'Color', productId: 0 }]);
+  // Teléfono propio del cliente gana; comprobante opcional.
+  await a.botCreateLocal(localBody({ customer: { name: 'Ana', phone: '1144' }, purchaseRef: 'T-77' }));
+  const [, d2] = deps.calls.filter((c) => c[0] === 'create').at(-1);
+  assert.equal(d2.customer.phone, '1144');
+  assert.equal(d2.purchase.ref, 'T-77');
+  await assert.rejects(a.botCreateLocal(localBody({ channel: 'manual' })), /Canal inválido/);
+  await assert.rejects(a.botCreateLocal(localBody({ botConversationId: ' ' })), /conversación/);
+  await assert.rejects(a.botCreateLocal(localBody({ localReason: '' })), /no puede ir al local/);
+  await assert.rejects(a.botCreateLocal(localBody({ customer: {} })), /nombre del cliente/);
+  await assert.rejects(a.botCreateLocal(localBody({ returnLines: [{ name: 'Silla', qty: 0 }] })), /nombre y cantidad/);
+});
+
+test('bot: CAMBIO LOCAL duplicado por conversación', async () => {
+  const deps = mkDeps();
+  deps.active.push({ id: 'loc', number: 'CW-000003', status: 'pendiente_aprobacion', botConversationId: 'conv-9', cambioLocal: true, purchase: { source: 'local' } });
+  assert.deepEqual(await webReturnActions(deps).botCreateLocal(localBody()), { id: 'loc', number: 'CW-000003', status: 'pendiente_aprobacion', duplicate: true });
+  assert.equal(deps.calls.some((c) => c[0] === 'create'), false);
+  // Una web activa de la misma charla no frena una CAMBIO LOCAL.
+  const d2 = mkDeps();
+  d2.active.push({ id: 'web', number: 'CW-000004', status: 'pendiente_aprobacion', botConversationId: 'conv-9', purchase: { ref: '123' } });
+  assert.equal((await webReturnActions(d2).botCreateLocal(localBody())).duplicate, false);
+});
+
+test('meta: valida prioridad, pasa solo lo que cambia y funciona en cualquier estado', async () => {
+  const deps = mkDeps();
+  deps.current = { ...deps.current, status: 'cerrada', priority: 'normal', assignee: null };
+  const a = webReturnActions(deps);
+  await a.setMeta('r1', { priority: 'alta', assignee: 'Cami', status: 'aprobada' }, 'Juan');
+  assert.deepEqual(deps.calls.at(-1), ['meta', 'r1', { priority: 'alta', assignee: 'Cami' }, 'Juan']);
+  await a.setMeta('r1', { priority: 'normal' }, 'Juan');
+  assert.deepEqual(deps.calls.at(-1), ['meta', 'r1', {}, 'Juan']);
+  await assert.rejects(a.setMeta('r1', { priority: 'baja' }, 'Juan'), /Prioridad inválida/);
+});
+
+test('notas: texto obligatorio, máximo 2000, en cualquier estado', async () => {
+  const deps = mkDeps();
+  deps.current = { ...deps.current, status: 'aprobada' };
+  const a = webReturnActions(deps);
+  await a.addNote('r1', { text: '  Llamé  ' }, 'Cami');
+  assert.deepEqual(deps.calls.at(-1), ['note', 'r1', 'Llamé', 'Cami']);
+  await assert.rejects(a.addNote('r1', { text: '' }, 'Cami'), /Escribí la nota/);
+  await assert.rejects(a.addNote('r1', { text: 'x'.repeat(2001) }, 'Cami'), /2000/);
+  assert.equal(deps.calls.filter((c) => c[0] === 'note').length, 1);
+});
+
+test('PATCH: notas, responsable, prioridad y CAMBIO LOCAL no se editan por acá', async () => {
+  const deps = mkDeps();
+  deps.current = { ...deps.current, priority: 'alta', assignee: 'Cami', notes: [{ text: 'a' }] };
+  await webReturnActions(deps).patch('r1', { reasonNote: 'x', notes: [], assignee: 'Otro', priority: 'critica', cambioLocal: true, history: [] }, 'Juan');
+  const [, , patch] = deps.calls.at(-1);
+  assert.equal(patch.reasonNote, 'x');
+  assert.equal(patch.priority, 'alta', 'se conserva la actual');
+  assert.equal(patch.cambioLocal, false);
+  assert.equal('notes' in patch, false);
+  assert.equal('assignee' in patch, false);
+  assert.equal('history' in patch, false);
+});
+
+test('PATCH de una CAMBIO LOCAL valida como local (local y comprobante editables)', async () => {
+  const deps = mkDeps();
+  const { validateLocalDraft } = await import('../posWebReturns.mjs');
+  deps.current = { ...validateLocalDraft(localBody({ purchase: { localName: 'Alcorta' } })), id: 'r1', number: 'CW-000001', status: 'pendiente_aprobacion' };
+  const a = webReturnActions(deps);
+  await a.patch('r1', { localReason: 'Se mudó', purchase: { ref: 'T-1', purchaseId: 5 }, returnLines: [{ name: 'Mesa', qty: 1 }] }, 'Cami');
+  const [, , patch] = deps.calls.at(-1);
+  assert.equal(patch.localReason, 'Se mudó');
+  assert.equal(patch.purchase.ref, 'T-1');
+  assert.equal(patch.purchase.localName, 'Alcorta');
+  assert.equal(patch.purchase.purchaseId, null);
+  assert.deepEqual(patch.returnLines, [{ name: 'Mesa', color: '', qty: 1, reasonNote: '', productId: 0 }]);
+  assert.equal(deps.resolveCalls.length, 0, 'no busca pedido web');
+  await assert.rejects(a.patch('r1', { localReason: '' }, 'Cami'), /no puede ir al local/);
+});
+
+test('aprobar: CAMBIO LOCAL valida como local; cambio web sin producto real no se aprueba', async () => {
+  const deps = mkDeps();
+  const { validateLocalDraft } = await import('../posWebReturns.mjs');
+  deps.current = { ...validateLocalDraft(localBody({ reason: 'falla' })), id: 'r1', status: 'pendiente_aprobacion' };
+  const a = webReturnActions(deps);
+  await a.transition('approve', 'r1', {}, 'Cami');
+  assert.deepEqual(deps.calls.at(-1), ['approve', 'r1', 'Cami'], 'falla local sin fotos igual pasa');
+  const web = mkDeps();
+  web.current = { ...web.current, kind: 'cambio', reason: 'disconformidad', newLines: [], requestedNewLines: [{ name: 'Silla', color: '', qty: 1 }] };
+  await assert.rejects(webReturnActions(web).transition('approve', 'r1', {}, 'Cami'), /Elegí el producto nuevo/);
+  assert.equal(web.calls.some((c) => c[0] === 'approve'), false);
+});
+
+test('lista: filtros y orden por prioridad y antigüedad', async () => {
+  const base = { status: 'pendiente_aprobacion', kind: 'cambio', reason: 'disconformidad', customer: { name: 'Ana' }, purchase: { ref: '1' }, returnLines: [], logistics: { payer: 'cliente' } };
+  const rows = [
+    { ...base, id: 'a', priority: 'normal', createdAt: '2026-12-01T00:00:00.000Z' },
+    { ...base, id: 'b', priority: 'critica', createdAt: '2026-12-03T00:00:00.000Z' },
+    { ...base, id: 'c', priority: 'critica', createdAt: '2026-12-02T00:00:00.000Z', cambioLocal: true, purchase: { source: 'local', localName: 'Belgrano', ref: '' } },
+  ];
+  const deps = mkDeps();
+  deps.store.listWebReturns = async () => rows;
+  const a = webReturnActions(deps);
+  assert.deepEqual((await a.list({})).map((r) => r.id), ['c', 'b', 'a']);
+  assert.deepEqual((await a.list({ sort: 'recent' })).map((r) => r.id), ['b', 'c', 'a']);
+  assert.deepEqual((await a.list({ source: 'local' })).map((r) => r.id), ['c']);
+  const [c] = await a.list({ source: 'local' });
+  assert.equal(c.cambioLocal, true);
+  assert.deepEqual(c.purchase, { ref: '', source: 'local', localName: 'Belgrano' });
+  assert.equal(c.firstLine, null);
+  assert.equal(c.returnLinesCount, 0);
+  await assert.rejects(a.list({ priority: 'baja' }), /Filtro inválido/);
+});
+
+test('lista: botUntouched = del bot y solo con alta y evidencia en el historial', async () => {
+  const { botUntouched } = await import('../posWebReturnsRoutes.mjs');
+  const h = (...actions) => actions.map((action) => ({ action }));
+  assert.equal(botUntouched({ channel: 'whatsapp', history: h('created') }), true);
+  assert.equal(botUntouched({ channel: 'instagram', history: h('created', 'evidence', 'evidence') }), true);
+  for (const a of ['meta', 'note', 'edited', 'approve', 'approved-manual']) {
+    assert.equal(botUntouched({ channel: 'whatsapp', history: h('created', a) }), false, a);
+  }
+  assert.equal(botUntouched({ channel: 'manual', history: h('created') }), false);
+  const deps = mkDeps();
+  deps.current = { ...deps.current, channel: 'whatsapp', history: h('created', 'evidence'), returnLines: [deps.current.returnLines[0], deps.current.returnLines[0]] };
+  const [row] = await webReturnActions(deps).list({});
+  assert.equal(row.botUntouched, true);
+  assert.equal(row.returnLinesCount, 2);
+});
+
+test('router: meta, notas y CAMBIO LOCAL montados con sus guards', async () => {
+  process.env.POS_BOT_SECRET = 'secreto-bot';
+  const deps = mkDeps();
+  const app = express();
+  app.use(express.json());
+  app.use('/api/pos', createWebReturnsRouter({ admins: [requirePosAuth, requirePosRole('admin')], deps }));
+  const server = app.listen(0);
+  const base = `http://127.0.0.1:${server.address().port}/api/pos`;
+  try {
+    const token = generateToken({ id: 'a1', role: 'admin', name: 'Cami' });
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+    assert.equal((await fetch(`${base}/admin/web-returns/r1/meta`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 401);
+    const meta = await fetch(`${base}/admin/web-returns/r1/meta`, { method: 'PATCH', headers, body: JSON.stringify({ priority: 'critica', assignee: 'Cami' }) });
+    assert.equal(meta.status, 200);
+    assert.equal((await meta.json()).number, 'CW-000001', 'devuelve el detalle');
+    assert.deepEqual(deps.calls.find((c) => c[0] === 'meta'), ['meta', 'r1', { priority: 'critica', assignee: 'Cami' }, 'Cami']);
+    const bad = await fetch(`${base}/admin/web-returns/r1/meta`, { method: 'PATCH', headers, body: JSON.stringify({ priority: 'x' }) });
+    assert.equal(bad.status, 400);
+    const note = await fetch(`${base}/admin/web-returns/r1/notes`, { method: 'POST', headers, body: JSON.stringify({ text: 'hola' }) });
+    assert.equal(note.status, 200);
+    assert.deepEqual(deps.calls.find((c) => c[0] === 'note'), ['note', 'r1', 'hola', 'Cami']);
+    assert.equal((await fetch(`${base}/admin/web-returns/a.b/notes`, { method: 'POST', headers, body: '{"text":"x"}' })).status, 400);
+    const botHeaders = { 'Content-Type': 'application/json', 'x-pos-bot-key': 'secreto-bot' };
+    assert.equal((await fetch(`${base}/bot/web-returns/local`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(localBody()) })).status, 401);
+    const loc = await fetch(`${base}/bot/web-returns/local`, { method: 'POST', headers: botHeaders, body: JSON.stringify(localBody()) });
+    assert.equal(loc.status, 200);
+    assert.deepEqual(await loc.json(), { id: 'new', number: 'CW-000002', status: 'pendiente_aprobacion', duplicate: false });
+    const list = await fetch(`${base}/admin/web-returns?priority=normal&sort=recent`, { headers });
+    assert.equal(list.status, 200);
+    assert.equal((await list.json())[0].priority, 'normal');
   } finally { server.close(); }
 });

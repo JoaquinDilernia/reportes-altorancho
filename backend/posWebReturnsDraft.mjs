@@ -21,7 +21,7 @@ export async function buildDraftFromInput(input, { channel, settings, now = new 
     const key = String(l?.purchaseLineId);
     const resolved = resolveReturnLine(purchase, { purchaseLineId: l?.purchaseLineId, qty: l?.qty }, taken.get(key) ?? 0);
     taken.set(key, (taken.get(key) ?? 0) + resolved.qty);
-    return { ...resolved, destinationId: l?.destinationId ?? null };
+    return { ...resolved, destinationId: l?.destinationId ?? null, color: l?.color, reasonNote: l?.reasonNote };
   });
   const nowISO = (now instanceof Date ? now : new Date(now)).toISOString();
   const customer = {
@@ -40,6 +40,8 @@ export async function buildDraftFromInput(input, { channel, settings, now = new 
     },
     returnLines,
     newLines: i.newLines,
+    requestedNewLines: i.requestedNewLines,
+    priority: i.priority,
     evidence,
     logistics: { mode: lg.mode, payer: lg.payer, cost: lg.cost, shippingCharge: lg.shippingCharge, ...logisticsExtra },
   };
