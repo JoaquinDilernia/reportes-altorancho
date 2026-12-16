@@ -806,7 +806,7 @@ export async function claimOrderForConfirm(orderId, user, { mp: mpResults, accep
       refund = validateRefund(order.refund, totals.net, methodsById);
     }
     // Reintegro por el mismo medio: lecturas (compras del POS y lo ya reintegrado) antes de cualquier escritura.
-    const refundPlan = exchange ? await planOrderRefunds(order, refund, methodsById, (r) => tx.get(r), db) : null;
+    const refundPlan = exchange || order.refundReserved || order.mpRefunds ? await planOrderRefunds(order, refund, methodsById, (r) => tx.get(r), db) : null;
     const saldo = saldoAmount(payments, totals);
     assertCreditAllocationMatches(creditAllocation, saldo);
     if (saldo > 0 && !creditAllocation?.length) {
@@ -872,6 +872,12 @@ async function readRefundContext(order, getDoc, db) {
     purchasesById.set(id, withId(purchase));
     refundedByPurchase[id] = refunded.exists ? { ...(refunded.data().byKey ?? {}) } : {};
   }));
+  // Compras que este pedido reservó antes y ya no están en lo que vuelve: solo su índice (para soltarlo).
+  const stale = Object.keys(order.refundReserved ?? {}).filter((id) => !ids.includes(id));
+  await Promise.all(stale.map(async (id) => {
+    const refunded = await getDoc(db.collection(PURCHASE_REFUNDS).doc(id));
+    refundedByPurchase[id] = refunded.exists ? { ...(refunded.data().byKey ?? {}) } : {};
+  }));
   return { purchasesById, refundedByPurchase };
 }
 
@@ -925,7 +931,7 @@ async function planOrderRefunds(order, refund, methodsById, getDoc, db) {
   // Algún reintegro ya salió hacia Mercado Pago: no se rearma (el monto no se edita).
   if (Object.values(order.mpRefunds ?? {}).some((r) => !MP_REFUND_UNTOUCHED.includes(r.status))) return null;
   const hasCashBack = Boolean(refund?.cashBack?.length);
-  if (!hasCashBack && !order.refundReserved) return null;
+  if (!hasCashBack && !order.refundReserved && !order.mpRefunds) return null;
   const read = await readRefundContext(order, getDoc, db);
   const refundedByPurchase = withoutOwnReservation(read.refundedByPurchase, order.refundReserved);
   validateRefundMethods(refund, refundCaps(order.returnLines, read.purchasesById, methodsById, refundedByPurchase), methodsById);
@@ -940,7 +946,7 @@ async function planOrderRefunds(order, refund, methodsById, getDoc, db) {
     index[id] = byKey;
   }
   const hasMp = Object.keys(mpRefunds).length > 0;
-  const update = { refundReserved: refundedDelta };
+  const update = { refundReserved: Object.keys(refundedDelta).length ? refundedDelta : null };
   if (hasMp) Object.assign(update, { mpRefunds, mpRefundOpen: Object.values(mpRefunds).some((r) => !MP_REFUND_CLOSED.includes(r.status)) });
   else if (order.mpRefunds) Object.assign(update, { mpRefunds: null, mpRefundOpen: false });
   return { index, update };

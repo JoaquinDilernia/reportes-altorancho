@@ -835,3 +835,43 @@ test('markOrderAnnulled: venta sin reintegro no lee pos_purchase_refunds', async
   assert.equal(annulled.mpRefunds, undefined);
   assert.ok(!read.includes('pos_purchase_refunds'));
 });
+
+// ---- Revisión final: reintento después de cambiar lo que vuelve ----
+test('claimOrderForConfirm: pedido en error al que le sacan la devolución → al reconfirmar suelta la reserva y no deja mpRefunds', async () => {
+  const { db, deps, stored, index } = await refundSetup({
+    ...creditPaid, refunded: { 'credito:1': 5000 }, returnValue: 20000, refund: { cashBack: [{ methodId: 'credito', amount: 20000 }], credit: 0 },
+  });
+  await claimOrderForConfirm('d1', user, {}, deps);
+  assert.deepEqual((await index()).byKey, { 'credito:1': 25000 });
+  await db.collection('pos_orders').doc('d1').update({
+    status: 'error', confirmingSince: null, returnLines: [], refund: null,
+    lines: [{ lineId: 'L1', productId: 1, sku: 'A1', name: 'Mesa', qty: 1, basePrice: 10000, origin: 'stock', delivery: 'retira_local', status: 'activo' }],
+    payments: [{ methodId: 'efectivo', detailId: null, amount: null }],
+  });
+  const { order } = await claimOrderForConfirm('d1', user, {}, deps);
+  assert.equal(order.mpRefunds, null);
+  assert.equal(order.mpRefundOpen, false);
+  assert.equal(order.refundReserved, null);
+  const saved = await stored();
+  assert.equal(saved.mpRefunds, null);
+  assert.equal(saved.refundReserved, null);
+  assert.deepEqual((await index()).byKey, { 'credito:1': 5000 });
+});
+
+test('claimOrderForConfirm: la devolución pasa de la compra P a la Q → P conserva la reserva de otro pedido y suelta la de este', async () => {
+  const { db, deps, index } = await refundSetup({
+    ...creditPaid, refunded: { 'credito:1': 5000 }, returnValue: 20000, refund: { cashBack: [{ methodId: 'credito', amount: 20000 }], credit: 0 },
+  });
+  await claimOrderForConfirm('d1', user, {}, deps);
+  assert.deepEqual((await index()).byKey, { 'credito:1': 25000 });
+  await db.collection('pos_orders').doc('q1').set({
+    localId: 'BL', status: 'confirmado', number: 'BL-0009', payments: [{ methodId: 'efectivo', detailId: null, amount: null }], totals: { collect: 20000, total: 20000, net: 20000 }, mp: {},
+  });
+  await db.collection('pos_orders').doc('d1').update({
+    status: 'error', confirmingSince: null, returnLines: [appLine('q1', 20000)], refund: { cashBack: [{ methodId: 'efectivo', amount: 20000 }], credit: 0 },
+  });
+  const { order } = await claimOrderForConfirm('d1', user, {}, deps);
+  assert.deepEqual(order.refundReserved, { q1: { 'efectivo:': 20000 } });
+  assert.deepEqual((await index()).byKey, { 'credito:1': 5000 }, 'P conserva lo del otro pedido');
+  assert.deepEqual((await db.collection('pos_purchase_refunds').doc('q1').get()).data().byKey, { 'efectivo:': 20000 });
+});
