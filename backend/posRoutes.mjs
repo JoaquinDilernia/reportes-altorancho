@@ -31,6 +31,7 @@ import { createWebReturnsRouter } from './posWebReturnsRoutes.mjs';
 import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus, listPendingTransfers, listMpDay } from './posMpAdmin.mjs';
 import { mpVerifyEnabled } from './posMpService.mjs';
 import { mpRefundsEnabled } from './posRefundPlan.mjs';
+import { listRefunds, approveRefund, rejectRefund, markRefundDone } from './posRefundAdmin.mjs';
 
 const router = Router();
 const auth = [requirePosAuth];
@@ -422,6 +423,15 @@ router.get('/admin/mp/day', ...admins, handle((req) => listMpDay({ localId: req.
 router.get('/admin/mp/surplus', ...admins, handle((req) => listMpSurplus({ localId: String(req.query.localId ?? ''), date: String(req.query.date ?? '') })));
 router.post('/admin/mp/:id/assign', ...admins, validId(CONFIG_ID, 'Id de venta'), handle((req) => assignMpPayment(req.params.id, req.body ?? {}, req.posUser)));
 router.post('/admin/mp/:id/resolve', ...admins, validId(CONFIG_ID, 'Id de venta'), handle((req) => resolveMpPayment(req.params.id, req.body ?? {}, req.posUser)));
+
+// Reintegros: administración aprueba (devuelve por Mercado Pago), rechaza o marca hechos los que van a mano.
+router.get('/admin/refunds', ...admins, handle((req) => listRefunds({
+  status: req.query.status ? String(req.query.status) : null, localId: req.query.localId ? String(req.query.localId) : null,
+  from: req.query.from ? String(req.query.from) : null, to: req.query.to ? String(req.query.to) : null,
+})));
+router.post('/admin/refunds/:id/approve', ...admins, validId(CONFIG_ID, 'Id de devolución'), handle((req) => approveRefund(req.params.id, req.body ?? {}, req.posUser)));
+router.post('/admin/refunds/:id/reject', ...admins, validId(CONFIG_ID, 'Id de devolución'), handle((req) => rejectRefund(req.params.id, req.body ?? {}, req.posUser)));
+router.post('/admin/refunds/:id/done', ...admins, validId(CONFIG_ID, 'Id de devolución'), handle((req) => markRefundDone(req.params.id, req.body ?? {}, req.posUser)));
 
 router.get('/admin/options', ...admins, handle(() => listOdooOptions()));
 router.get('/admin/locales', ...admins, handle(() => getLocales()));
