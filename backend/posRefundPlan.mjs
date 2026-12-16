@@ -103,8 +103,13 @@ export function planRefunds({ order, refund, purchasesById, methodsById, refunde
   };
   const addManual = (methodId, amountCents, reason) => {
     const k = `manual:${methodId}`;
-    if (mpRefunds[k]) mpRefunds[k].amount = fromCents(cents(mpRefunds[k].amount) + amountCents);
-    else mpRefunds[k] = { amount: fromCents(amountCents), status: 'a_mano', reason };
+    const prev = mpRefunds[k];
+    if (!prev) mpRefunds[k] = { amount: fromCents(amountCents), status: 'a_mano', reason };
+    else {
+      prev.amount = fromCents(cents(prev.amount) + amountCents);
+      // Un solo a mano por medio: si hay más de un motivo, van todos.
+      if (!prev.reason.split(' · ').includes(reason)) prev.reason = `${prev.reason} · ${reason}`;
+    }
   };
   const assignPiece = (piece, amountCents, isCash) => {
     const byKey = (refundedDelta[piece.purchaseId] ??= {});
@@ -121,6 +126,10 @@ export function planRefunds({ order, refund, purchasesById, methodsById, refunde
     }
   };
 
+  // Mixta (hay líneas tpv/web/manual): esas líneas tienen su parte en el reparto y
+  // nunca usan el tope de las compras del POS; cada compra toma como mucho su parte.
+  const nonPosWeight = returnLines.filter((l) => l.source !== 'app').reduce((s, l) => s + l.qty * l.unitValue, 0);
+
   for (const { methodId, amount } of refund?.cashBack ?? []) {
     const isCash = methodId === CASH_METHOD_ID;
     const candidates = purchases.map(({ purchase, weight }) => ({
@@ -128,19 +137,24 @@ export function planRefunds({ order, refund, purchasesById, methodsById, refunde
       pieces: purchaseRefundables(purchase, methodsById, refundedOf(purchase.id))
         .filter((r) => r.methodId === methodId)
         .map((r) => ({ ...r, room: cents(r.available) })),
-    })).filter((c) => c.pieces.length);
+    })).filter((c) => hasNonPos || c.pieces.length);
     const roomOf = (c) => c.pieces.reduce((s, p) => s + p.room, 0);
 
-    // Proporcional a lo devuelto de cada compra, con tope; lo que sobra, a las que tienen lugar.
+    // Proporcional a lo devuelto de cada compra (y de las líneas que no son del POS), con tope.
     const total = cents(amount);
-    const shares = candidates.length ? splitCents(total, candidates.map((c) => c.weight)) : [];
+    const weights = [...candidates.map((c) => c.weight), ...(hasNonPos ? [nonPosWeight] : [])];
+    const shares = weights.length ? splitCents(total, weights) : [];
+    const nonPosShare = hasNonPos ? shares[candidates.length] : 0;
     const takes = candidates.map((c, i) => Math.min(shares[i], roomOf(c)));
-    let left = total - takes.reduce((s, t) => s + t, 0);
-    candidates.forEach((c, i) => {
-      const extra = Math.min(left, roomOf(c) - takes[i]);
-      takes[i] += extra;
-      left -= extra;
-    });
+    let left = total - nonPosShare - takes.reduce((s, t) => s + t, 0);
+    // Solo en una devolución toda del POS: lo que no entra en una compra va a las que tienen lugar.
+    if (!hasNonPos) {
+      candidates.forEach((c, i) => {
+        const extra = Math.min(left, roomOf(c) - takes[i]);
+        takes[i] += extra;
+        left -= extra;
+      });
+    }
 
     // Dentro de cada compra, en el orden de sus cobros.
     candidates.forEach((c, i) => {
@@ -152,7 +166,9 @@ export function planRefunds({ order, refund, purchasesById, methodsById, refunde
       }
     });
 
-    if (left > 0 && !isCash) addManual(methodId, left, !candidates.length && hasNonPos ? NOT_POS_PURCHASE : NO_MP_PAYMENT);
+    if (isCash) continue;
+    if (nonPosShare > 0) addManual(methodId, nonPosShare, NOT_POS_PURCHASE);
+    if (left > 0) addManual(methodId, left, NO_MP_PAYMENT);
   }
   return { mpRefunds, refundedDelta };
 }

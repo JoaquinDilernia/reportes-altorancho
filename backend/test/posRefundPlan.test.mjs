@@ -173,3 +173,55 @@ test('planRefunds: efectivo solo suma a refundedDelta, sin mpRefunds; dos compra
   const r = planRefunds({ order, refund: { cashBack: [{ methodId: 'efectivo', amount: 2000 }], credit: 2000 }, purchasesById: byId(a, b), methodsById, refundedByPurchase: {} });
   assert.deepEqual(r, { mpRefunds: {}, refundedDelta: { a: { 'efectivo:': 500 }, b: { 'efectivo:': 1500 } } });
 });
+
+test('planRefunds mixta: la parte de la línea tpv no va a la tarjeta de la compra del POS', () => {
+  const a = purchase('a', [{ methodId: 'credito', detailId: 'c1', amount: null }], 30000, {
+    mp: { 'credito:c1': { status: 'verificado', paymentId: '111', amount: 30000 } },
+  });
+  const order = { id: 'dev', returnLines: [line('a', 1, 10000), line(null, 1, 50000, 'tpv')] };
+  const r = planRefunds({ order, refund: { cashBack: [{ methodId: 'credito', amount: 40000 }] }, purchasesById: byId(a), methodsById, refundedByPurchase: {} });
+  assert.deepEqual(r, {
+    mpRefunds: {
+      111: { purchaseOrderId: 'a', purchaseNumber: 'BL-a', key: 'credito:c1', amount: 6666.67, status: 'por_aprobar' },
+      'manual:credito': { amount: 33333.33, status: 'a_mano', reason: 'La compra no es del POS' },
+    },
+    refundedDelta: { a: { 'credito:c1': 6666.67 } },
+  });
+});
+
+test('planRefunds mixta: lo que la compra del POS no puede tomar va a mano, sin pasarse a otras', () => {
+  const a = purchase('a', [{ methodId: 'debito', amount: null }], 1000, { mp: { 'debito:': { status: 'verificado', paymentId: '1', amount: 1000 } } });
+  const b = purchase('b', [{ methodId: 'debito', amount: null }], 9000, { mp: { 'debito:': { status: 'verificado', paymentId: '2', amount: 9000 } } });
+  const order = { id: 'dev', returnLines: [line('a', 1, 2000), line('b', 1, 2000), line(null, 1, 2000, 'web')] };
+  const r = planRefunds({ order, refund: { cashBack: [{ methodId: 'debito', amount: 6000 }] }, purchasesById: byId(a, b), methodsById, refundedByPurchase: {} });
+  assert.equal(r.mpRefunds['1'].amount, 1000);
+  assert.equal(r.mpRefunds['2'].amount, 2000);
+  assert.deepEqual(r.mpRefunds['manual:debito'], {
+    amount: 3000, status: 'a_mano', reason: 'La compra no es del POS · Sin pago de Mercado Pago para devolver',
+  });
+});
+
+test('planRefunds mixta: el efectivo de la línea tpv no consume el tope de efectivo de la compra del POS', () => {
+  const a = purchase('a', [{ methodId: 'efectivo', amount: null }], 10000);
+  const order = { id: 'dev', returnLines: [line('a', 1, 10000), line(null, 1, 10000, 'tpv')] };
+  const r = planRefunds({ order, refund: { cashBack: [{ methodId: 'efectivo', amount: 10000 }] }, purchasesById: byId(a), methodsById, refundedByPurchase: {} });
+  assert.deepEqual(r, { mpRefunds: {}, refundedDelta: { a: { 'efectivo:': 5000 } } });
+});
+
+test('planRefunds: dos transferencias de una compra se usan en orden, con lo ya reintegrado', () => {
+  const p = purchase('p', [{ methodId: 'transferencia', amount: 3000 }, { methodId: 'transferencia', amount: 2000 }], 5000, {
+    mp: {
+      'transferencia:#1': { status: 'verificado', paymentId: 't1', amount: 3000 },
+      'transferencia:#2': { status: 'conciliado', paymentId: 't2', amount: 2000 },
+    },
+  });
+  const order = { id: 'dev', returnLines: [line('p', 1, 5000)] };
+  const r = planRefunds({ order, refund: { cashBack: [{ methodId: 'transferencia', amount: 3500 }] }, purchasesById: byId(p), methodsById, refundedByPurchase: { p: { 'transferencia:#1': 1000 } } });
+  assert.deepEqual(r, {
+    mpRefunds: {
+      t1: { purchaseOrderId: 'p', purchaseNumber: 'BL-p', key: 'transferencia:#1', amount: 2000, status: 'por_aprobar' },
+      t2: { purchaseOrderId: 'p', purchaseNumber: 'BL-p', key: 'transferencia:#2', amount: 1500, status: 'por_aprobar' },
+    },
+    refundedDelta: { p: { 'transferencia:#1': 2000, 'transferencia:#2': 1500 } },
+  });
+});
