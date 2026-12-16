@@ -51,6 +51,21 @@ test('purchaseRefundables: pago único sin monto toma el total; conciliado da pa
   assert.equal(purchaseRefundables(q, methodsById)[0].paymentId, null);
 });
 
+test('purchaseRefundables: cobro devuelto a mano en Mercado Pago → available 0 y el reintegro por ese medio no pasa', () => {
+  const p = purchase('p', [{ methodId: 'credito', detailId: 'c1', amount: null }], 5000, {
+    mp: { 'credito:c1': { status: 'devuelto', paymentId: '42', amount: 5000 } },
+  });
+  const [r] = purchaseRefundables(p, methodsById);
+  assert.equal(r.available, 0);
+  assert.equal(r.paymentId, null);
+  const capsInfo = refundCaps([line('p', 1, 5000)], byId(p), methodsById, {});
+  assert.deepEqual(capsInfo.caps, { credito: 0 });
+  assert.throws(
+    () => validateRefundMethods({ cashBack: [{ methodId: 'credito', amount: 5000 }] }, capsInfo, methodsById),
+    { message: 'El reintegro por Tarjeta crédito puede ser hasta $ 0' },
+  );
+});
+
 test('refundCaps: devolución solo de compras del POS → restricted con topes por medio; con una línea tpv → sin restricción', () => {
   const a = purchase('a', [{ methodId: 'efectivo', amount: 4000 }, { methodId: 'debito', amount: 6000 }], 10000);
   const b = purchase('b', [{ methodId: 'debito', amount: null }], 5000);

@@ -29,9 +29,11 @@ export function purchaseRefundables(purchase, methodsById, refunded = {}) {
     const key = isMpPayment(methodsById.get(p.methodId)) ? mpKeys[nextMp++] : `${p.methodId}:${p.detailId ?? ''}`;
     const mp = purchase.mp?.[key];
     const paymentId = mp && REFUNDABLE_MP_STATUSES.includes(mp.status) && mp.paymentId != null && mp.paymentId !== '' ? String(mp.paymentId) : null;
+    // Cobro ya devuelto a mano en Mercado Pago: no se reintegra otra vez.
+    const available = mp?.status === 'devuelto' ? 0 : Math.max(0, round2(p.amount - (refunded[key] ?? 0)));
     return [{
       purchaseId: purchase.id, purchaseNumber: purchase.number ?? null, key, methodId: p.methodId,
-      amount: p.amount, available: Math.max(0, round2(p.amount - (refunded[key] ?? 0))), paymentId,
+      amount: p.amount, available, paymentId,
     }];
   });
 }
