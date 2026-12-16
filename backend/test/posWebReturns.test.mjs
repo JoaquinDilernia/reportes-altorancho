@@ -251,3 +251,18 @@ test('filterAndSortWebReturns: filtros', () => {
   assert.equal(sourceOf({}), 'web');
   assert.equal(matchesQuery({ number: 'CW-1' }, ''), true);
 });
+
+test('validateDraft: cambio por el mismo producto carga el reemplazo solo', () => {
+  const returnLines = [{ productId: 76253, sku: 'IME067CL', name: 'LAMPARA LED INALAMBRICA METAL FORMA CÚPULA CELESTE', qty: 1, unitValue: 39990 }];
+  const same = validateDraft(baseDraft({ newLines: [], returnLines,
+    requestedNewLines: [{ name: 'Lámpara LED inalámbrica metal forma cúpula celeste', color: 'celeste', qty: 1 }] }), { settings });
+  assert.deepEqual(same.newLines, [{ productId: 76253, sku: 'IME067CL', name: 'LAMPARA LED INALAMBRICA METAL FORMA CÚPULA CELESTE', qty: 1, price: 39990 }]);
+  assert.equal(computeMoney(same).differenceToCollect, 0);
+  assert.equal(computeMoney(same).refundPending, 0);
+  const other = validateDraft(baseDraft({ newLines: [], returnLines,
+    requestedNewLines: [{ name: 'Lámpara LED inalámbrica metal forma cúpula rosa', qty: 1 }] }), { settings });
+  assert.deepEqual(other.newLines, []);
+  const devol = validateDraft(baseDraft({ kind: 'devolucion', newLines: [], returnLines,
+    requestedNewLines: [{ name: 'Lámpara LED inalámbrica metal forma cúpula celeste', qty: 1 }] }), { settings });
+  assert.deepEqual(devol.newLines, []);
+});

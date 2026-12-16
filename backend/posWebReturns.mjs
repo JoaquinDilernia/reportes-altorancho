@@ -52,6 +52,24 @@ export function normalizeRequestedLines(lines) {
     .filter((l) => l.name);
 }
 
+// Nombre comparable: sin tildes, mayúsculas ni signos.
+const normName = (v) => String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+// Cambio por el mismo producto (el caso típico de una falla): si cada reemplazo
+// pedido es uno de los productos que vuelven, se carga como producto nuevo con
+// lo que pagó, y la diferencia queda en 0. Si alguno no coincide, no se toca.
+export function sameProductNewLines(returnLines = [], requested = []) {
+  if (!requested.length) return [];
+  const out = [];
+  for (const req of requested) {
+    const n = normName(req.name);
+    const hit = returnLines.find((l) => l.productId > 0 && normName(l.name) === n);
+    if (!hit) return [];
+    out.push({ productId: hit.productId, sku: hit.sku, name: hit.name, qty: req.qty, price: hit.unitValue });
+  }
+  return out;
+}
+
 export function suggestedDestination(reason, settings) {
   return settings?.webReturns?.defaultDestinationByReason?.[reason] ?? null;
 }
@@ -81,12 +99,13 @@ export function validateDraft(input, { settings, requireEvidence = true, forAppr
     moveIds: Array.isArray(l.moveIds) ? l.moveIds : [], lots: Array.isArray(l.lots) ? l.lots : [],
     color: str(l.color), reasonNote: str(l.reasonNote),
   }));
-  const newLines = (Array.isArray(i.newLines) ? i.newLines : []).map((l) => ({
+  const requestedNewLines = normalizeRequestedLines(i.requestedNewLines);
+  let newLines = (Array.isArray(i.newLines) ? i.newLines : []).map((l) => ({
     productId: num(l.productId), sku: str(l.sku), name: str(l.name), qty: num(l.qty), price: num(l.price),
   }));
   if (requireEvidence && reason === 'falla' && !evidence.length) throw new Error('En una falla hacen falta fotos o video');
   if (!returnLines.length) throw new Error('Elegí qué producto vuelve');
-  const requestedNewLines = normalizeRequestedLines(i.requestedNewLines);
+  if (kind === 'cambio' && !newLines.length) newLines = sameProductNewLines(returnLines, requestedNewLines);
   if (kind === 'cambio') {
     if (forApproval && (!newLines.length || newLines.some((l) => !(l.productId > 0)))) throw new Error('Elegí el producto nuevo');
     if (!newLines.length && !requestedNewLines.length) throw new Error('Elegí el producto nuevo');
