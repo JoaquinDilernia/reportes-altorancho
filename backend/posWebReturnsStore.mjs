@@ -1,13 +1,15 @@
 // Persistencia de cambios/devoluciones web en Firestore.
 import { getDb } from './firestore.mjs';
-import { assertTransition, canEdit, historyEntry } from './posWebReturns.mjs';
+import { assertTransition, canEdit, historyEntry, matchesQuery } from './posWebReturns.mjs';
 
 const COL = 'pos_web_returns';
 const COUNTERS = 'pos_counters';
 const COUNTER_DOC = 'web_returns';
 const BUSY_MSG = 'Otra persona está procesando esta solicitud';
 export const BUSY_STALE_MS = 5 * 60 * 1000;
-const PROTECTED_KEYS = ['status', 'number', 'busy', 'createdAt', 'updatedAt', 'history', 'odoo', 'id'];
+// Prioridad, responsable y notas tienen sus propias funciones (updateMeta,
+// addNote); cambioLocal no cambia después del alta.
+const PROTECTED_KEYS = ['status', 'number', 'busy', 'createdAt', 'updatedAt', 'history', 'odoo', 'id', 'notes', 'assignee', 'priority', 'cambioLocal'];
 const SEARCH_CAP = 1000;
 
 // Date y Timestamp de Firestore (en cualquier profundidad) -> string ISO.
@@ -48,6 +50,7 @@ export async function createWebReturn(draft, user, now = new Date(), db = getDb(
     const next = c.exists ? Number(c.data().next) || 1 : 1;
     const doc = {
       ...draft,
+      priority: draft.priority || 'normal', assignee: draft.assignee ?? null, cambioLocal: !!draft.cambioLocal, notes: [],
       number: `CW-${String(next).padStart(6, '0')}`,
       status: 'pendiente_aprobacion',
       history: [historyEntry('created', user, null, now)],
@@ -73,8 +76,7 @@ export async function listWebReturns({ status, q, limit = 100 } = {}, db = getDb
   const snap = await query.orderBy('createdAt', 'desc').limit(needle ? SEARCH_CAP : limit).get();
   let rows = snap.docs.map(withId);
   if (needle) {
-    rows = rows.filter((r) => [r.number, r.purchase?.ref, r.customer?.name, r.customer?.phone]
-      .some((v) => String(v ?? '').toLowerCase().includes(needle))).slice(0, limit);
+    rows = rows.filter((r) => matchesQuery(r, needle)).slice(0, limit);
   }
   return rows;
 }
@@ -185,6 +187,42 @@ export async function setLabel(id, labelPath, user, now = Date.now(), db = getDb
     const history = [...(cur.history || []), ...extra, historyEntry('label', user, { labelPath }, new Date(now))];
     const upd = { logistics, history, updatedAt: new Date(now) };
     if (extra.length) upd.busy = null;
+    tx.update(ref, upd);
+    return normalize({ ...cur, ...upd });
+  });
+}
+
+// Prioridad y responsable: en cualquier estado, sin mirar busy (no pisa nada
+// de una transición en curso). patch ya viene limpio (metaPatch): solo lo que
+// cambia. Sin cambios no escribe nada.
+export async function updateMeta(id, patch, user, now = Date.now(), db = getDb()) {
+  const ref = db.collection(COL).doc(id);
+  return db.runTransaction(async (tx) => {
+    const cur = await readOrThrow(tx, ref);
+    const keys = Object.keys(patch || {}).filter((k) => k === 'priority' || k === 'assignee');
+    if (!keys.length) return cur;
+    const diff = Object.fromEntries(keys.map((k) => [k, { from: cur[k] ?? (k === 'priority' ? 'normal' : null), to: patch[k] }]));
+    const upd = {
+      ...Object.fromEntries(keys.map((k) => [k, patch[k]])),
+      history: [...(cur.history || []), historyEntry('meta', user, diff, new Date(now))],
+      updatedAt: new Date(now),
+    };
+    tx.update(ref, upd);
+    return normalize({ ...cur, ...upd });
+  });
+}
+
+// Notas internas (nunca se le muestran al cliente): en cualquier estado.
+export async function addNote(id, text, user, now = Date.now(), db = getDb()) {
+  const ref = db.collection(COL).doc(id);
+  return db.runTransaction(async (tx) => {
+    const cur = await readOrThrow(tx, ref);
+    const at = new Date(now);
+    const upd = {
+      notes: [...(cur.notes || []), { at, by: user, text }],
+      history: [...(cur.history || []), historyEntry('note', user, null, at)],
+      updatedAt: at,
+    };
     tx.update(ref, upd);
     return normalize({ ...cur, ...upd });
   });

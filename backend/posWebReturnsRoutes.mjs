@@ -5,7 +5,10 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import express, { Router } from 'express';
 import { handle, httpError, validId } from './posHttp.mjs';
-import { STATUSES, canEdit, validateDraft, isLate } from './posWebReturns.mjs';
+import {
+  STATUSES, canEdit, validateDraft, validateLocalDraft, isLate, findDuplicate, normalizeRef,
+  metaPatch, cleanNote, filterAndSortWebReturns, sourceOf,
+} from './posWebReturns.mjs';
 import { buildDraftFromInput } from './posWebReturnsDraft.mjs';
 import { resolveWebPurchase } from './posWebReturnsPurchase.mjs';
 import * as store from './posWebReturnsStore.mjs';
@@ -59,12 +62,26 @@ const assertIdentity = (who, customer) => {
 
 // ---- Acciones ----
 const TRANSITIONS = { approve: 'approve', reject: 'reject', derive: 'derive', receive: 'receive', 'refund-done': 'refundDone', close: 'close' };
-// Lo que el cliente nunca pisa en un PATCH (lo pone el servidor).
-const SERVER_KEYS = ['purchase', 'evidence', 'channel', 'botConversationId', 'number', 'status', 'money', 'odoo', 'history', 'busy', 'id'];
+// Lo que el cliente nunca pisa en un PATCH (lo pone el servidor). Prioridad,
+// responsable y notas van por /meta y /notes (quedan en el historial).
+const SERVER_KEYS = ['purchase', 'evidence', 'channel', 'botConversationId', 'number', 'status', 'money', 'odoo', 'history', 'busy', 'id', 'notes', 'assignee', 'priority', 'cambioLocal', 'createdAt', 'updatedAt'];
+// La lista trae hasta esto (se filtra y ordena en memoria).
+const LIST_CAP = 500;
 
+// Creada por el bot y sin tocar por el equipo: en el historial solo hay alta y evidencia.
+const UNTOUCHED_ACTIONS = ['created', 'evidence'];
+export const botUntouched = (r) => BOT_CHANNELS.includes(r?.channel) && (r?.history ?? []).every((h) => UNTOUCHED_ACTIONS.includes(h?.action));
+const lineOf = (l) => (l ? { name: l.name ?? '', color: l.color ?? '', qty: Number(l.qty) || 0 } : null);
 const slim = (r) => ({
-  id: r.id, number: r.number, status: r.status, kind: r.kind, reason: r.reason,
-  customer: { name: r.customer?.name ?? '' }, purchase: { ref: r.purchase?.ref ?? '' },
+  id: r.id, number: r.number, status: r.status, kind: r.kind, reason: r.reason, reasonNote: r.reasonNote ?? '',
+  priority: r.priority || 'normal', assignee: r.assignee ?? null, cambioLocal: !!r.cambioLocal,
+  channel: r.channel ?? null, botConversationId: r.botConversationId ?? null,
+  customer: { name: r.customer?.name ?? '' },
+  purchase: { ref: r.purchase?.ref ?? '', source: sourceOf(r), localName: r.purchase?.localName ?? '' },
+  firstLine: lineOf(r.returnLines?.[0]), returnLinesCount: (r.returnLines ?? []).length, botUntouched: botUntouched(r),
+  requestedNewLines: (r.requestedNewLines ?? []).map(lineOf),
+  newLines: (r.newLines ?? []).map((l) => ({ name: l.name ?? '', qty: Number(l.qty) || 0 })),
+  logistics: { mode: r.logistics?.mode ?? null, payer: r.logistics?.payer ?? null },
   createdAt: r.createdAt, late: !!r.purchase?.late, busy: !!r.busy,
 });
 
@@ -95,6 +112,12 @@ export function webReturnActions(deps = defaultDeps()) {
     try { return await ev.evidenceUrl(path); } catch { return null; }
   };
 
+  // Solicitud activa de la misma conversación (y del mismo pedido en web).
+  async function duplicateOf({ botConversationId, cambioLocal = false, ref = '' }) {
+    const r = findDuplicate(await st.listActiveWebReturns(), { botConversationId, cambioLocal, ref: normalizeRef(ref) });
+    return r ? { id: r.id, number: r.number, status: r.status, duplicate: true } : null;
+  }
+
   async function editable(id) {
     const cur = await st.getWebReturn(id);
     if (!canEdit(cur)) throw new Error('Esta solicitud ya no se puede editar');
@@ -102,9 +125,12 @@ export function webReturnActions(deps = defaultDeps()) {
   }
 
   return {
-    async list({ status, q } = {}) {
-      const rows = await st.listWebReturns({ status: parseStatus(status), q: String(q ?? '').trim() });
-      return rows.map(slim);
+    // Filtros: status (coma), priority, kind, reason, source (web|local), payer,
+    // assignee (sin_asignar = sin responsable), q, sort (old|recent).
+    async list(query = {}) {
+      const { status, q } = query ?? {};
+      const rows = await st.listWebReturns({ status: parseStatus(status), q: String(q ?? '').trim(), limit: LIST_CAP });
+      return filterAndSortWebReturns(rows, query).map(slim);
     },
 
     async count() {
@@ -142,7 +168,15 @@ export function webReturnActions(deps = defaultDeps()) {
       const keep = { labelPath: cur.logistics?.labelPath ?? null, derivedLocalId: cur.logistics?.derivedLocalId ?? null };
       const logistics = { ...(cur.logistics ?? {}), ...(b.logistics ?? {}), ...keep };
       let draft;
-      if ('tnNumber' in b || 'returnLines' in b) {
+      if (cur.cambioLocal) {
+        // CAMBIO LOCAL: todo texto; del local de compra solo se editan local y comprobante.
+        const p = body?.purchase ?? {};
+        const purchase = { ...(cur.purchase ?? {}), ...('localName' in p ? { localName: p.localName } : {}), ...('ref' in p ? { ref: p.ref } : {}) };
+        draft = validateLocalDraft({
+          ...cur, ...b, customer: { ...(cur.customer ?? {}), ...(b.customer ?? {}) }, logistics, purchase,
+          evidence: cur.evidence, channel: cur.channel, botConversationId: cur.botConversationId,
+        });
+      } else if ('tnNumber' in b || 'returnLines' in b) {
         const sameOrder = !('tnNumber' in b) || String(b.tnNumber).replace(/^[#\s]+/, '').trim() === String(cur.purchase?.ref ?? '');
         // Otro pedido: el cliente se precarga del pedido nuevo, no del anterior.
         const customer = sameOrder ? { ...(cur.customer ?? {}), ...(b.customer ?? {}) } : (b.customer ?? {});
@@ -179,7 +213,8 @@ export function webReturnActions(deps = defaultDeps()) {
       if (fn === 'approve') {
         // Antes de tocar Odoo: la solicitud completa, con evidencia si es falla.
         const [cur, settings] = await Promise.all([st.getWebReturn(id), deps.getSettings()]);
-        validateDraft(cur, { settings, requireEvidence: true });
+        if (cur.cambioLocal) validateLocalDraft(cur);
+        else validateDraft(cur, { settings, requireEvidence: true, forApproval: true });
         return sv.approve(id, user);
       }
       if (fn === 'reject') return sv.reject(id, user, body?.reason);
@@ -211,13 +246,51 @@ export function webReturnActions(deps = defaultDeps()) {
       if (!BOT_CHANNELS.includes(channel)) throw new Error('Canal inválido');
       const conversation = String(b.botConversationId ?? '').trim();
       if (!conversation) throw new Error('Falta la conversación del bot');
+      // Antes de buscar el pedido: la solicitud existente ya ocupa sus unidades.
+      const dup = await duplicateOf({ botConversationId: conversation, ref: requireTn(b.tnNumber) });
+      if (dup) return dup;
       const resolved = await deps.resolve(requireTn(b.tnNumber));
       assertIdentity({ phone: b.phone, email: b.email }, resolved.tn?.customer);
       const draft = await buildDraftFromInput({ ...b, botConversationId: conversation }, {
         channel, settings: await deps.getSettings(), now: deps.now(), resolve: async () => resolved,
       });
       const r = await st.createWebReturn(draft, BOT_USER, deps.now());
-      return { id: r.id, number: r.number, status: r.status };
+      return { id: r.id, number: r.number, status: r.status, duplicate: false };
+    },
+
+    // CAMBIO LOCAL desde el bot: compra en un local que el cliente no puede
+    // llevar al local. Sin compra de Odoo ni chequeo de identidad.
+    async botCreateLocal(body) {
+      const b = body ?? {};
+      const channel = String(b.channel ?? '');
+      if (!BOT_CHANNELS.includes(channel)) throw new Error('Canal inválido');
+      const conversation = String(b.botConversationId ?? '').trim();
+      if (!conversation) throw new Error('Falta la conversación del bot');
+      const dup = await duplicateOf({ botConversationId: conversation, cambioLocal: true });
+      if (dup) return dup;
+      const customer = { ...(b.customer ?? {}) };
+      if (!String(customer.phone ?? '').trim() && b.phone) customer.phone = b.phone;
+      const draft = validateLocalDraft({
+        kind: b.kind, reason: b.reason, reasonLabel: b.reasonLabel, reasonNote: b.reasonNote,
+        channel, botConversationId: conversation, customer,
+        purchase: { localName: b.localName ?? b.purchase?.localName, ref: b.purchaseRef ?? b.purchase?.ref ?? b.ref },
+        localReason: b.localReason, returnLines: b.returnLines, requestedNewLines: b.requestedNewLines,
+        logistics: b.logistics, priority: b.priority,
+      });
+      const r = await st.createWebReturn(draft, BOT_USER, deps.now());
+      return { id: r.id, number: r.number, status: r.status, duplicate: false };
+    },
+
+    // ---- Prioridad, responsable y notas (en cualquier estado) ----
+    async setMeta(id, body, user) {
+      const cur = await st.getWebReturn(id);
+      return st.updateMeta(id, metaPatch(cur, body), user);
+    },
+
+    async addNote(id, body, user) {
+      const text = cleanNote(body?.text);
+      await st.getWebReturn(id);
+      return st.addNote(id, text, user);
     },
 
     async botStatus(id) {
@@ -245,6 +318,14 @@ export function createWebReturnsRouter({ admins, deps } = {}) {
   router.get('/admin/web-returns/:id', ...admins, id, handle((req) => a.detail(req.params.id)));
   router.post('/admin/web-returns', ...admins, handle((req) => a.createManual(req.body ?? {}, user(req))));
   router.patch('/admin/web-returns/:id', ...admins, id, handle((req) => a.patch(req.params.id, req.body ?? {}, user(req))));
+  router.patch('/admin/web-returns/:id/meta', ...admins, id, handle(async (req) => {
+    await a.setMeta(req.params.id, req.body ?? {}, user(req));
+    return a.detail(req.params.id);
+  }));
+  router.post('/admin/web-returns/:id/notes', ...admins, id, handle(async (req) => {
+    await a.addNote(req.params.id, req.body ?? {}, user(req));
+    return a.detail(req.params.id);
+  }));
   router.post('/admin/web-returns/:id/evidence', ...admins, id, bigJson, handle(async (req) => {
     await a.addEvidence(req.params.id, req.body ?? {}, user(req));
     return a.detail(req.params.id);
@@ -258,6 +339,7 @@ export function createWebReturnsRouter({ admins, deps } = {}) {
 
   router.get('/bot/web-returns/purchase', requireBotKey, handle((req) => a.botPurchase(req.query)));
   router.post('/bot/web-returns', requireBotKey, handle((req) => a.botCreate(req.body ?? {})));
+  router.post('/bot/web-returns/local', requireBotKey, handle((req) => a.botCreateLocal(req.body ?? {})));
   router.post('/bot/web-returns/:id/evidence', requireBotKey, id, bigJson, handle(async (req) => {
     const r = await a.addEvidence(req.params.id, req.body ?? {}, BOT_USER);
     return { number: r.number, status: r.status, evidence: (r.evidence ?? []).length };

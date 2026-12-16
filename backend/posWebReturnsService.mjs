@@ -9,16 +9,20 @@ export { defaultWebReturnDeps };
 async function withClaim(id, action, user, deps, work) {
   const { request } = await deps.store.claimTransition(id, action, user);
   try {
-    const { status, patch } = await work(request);
-    return await deps.store.finishTransition(id, { status, patch, user, action });
+    // historyAction: la entrada de historial, si no es la acción misma.
+    const { status, patch, historyAction } = await work(request);
+    return await deps.store.finishTransition(id, { status, patch, user, action: historyAction ?? action });
   } catch (err) {
     await deps.store.failTransition(id, err);
     throw err;
   }
 }
 
+// CAMBIO LOCAL: no hay compra en Odoo; aprobar y recibir solo cambian el
+// estado (el equipo lo gestiona a mano) y queda marcado en el historial.
 export function approve(id, user, deps = defaultWebReturnDeps()) {
   return withClaim(id, 'approve', user, deps, async (request) => {
+    if (request.cambioLocal) return { status: assertTransition(request, 'approve'), patch: {}, historyAction: 'approved-manual' };
     const money = {
       ...(request.money ?? {}),
       ...computeMoney({ kind: request.kind, returnLines: request.returnLines, newLines: request.newLines, shippingCharge: request.logistics?.shippingCharge }),
@@ -31,6 +35,7 @@ export function approve(id, user, deps = defaultWebReturnDeps()) {
 
 export function receive(id, user, deps = defaultWebReturnDeps()) {
   return withClaim(id, 'receive', user, deps, async (request) => {
+    if (request.cambioLocal) return { status: assertTransition(request, 'receive'), patch: {}, historyAction: 'received-manual' };
     const steps = await runReceiveSteps(request, deps);
     return { status: assertTransition(request, 'receive'), patch: { odoo: { ...(request.odoo ?? {}), steps, error: null } } };
   });

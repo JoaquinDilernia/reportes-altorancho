@@ -110,3 +110,37 @@ test('refundDone y close', async () => {
   assert.equal(closed.status, 'cerrada');
   assert.equal(closed.history.at(-1).action, 'close');
 });
+
+// ---- CAMBIO LOCAL: aprobar, recibir y cerrar sin Odoo ----
+const localOver = {
+  cambioLocal: true, purchase: { source: 'local', localName: 'Alcorta', ref: '', purchaseId: null },
+  returnLines: [{ name: 'Silla', color: 'verde', qty: 1, reasonNote: '', productId: 0 }], newLines: [], evidence: [],
+};
+
+test('CAMBIO LOCAL: aprobar, recibir y cerrar no tocan Odoo y quedan como manuales', async () => {
+  const db = createFakeFirestore();
+  const r = await seed(db, localOver);
+  const { odoo, calls } = fakeOdoo();
+  const out = await approve(r.id, user, depsFor(odoo, { db }));
+  assert.equal(out.status, 'aprobada');
+  assert.equal(out.busy, null);
+  assert.equal(out.history.at(-1).action, 'approved-manual');
+  assert.equal(calls.length, 0, 'sin llamadas a Odoo');
+  const rec = await receive(r.id, user, depsFor(odoo, { db }));
+  assert.equal(rec.status, 'recibida');
+  assert.equal(rec.history.at(-1).action, 'received-manual');
+  const cl = await close(r.id, user, depsFor(odoo, { db }));
+  assert.equal(cl.status, 'cerrada');
+  assert.equal(calls.length, 0);
+});
+
+test('CAMBIO LOCAL: recibir con reintegro pendiente va a reintegro_pendiente, sin Odoo', async () => {
+  const db = createFakeFirestore();
+  const r = await seed(db, localOver);
+  const { odoo, calls } = fakeOdoo();
+  await approve(r.id, user, depsFor(odoo, { db }));
+  await store.finishTransition(r.id, { status: 'aprobada', patch: { money: { refundPending: 500 } }, user, action: 'test' }, db);
+  const rec = await receive(r.id, user, depsFor(odoo, { db }));
+  assert.equal(rec.status, 'reintegro_pendiente');
+  assert.equal(calls.length, 0);
+});
