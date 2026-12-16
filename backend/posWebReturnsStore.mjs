@@ -68,13 +68,22 @@ export async function getWebReturn(id, db = getDb()) {
   return withId(snap);
 }
 
+
+const tsMs = (t) => (t?.toMillis ? t.toMillis() : t?._seconds != null ? t._seconds * 1000 : t?.seconds != null ? t.seconds * 1000 : Date.parse(t ?? '') || 0);
 export async function listWebReturns({ status, q, limit = 100 } = {}, db = getDb()) {
   let query = db.collection(COL);
   if (Array.isArray(status)) { if (status.length) query = query.where('status', 'in', status); }
   else if (status) query = query.where('status', '==', status);
   const needle = String(q ?? '').trim().toLowerCase();
-  const snap = await query.orderBy('createdAt', 'desc').limit(needle ? SEARCH_CAP : limit).get();
+  // Con filtro de estado no se ordena en Firestore (status + createdAt pide un
+  // índice compuesto): se trae hasta el tope y se ordena acá. Son pocas.
+  const filtered = Array.isArray(status) ? status.length > 0 : !!status;
+  const cap = filtered ? Math.max(SEARCH_CAP, limit) : (needle ? SEARCH_CAP : limit);
+  const snap = filtered
+    ? await query.limit(cap).get()
+    : await query.orderBy('createdAt', 'desc').limit(cap).get();
   let rows = snap.docs.map(withId);
+  if (filtered) rows.sort((x, y) => tsMs(y.createdAt) - tsMs(x.createdAt));
   if (needle) {
     rows = rows.filter((r) => matchesQuery(r, needle)).slice(0, limit);
   }
