@@ -28,7 +28,7 @@ import { getDb } from './firestore.mjs';
 import { ensureDailyRate } from './posFx.mjs';
 import { statusOf, handle, httpError, validId } from './posHttp.mjs';
 import { createWebReturnsRouter } from './posWebReturnsRoutes.mjs';
-import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus, listPendingTransfers } from './posMpAdmin.mjs';
+import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus, listPendingTransfers, listMpDay } from './posMpAdmin.mjs';
 import { mpVerifyEnabled } from './posMpService.mjs';
 
 const router = Router();
@@ -409,6 +409,7 @@ router.post('/admin/credits/:id/extend', ...admins, validId(CONFIG_ID, 'Id de sa
 
 // Mercado Pago: lo que el cruce automático no cerró y los sobrantes del posnet.
 router.get('/admin/mp', ...admins, handle((req) => listMpIssues({ localId: req.query.localId ? String(req.query.localId) : null, status: req.query.status ? String(req.query.status) : null })));
+router.get('/admin/mp/day', ...admins, handle((req) => listMpDay({ localId: req.query.localId ? String(req.query.localId) : null, date: String(req.query.date ?? '') })));
 router.get('/admin/mp/surplus', ...admins, handle((req) => listMpSurplus({ localId: String(req.query.localId ?? ''), date: String(req.query.date ?? '') })));
 router.post('/admin/mp/:id/assign', ...admins, validId(CONFIG_ID, 'Id de venta'), handle((req) => assignMpPayment(req.params.id, req.body ?? {}, req.posUser)));
 router.post('/admin/mp/:id/resolve', ...admins, validId(CONFIG_ID, 'Id de venta'), handle((req) => resolveMpPayment(req.params.id, req.body ?? {}, req.posUser)));

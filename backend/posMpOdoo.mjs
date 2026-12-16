@@ -1,5 +1,5 @@
 // Conciliación en Odoo de los cobros de Mercado Pago del POS: la línea
-// `Cobro <id>` del extracto que importa administración (diario 35) contra el
+// `Cobro <id>` (o `Ingreso de dinero` / `Dinero recibido <id>`) del extracto que importa administración (diario 35) contra el
 // recibo (account.payment) que el POS registró al confirmar la venta. Solo se
 // tocan líneas cuyo id de Mercado Pago quedó ligado a un cobro del POS.
 // Las lecturas son de solo lectura; la escritura (reconcileStatementLine) sale
@@ -13,16 +13,20 @@ export const WRITEOFF_ACCOUNT_ID = 141;
 const TOLERANCE_CENTS = 100;
 const cents = (n) => Math.round(Number(n) * 100);
 
-export const statementRefOf = (mpPaymentId) => `Cobro ${mpPaymentId}`;
+// Cómo nombra el extracto de Mercado Pago un ingreso, con el id del pago:
+// posnet y web "Cobro", transferencia desde un banco "Ingreso de dinero",
+// desde otra cuenta de Mercado Pago "Dinero recibido" (visto el 16/12/2026).
+export const STATEMENT_PREFIXES = ['Cobro', 'Ingreso de dinero', 'Dinero recibido'];
+export const statementRefsOf = (mpPaymentId) => STATEMENT_PREFIXES.map((p) => `${p} ${mpPaymentId}`);
 
-// Línea del extracto del diario 35 con `payment_ref = "Cobro <id>"`, o null si
-// todavía no se importó. Más de una: no se sabe cuál es, tira (no se concilia).
+// Línea de ingreso del extracto del diario 35 con alguna de esas referencias, o
+// null si todavía no se importó. Más de una: no se sabe cuál es, tira (no se concilia).
 export async function findStatementLine(mpPaymentId, odoo = defaultOdoo) {
   const rows = await odoo.read('account.bank.statement.line', 'search_read',
-    [[['journal_id', '=', MP_JOURNAL_ID], ['payment_ref', '=', statementRefOf(mpPaymentId)]]],
+    [[['journal_id', '=', MP_JOURNAL_ID], ['payment_ref', 'in', statementRefsOf(mpPaymentId)], ['amount', '>', 0]]],
     { fields: ['id', 'amount', 'is_reconciled'] });
   if (!rows?.length) return null;
-  if (rows.length > 1) throw new Error(`Hay más de una línea "${statementRefOf(mpPaymentId)}" en el extracto`);
+  if (rows.length > 1) throw new Error(`Hay más de una línea del pago ${mpPaymentId} en el extracto`);
   const [l] = rows;
   return { id: l.id, amount: Number(l.amount), isReconciled: Boolean(l.is_reconciled) };
 }

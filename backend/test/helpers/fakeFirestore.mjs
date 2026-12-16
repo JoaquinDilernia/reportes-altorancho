@@ -54,6 +54,10 @@ export function createFakeFirestore() {
           const x = val(getPath(d, f));
           if (op === '==') return x === val(v);
           if (op === 'in') return v.map(val).includes(x);
+          if (op === '>=') return x != null && x >= val(v);
+          if (op === '>') return x != null && x > val(v);
+          if (op === '<=') return x != null && x <= val(v);
+          if (op === '<') return x != null && x < val(v);
           throw new Error(`op no soportado: ${op}`);
         });
       }

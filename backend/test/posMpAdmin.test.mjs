@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus, listPendingTransfers, MP_NOT_CONNECTED } from '../posMpAdmin.mjs';
+import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus, listPendingTransfers, listMpDay, MP_NOT_CONNECTED } from '../posMpAdmin.mjs';
 import { DEFAULT_PAYMENT_METHODS, DEFAULT_LOCALES, withMethodDefaults } from '../posConfig.mjs';
 import { createFakeFirestore } from './helpers/fakeFirestore.mjs';
 
@@ -196,4 +196,30 @@ test('listPendingTransfers: transferencias del local sin acreditar (pendiente, d
   });
   assert.equal(rows[1].label, 'Transferencia 2');
   await assert.rejects(listPendingTransfers('', { db, methodsById }), { message: 'Elegí el local' });
+});
+
+test('listMpDay: cobros de Mercado Pago de las ventas confirmadas ese día (Argentina), en cualquier estado, con el recibo de Odoo; filtra por local', async () => {
+  const db = await seed({
+    ok: order('0010', {
+      mpOpen: false,
+      mp: { 'transferencia:#1': { status: 'verificado', paymentId: '195664730212', amount: 80 } },
+      odooPayments: { 'transferencia:#1': { journalId: 35, amount: 79.99, paymentId: 66100 } },
+    }),
+    legacy: order('0011', {
+      confirmedAt: new Date('2026-12-15T23:50:00-03:00'),
+      mp: { 'transferencia:#1': { status: 'pendiente', amount: 500 } },
+      odooPayments: { 'transferencia:': { journalId: 35, amount: 500, paymentId: 7 } },
+    }),
+    otroLocal: order('0012', { localId: 'LL', mp: { 'tarjeta:1': { status: 'verificado', paymentId: '5', amount: 1 } } }),
+    otroDia: order('0013', { confirmedAt: new Date('2026-12-16T00:10:00-03:00') }),
+    sinMp: order('0014', { mp: {} }),
+  });
+  const rows = await listMpDay({ date: '2026-12-15' }, { db, methodsById });
+  assert.deepEqual(rows.map((r) => [r.number, r.mp.status, r.odooPaymentId]), [
+    ['BL-0011', 'pendiente', 7], ['BL-0010', 'verificado', 66100], ['BL-0012', 'verificado', null],
+  ], 'la última confirmada primero; la transferencia vieja (clave "transferencia:") encuentra su recibo');
+  const bl = await listMpDay({ date: '2026-12-15', localId: 'LL' }, { db, methodsById });
+  assert.deepEqual(bl.map((r) => r.number), ['BL-0012']);
+  assert.equal(rows.find((r) => r.number === 'BL-0010').mp.paymentId, '195664730212');
+  await assert.rejects(listMpDay({ date: 'ayer' }, { db, methodsById }), /fecha válida/);
 });

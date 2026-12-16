@@ -83,12 +83,12 @@ function fakeOdoo(rows) {
   };
 }
 
-test('findStatementLine: busca "Cobro <id>" en el diario 35 y devuelve id, monto y si está conciliada', async () => {
+test('findStatementLine: busca "Cobro", "Ingreso de dinero" o "Dinero recibido" <id> (ingreso) en el diario 35 y devuelve id, monto y si está conciliada', async () => {
   const { odoo, calls } = fakeOdoo([{ id: 5, amount: 10000, is_reconciled: false }]);
   assert.deepEqual(await findStatementLine('900', odoo), { id: 5, amount: 10000, isReconciled: false });
   assert.deepEqual(calls, [[
     'account.bank.statement.line', 'search_read',
-    [[['journal_id', '=', 35], ['payment_ref', '=', 'Cobro 900']]],
+    [[['journal_id', '=', 35], ['payment_ref', 'in', ['Cobro 900', 'Ingreso de dinero 900', 'Dinero recibido 900']], ['amount', '>', 0]]],
     { fields: ['id', 'amount', 'is_reconciled'] },
   ]]);
   assert.equal(await findStatementLine('900', fakeOdoo([]).odoo), null);

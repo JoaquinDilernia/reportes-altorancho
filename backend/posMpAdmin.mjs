@@ -8,6 +8,7 @@ import { defaultMpClient, computeMpOpen, loadUsedMpIds, isTransferKey, MP_LINKS,
 import { linkMpPayment, listOpenMpOrders } from './posMpJob.mjs';
 import { httpError } from './posHttp.mjs';
 import { pesos } from './posFormat.mjs';
+import { odooPaymentOf } from './posConfirm.mjs';
 
 const ORDERS = 'pos_orders';
 export const MP_ISSUE_STATUSES = ['dudoso', 'no_encontrado', 'devuelto', 'pendiente'];
@@ -240,4 +241,33 @@ export async function listPendingTransfers(localId, deps = {}) {
     }
   }
   return out.sort((a, b) => String(a.deadline ?? '').localeCompare(String(b.deadline ?? '')));
+}
+
+// Todos los cobros de Mercado Pago de las ventas confirmadas en ese día de
+// Argentina (opcional: de un local), en cualquier estado: verificado,
+// pendiente, conciliado... con el n° de operación y el recibo de Odoo. Así
+// administración ve también lo que salió bien. Solo lee Firestore.
+export async function listMpDay({ localId = null, date } = {}, deps = {}) {
+  if (!DAY.test(String(date ?? ''))) throw new Error('Elegí una fecha válida');
+  const from = new Date(`${date}T00:00:00-03:00`);
+  if (Number.isNaN(from.getTime())) throw new Error('Elegí una fecha válida');
+  const db = deps.db ?? getDb();
+  const methodsById = deps.methodsById ?? await getPaymentMethodsById();
+  const snap = await db.collection(ORDERS)
+    .where('confirmedAt', '>=', from).where('confirmedAt', '<', new Date(from.getTime() + DAY_MS)).get();
+  const out = [];
+  for (const d of snap.docs) {
+    const o = d.data();
+    if (localId && o.localId !== localId) continue;
+    for (const [key, entry] of Object.entries(o.mp ?? {})) {
+      out.push({
+        orderId: d.id, number: o.number ?? d.id, localId: o.localId, orderStatus: o.status,
+        date: isoOf(o.confirmedAt),
+        customer: { name: o.customer?.name ?? '', docNumber: o.customer?.docNumber ?? '', phone: o.customer?.phone ?? '' },
+        key, label: mpKeyLabel(key, methodsById), amount: entry?.amount ?? null, mp: entry ?? {},
+        odooPaymentId: odooPaymentOf(o.odooPayments, key)?.paymentId ?? null,
+      });
+    }
+  }
+  return out.sort((a, b) => String(b.date ?? '').localeCompare(String(a.date ?? '')));
 }
