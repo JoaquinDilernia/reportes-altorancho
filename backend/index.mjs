@@ -36,6 +36,9 @@ import posRoutes from './posRoutes.mjs';
 import { jsonExceptBigBodies } from './posWebReturnsRoutes.mjs';
 import { seedSuperadminIfNeeded } from './posAuth.mjs';
 import { seedPosConfigIfNeeded } from './posConfig.mjs';
+import { dailyFxJob } from './posFx.mjs';
+import { runScheduledMpCycle, defaultMpDeps } from './posMpJob.mjs';
+import { mpVerifyEnabled, mpReconcileEnabled } from './posMpService.mjs';
 import { startPosAutoRetry } from './posConfirm.mjs';
 import { backgroundJobsEnabled, assertSafeDevEnv } from './runtimeFlags.mjs';
 import { syncProducts } from './sync/products.mjs';
@@ -622,6 +625,16 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && reportesJobs) {
       snap();
     }
     cron.schedule('30 */6 * * *', () => runPickSync().catch((err) => console.error('[pick] sync programado falló:', err.message)));
+    // Cotización blue del día para ventas en USD: 9:00 ART, solo con Efectivo USD activo (si falla, /pos/fx/today la reintenta)
+    cron.schedule('0 9 * * *', () => dailyFxJob().catch((err) => console.error('[fx]', err.message)), { timezone: 'America/Argentina/Buenos_Aires' });
+    // Mercado Pago: re-busca los cobros pendientes, vence los que pasaron el plazo y saca el
+    // aviso de los remitos. Cada 15 min; si la vuelta anterior sigue corriendo, se saltea.
+    // Conciliar en Odoo solo con MP_RECONCILE=1 (apagado hasta la prueba técnica, Task 6).
+    // MP_VERIFY=0 apaga toda la verificación con Mercado Pago (y esta tarea).
+    if (process.env.MP_ACCESS_TOKEN && mpVerifyEnabled()) {
+      const mpDeps = () => defaultMpDeps(undefined, { reconcile: mpReconcileEnabled() });
+      cron.schedule('*/15 * * * *', () => runScheduledMpCycle(mpDeps).catch((err) => console.error('[mp]', err.message)), { timezone: 'America/Argentina/Buenos_Aires' });
+    }
     startPosAutoRetry();
   } else {
     console.log('[server] modo dev: crons apagados, escrituras Odoo simuladas');

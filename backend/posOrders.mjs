@@ -7,8 +7,10 @@
 import { getDb } from './firestore.mjs';
 import {
   getLocale, getLocales, getSettings, getPaymentMethodsById, originLocationId, localeIdsOf, resolveOdooPaymentName,
-  returnDestinationsOf, isInternalJournal,
+  returnDestinationsOf, isInternalJournal, isUsdMethod, TRANSFER_METHOD_ID,
 } from './posConfig.mjs';
+import { ensureDailyRate, settleUsdPayments } from './posFx.mjs';
+import { httpError } from './posHttp.mjs';
 import {
   computeTotals, computeExchangeTotals, collectOf, round2, assertPriceList, isDirectorio, priceListTagError,
 } from './posPricing.mjs';
@@ -27,6 +29,10 @@ import { readReservations, checkAvailability, writeReservations } from './posSto
 import { isValidCuit } from './feriaOdoo.mjs';
 import { findVariosProductId } from './posOdoo.mjs';
 import { giftTotal } from './posGiftCards.mjs';
+import {
+  mpPaymentsOf, mpLinkIdsOf, planMpConfirm, checkOrderMp, loadUsedMpIds, defaultMpClient, MP_LINKS,
+  mpVerifyEnabled, MP_VERIFY_OFF, CONFIRM_MP_BUDGET_MS,
+} from './posMpService.mjs';
 
 export const COLLECTION = 'pos_orders';
 const COUNTERS = 'pos_counters';
@@ -55,6 +61,11 @@ export function orderGroups(lines) {
 
 export const joinOdooNames = (odooOrders) => (odooOrders ?? []).map((o) => o.odooOrderName).filter(Boolean).join(' + ');
 
+// Responsable inscripto o monotributista con CUIT: Factura A. Ahí la
+// provincia es la del domicilio fiscal que da ARCA.
+export const isFacturaA = (c) => String(c?.docNumber ?? '').replace(/\D/g, '').length === 11
+  && ['responsable_inscripto', 'monotributo'].includes(c?.afipResponsibility);
+
 export function validateCustomer(c, { wantsInvoice }) {
   const errors = [];
   if (!c?.name?.trim()) errors.push('Falta el nombre del cliente');
@@ -70,26 +81,40 @@ export function validateCustomer(c, { wantsInvoice }) {
     if (!isValidCuit(digits)) errors.push('El CUIT no es válido');
     else if (!c.afipResponsibility) errors.push('Para facturar a un CUIT falta la condición de IVA (buscalo en ARCA)');
   }
+  if (!c?.stateId) errors.push('Falta la provincia del cliente');
+  else if (wantsInvoice && isFacturaA(c) && c.arcaStateId && Number(c.stateId) !== Number(c.arcaStateId)) {
+    errors.push('Para Factura A la provincia tiene que ser la de ARCA');
+  }
   return errors;
 }
 
 export function validatePayments(payments, methodsById) {
   if (!Array.isArray(payments) || !payments.length) throw new Error('Cargá al menos un medio de pago');
   const seen = new Set();
-  return payments.map(({ methodId, detailId = null, amount = null, operationNumber = null }) => {
+  return payments.map(({ methodId, detailId = null, amount = null, operationNumber = null, usd = null }) => {
     const method = methodsById.get(methodId);
     if (!method || method.active === false) throw new Error(`Medio de pago inválido: ${methodId}`);
     resolveOdooPaymentName(method, detailId); // tira si falta el detalle (cuotas)
     const key = `${methodId}:${detailId ?? ''}`;
-    if (seen.has(key)) throw new Error(`${method.label} está repetido: sumá los montos en uno solo`);
+    // Transferencia: puede repetirse (el cliente transfiere en partes).
+    if (seen.has(key) && methodId !== TRANSFER_METHOD_ID) throw new Error(`${method.label} está repetido: sumá los montos en uno solo`);
     seen.add(key);
     const op = operationNumberFor(method, operationNumber);
     const withOp = (p) => (op ? { ...p, operationNumber: op } : p);
+    // Efectivo USD: la caja carga los dólares; los pesos los calcula el servidor al confirmar.
+    if (isUsdMethod(method)) return withOp({ methodId, detailId, amount: null, usd: usdAmountOf(usd) });
     if (payments.length === 1) return withOp({ methodId, detailId, amount: null });
     const n = typeof amount === 'string' && amount.trim() !== '' ? Number(amount) : amount;
     if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) throw new Error(`Monto inválido para ${method.label}`);
     return withOp({ methodId, detailId, amount: round2(n) });
   });
+}
+
+// Dólares entregados en Efectivo USD: obligatorios y a centavos.
+function usdAmountOf(raw) {
+  const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) throw new Error('Monto en dólares inválido para Efectivo USD');
+  return round2(n);
 }
 
 // N° de operación de Mercado Pago (ticket del posnet o comprobante de la
@@ -142,8 +167,41 @@ export function priceOrder(order, { methodsById, promotions, now }) {
   return { extraDiscount, totals: directorio ? { ...totals, collect: 0 } : totals };
 }
 
+// ---- Ventas en dólares ----
+const USD_NO_GIFT_OR_EXCHANGE = 'Una venta en dólares no admite gift card ni cambio';
+const NO_RATE_CONFIRM = 'No hay cotización del dólar de hoy: no se puede confirmar una venta en dólares';
+
+export const hasUsdPayment = (payments, methodsById) => (payments ?? []).some((p) => isUsdMethod(methodsById.get(p.methodId)));
+
+function assertUsdSale(order) {
+  if (giftTotal(order.giftCards ?? []) > 0 || (order.returnLines ?? []).length) throw new Error(USD_NO_GIFT_OR_EXCHANGE);
+}
+
+// Cotización para confirmar el pedido (antes de la transacción): solo si paga
+// en Efectivo USD. Pedido ya en Odoo: reusa la guardada (sus precios ya quedaron).
+// Pedido en error reintentado (aunque sea otro día) con el cobro USD ya fijado
+// con la cotización guardada: también la reusa. `ensureRate` se inyecta en los tests.
+export async function orderFx(order, { methodsById, ensureRate = ensureDailyRate }) {
+  if (order.odooOrderId && order.totals) return order.fx ?? null;
+  if (isDirectorio(order) || !hasUsdPayment(order.payments, methodsById)) return null;
+  assertUsdSale(order);
+  const settled = order.status === 'error' && order.fx?.rate
+    && (order.payments ?? []).some((p) => isUsdMethod(methodsById.get(p.methodId)) && p.rate === order.fx.rate);
+  if (settled) return order.fx;
+  let fx;
+  try {
+    fx = await ensureRate();
+  } catch (err) {
+    console.error('[fx] sin cotización para confirmar:', err.message);
+    throw httpError(NO_RATE_CONFIRM, 503);
+  }
+  const { rate, compra, venta, source, date } = fx;
+  return { rate, compra, venta, source, date };
+}
+
 // Pedido que ya existe en Odoo: los precios quedaron fijos, no se recalculan.
-export function claimPricing(order, { methodsById, promotions, now }) {
+// `fx`: cotización del día (orderFx), obligatoria si se paga en Efectivo USD.
+export function claimPricing(order, { methodsById, promotions, now, fx = null }) {
   if (order.odooOrderId && order.totals) {
     return { payments: order.payments, extraDiscount: order.extraDiscount ?? null, totals: order.totals };
   }
@@ -153,6 +211,8 @@ export function claimPricing(order, { methodsById, promotions, now }) {
     const { extraDiscount, totals } = priceOrder(order, { methodsById, promotions, now });
     return { payments: [], extraDiscount, totals };
   }
+  const usd = hasUsdPayment(order.payments, methodsById);
+  if (usd) assertUsdSale(order);
   // Cambio/devolución sin nada para cobrar: no lleva medio de pago.
   if (exchange) {
     const draft = priceOrder({ ...order, payments: [] }, { methodsById, promotions, now });
@@ -165,6 +225,10 @@ export function claimPricing(order, { methodsById, promotions, now }) {
   }
   const payments = validatePayments(order.payments, methodsById);
   const { extraDiscount, totals } = priceOrder({ ...order, payments }, { methodsById, promotions, now });
+  if (usd) {
+    if (!fx?.rate) throw httpError(NO_RATE_CONFIRM, 503);
+    return { payments: settleUsdPayments(payments, { rate: fx.rate, due: collectOf(totals) }), extraDiscount, totals };
+  }
   assertPaymentsMatchTotal(payments, collectOf(totals));
   return { payments, extraDiscount, totals };
 }
@@ -197,7 +261,7 @@ export function exchangeInvoiceError(order, wantsInvoice, { locales, settings })
 }
 
 // Sin factura (venta interna o cambio sin factura) se cobra solo en efectivo.
-export const NO_INVOICE_METHODS = ['efectivo'];
+export const NO_INVOICE_METHODS = ['efectivo', 'efectivo_usd'];
 export function noInvoicePaymentError(payments, wantsInvoice) {
   if (wantsInvoice || !(payments ?? []).some((p) => !NO_INVOICE_METHODS.includes(p.methodId))) return null;
   return 'Sin factura se cobra solo en efectivo: cambiá el medio de pago o confirmá con factura';
@@ -577,6 +641,7 @@ const cleanCustomer = (c) => ({
   docNumber: String(c.docNumber).replace(/\D/g, ''), name: c.name.trim(), phone: c.phone.trim(), email: c.email.trim(),
   street: c.street?.trim() || '', city: c.city?.trim() || '', zip: c.zip?.trim() || '',
   afipResponsibility: c.afipResponsibility ?? null, fromArca: Boolean(c.fromArca),
+  stateId: Number(c.stateId) || null, arcaStateId: Number(c.arcaStateId) || null,
   odooPartnerId: c.odooPartnerId ?? null, tagIds: Array.isArray(c.tagIds) ? c.tagIds.map(Number) : [],
 });
 
@@ -612,8 +677,10 @@ export async function submitCart(orderId, user, { customer, shipping, holderChan
   });
 }
 
-export async function getOrder(id) {
-  const snap = await getDb().collection(COLLECTION).doc(id).get();
+export const getOrder = (id) => getOrderFrom(getDb(), id);
+
+async function getOrderFrom(db, id) {
+  const snap = await db.collection(COLLECTION).doc(id).get();
   if (!snap.exists) throw new Error('Pedido no encontrado');
   return withId(snap);
 }
@@ -626,11 +693,12 @@ export async function listQueue(localId) {
 
 // Caja completa el pedido antes de confirmar. `patch` puede traer:
 // customer, shipping, payments, discountChoice, wantsInvoice, notes.
-export async function updateDraft(orderId, user, patch) {
-  const methodsById = await getPaymentMethodsById();
-  const db = getDb();
+// `deps` ({ db, getPaymentMethodsById }) se inyecta en los tests.
+export async function updateDraft(orderId, user, patch, deps = {}) {
+  const methodsById = await (deps.getPaymentMethodsById ?? getPaymentMethodsById)();
+  const db = deps.db ?? getDb();
   const ref = db.collection(COLLECTION).doc(orderId);
-  return db.runTransaction(async (tx) => {
+  const saved = await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists) throw new Error('Pedido no encontrado');
     const order = withId(snap);
@@ -648,7 +716,14 @@ export async function updateDraft(orderId, user, patch) {
       update.customer = cleanCustomer(patch.customer);
     }
     if (patch.shipping !== undefined) update.shipping = patch.shipping;
-    if (patch.payments !== undefined) update.payments = validatePayments(patch.payments, methodsById);
+    if (patch.payments !== undefined) {
+      update.payments = validatePayments(patch.payments, methodsById);
+      // Otros cobros: lo consultado en Mercado Pago ya no vale, ni la
+      // transferencia aceptada como pendiente; los pagos ligados se sueltan abajo.
+      update.mp = null;
+      update.mpOpen = false;
+      update.mpPendingAccepted = false;
+    }
     if (patch.discountChoice !== undefined) update.discountChoice = patch.discountChoice;
     if (patch.wantsInvoice !== undefined) {
       if (patch.wantsInvoice && isDirectorio(order)) throw new Error('Las ventas a Directorio no se facturan');
@@ -663,15 +738,33 @@ export async function updateDraft(orderId, user, patch) {
     tx.update(ref, update);
     return { ...order, ...update };
   });
+  if (patch.payments !== undefined) await releaseDraftMpLinks(db, orderId);
+  return saved;
+}
+
+// Cambió el pago de un borrador que ya había ligado pagos de Mercado Pago (una
+// confirmación que falló): se sueltan para otra venta. Nunca tira.
+async function releaseDraftMpLinks(db, orderId) {
+  try {
+    const snap = await db.collection(MP_LINKS).where('orderId', '==', orderId).get();
+    await Promise.all(snap.docs.map((d) => db.collection(MP_LINKS).doc(d.id).delete()));
+  } catch (err) {
+    console.warn(`[mp] no se pudieron soltar los pagos de Mercado Pago de ${orderId}: ${err.message}`);
+  }
 }
 
 // Reclama el pedido para confirmarlo: valida todo, fija precios y totales, y
 // lo ata a la caja abierta del local. Si ya está confirmado, lo devuelve.
-export async function claimOrderForConfirm(orderId, user) {
+// `mp`: cobros de Mercado Pago ya consultados (checkOrderMp, antes de la
+// transacción); acá solo se validan y se ligan. `deps` se inyecta en los tests.
+export async function claimOrderForConfirm(orderId, user, { mp: mpResults, acceptPendingTransfer = false } = {}, deps = {}) {
+  const d = { getPaymentMethodsById, listActivePromotions, getLocale, getSettings, getLocales, ...deps };
   const [methodsById, promotions, locale, settings, locales] = await Promise.all([
-    getPaymentMethodsById(), listActivePromotions(), getLocale(user.localId), getSettings(), getLocales(),
+    d.getPaymentMethodsById(), d.listActivePromotions(), d.getLocale(user.localId), d.getSettings(), d.getLocales(),
   ]);
-  const db = getDb();
+  const db = d.db ?? getDb();
+  // Venta en dólares: la cotización se pide fuera de la transacción (puede ir a dolarapi y Odoo).
+  const fx = await orderFx(await getOrderFrom(db, orderId), { methodsById });
   const ref = db.collection(COLLECTION).doc(orderId);
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
@@ -697,7 +790,7 @@ export async function claimOrderForConfirm(orderId, user) {
       for (const l of order.returnLines) errors.push(...validateReturnLine(l, ctx));
     }
     if (errors.length) throw new Error(errors.join('; '));
-    const { payments, extraDiscount, totals } = claimPricing(order, { methodsById, promotions, now: Date.now() });
+    const { payments, extraDiscount, totals } = claimPricing(order, { methodsById, promotions, now: Date.now(), fx });
     const cashOnly = order.odooOrderId ? null : noInvoicePaymentError(payments, wantsInvoice);
     if (cashOnly) throw new Error(cashOnly);
     const missingOperation = order.odooOrderId ? null : missingOperationError(payments, methodsById);
@@ -720,17 +813,84 @@ export async function claimOrderForConfirm(orderId, user) {
       creditAllocation = consumed.allocation;
       creditCommit = consumed.commit;
     }
+    // Cobros de Mercado Pago: lecturas de los links antes de cualquier escritura.
+    // Con la verificación apagada (MP_VERIFY=0) no se cruza ni se frena nada.
+    const verifyMp = mpVerifyEnabled();
+    const mpEntries = verifyMp ? mpPaymentsOf({ ...order, payments, totals }, methodsById) : [];
+    let mpPlan = null;
+    if (verifyMp && (mpEntries.length || order.mp)) {
+      const linkSnaps = await Promise.all(mpLinkIdsOf(order, mpResults).map((id) => tx.get(db.collection(MP_LINKS).doc(id))));
+      const owners = new Map(linkSnaps.filter((s) => s.exists).map((s) => [s.id, s.data().orderId]));
+      mpPlan = planMpConfirm(order, mpEntries, mpResults, {
+        owners, acceptPendingTransfer: acceptPendingTransfer || order.mpPendingAccepted === true, enforce: !order.odooOrderId,
+      });
+    }
     if (creditCommit) creditCommit();
+    if (mpPlan) {
+      for (const { paymentId, key } of mpPlan.link) tx.set(db.collection(MP_LINKS).doc(paymentId), { orderId: order.id, key, createdAt: new Date() });
+      for (const paymentId of mpPlan.unlink) tx.delete(db.collection(MP_LINKS).doc(paymentId));
+    }
     const update = {
       confirmingSince: new Date(), cashSessionId, payments, extraDiscount, totals, refund, creditAllocation,
+      fx: hasUsdPayment(payments, methodsById) ? fx : null,
       kind: orderKind(order), wantsInvoice, priceList: order.priceList ?? 'normal', lateReturn: hasLateReturn(order.returnLines),
       // Ya en Odoo (reintento): el modo no cambia; los de antes no tenían venta interna.
       invoiceMode: order.odooOrderId ? (order.invoiceMode ?? (wantsInvoice ? 'fiscal' : 'none')) : invoiceModeOf({ ...order, wantsInvoice }),
+      ...(mpPlan ? { mp: mpPlan.mp, mpOpen: mpPlan.mpOpen, mpPendingAccepted: mpPlan.mpPendingAccepted } : {}),
       updatedAt: new Date(),
     };
     tx.update(ref, update);
     return { order: { ...order, ...update }, alreadyConfirmed: false };
   });
+}
+
+// ---- Mercado Pago en caja ----
+const OPEN_DRAFT = ['pendiente', 'error'];
+
+// Montos con los que se va a confirmar (pago único: lo que se cobra hoy). Si
+// no se puede calcular (falta algo), los guardados: el reclamo dirá qué falta.
+function pricedForMp(order, { methodsById, promotions, now }) {
+  if (!OPEN_DRAFT.includes(order.status)) return order;
+  try {
+    const { payments, totals } = claimPricing(order, { methodsById, promotions, now: now.getTime(), fx: order.fx ?? null });
+    return { ...order, payments, totals };
+  } catch {
+    return order;
+  }
+}
+
+// Consulta en Mercado Pago los cobros de la venta (antes de la transacción de
+// confirmar, y "Buscar en Mercado Pago" en caja). No escribe. Nunca tira por
+// Mercado Pago (tiene `budgetMs`, 8 s, para todo: pasado eso, pendiente).
+// Venta ya confirmada o anulada: devuelve lo guardado.
+export async function checkMpForOrder(orderId, deps = {}) {
+  const { mp = defaultMpClient(), now = new Date(), db = getDb(), budgetMs = CONFIRM_MP_BUDGET_MS } = deps;
+  const order = await getOrderFrom(db, orderId);
+  if (!OPEN_DRAFT.includes(order.status)) return { order, results: order.mp ?? {} };
+  const d = { getPaymentMethodsById, listActivePromotions, getLocale, ...deps };
+  const [methodsById, promotions, locale] = await Promise.all([d.getPaymentMethodsById(), d.listActivePromotions(), d.getLocale(order.localId)]);
+  const results = await checkOrderMp(pricedForMp(order, { methodsById, promotions, now }), {
+    mp, locale, methodsById, now, budgetMs, usedIds: (ids) => loadUsedMpIds(db, { ids, exceptOrderId: order.id }),
+  });
+  return { order, results };
+}
+
+// POST /orders/:id/mp-check: consulta y guarda `mp` en el borrador (sin ligar
+// pagos: eso pasa al confirmar). Devuelve { mp }.
+export async function checkDraftMp(orderId, deps = {}) {
+  if (!mpVerifyEnabled()) throw httpError(MP_VERIFY_OFF, 409);
+  const db = deps.db ?? getDb();
+  const { order, results } = await checkMpForOrder(orderId, { ...deps, db });
+  if (!OPEN_DRAFT.includes(order.status)) return { mp: results };
+  const ref = db.collection(COLLECTION).doc(orderId);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    // Si mientras tanto se confirmó o cambió el pago, no se pisa.
+    const now = snap.exists ? withId(snap) : null;
+    if (!now || !OPEN_DRAFT.includes(now.status) || isConfirming(now) || JSON.stringify(now.payments ?? []) !== JSON.stringify(order.payments ?? [])) return;
+    tx.update(ref, { mp: results, updatedAt: new Date() });
+  });
+  return { mp: results };
 }
 
 async function patchOrder(id, update) {

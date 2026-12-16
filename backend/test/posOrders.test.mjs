@@ -9,7 +9,7 @@ const methodsById = new Map([
   ['efectivo', { id: 'efectivo', label: 'Efectivo', discountPct: 15, details: [] }],
   ['credito', { id: 'credito', label: 'Tarjeta crédito', discountPct: 0, details: [{ id: '6', label: '6 cuotas', odooName: 'MP 6' }] }],
 ]);
-const customer = { docNumber: '30123456', name: 'Ana Pérez', phone: '11 5555 6666', email: 'ana@mail.com', afipResponsibility: null };
+const customer = { docNumber: '30123456', name: 'Ana Pérez', phone: '11 5555 6666', email: 'ana@mail.com', afipResponsibility: null, stateId: 553 };
 
 test('orderKeys: claves para consultar sin índices compuestos', () => {
   const keys = orderKeys({ localId: 'LL', status: 'pendiente', createdAt: new Date('2026-10-13T12:00:00-03:00') });
@@ -25,6 +25,16 @@ test('validateCustomer: obligatorios y email/teléfono válidos', () => {
 test('validateCustomer: Factura A pide CUIT válido y condición de IVA', () => {
   const ri = { ...customer, docNumber: '30-71234567-1', afipResponsibility: null };
   assert.ok(validateCustomer(ri, { wantsInvoice: true }).includes('Para facturar a un CUIT falta la condición de IVA (buscalo en ARCA)'));
+});
+
+test('validateCustomer: provincia obligatoria; con Factura A la de ARCA', () => {
+  assert.ok(validateCustomer({ ...customer, stateId: null }, { wantsInvoice: false }).includes('Falta la provincia del cliente'));
+  const ri = { ...customer, docNumber: '30-71234567-1', afipResponsibility: 'responsable_inscripto', fromArca: true, arcaStateId: 554 };
+  assert.ok(validateCustomer(ri, { wantsInvoice: true }).includes('Para Factura A la provincia tiene que ser la de ARCA'));
+  assert.ok(!validateCustomer({ ...ri, stateId: 554 }, { wantsInvoice: true }).includes('Para Factura A la provincia tiene que ser la de ARCA'));
+  assert.ok(!validateCustomer(ri, { wantsInvoice: false }).includes('Para Factura A la provincia tiene que ser la de ARCA'));
+  // Consumidor final: la provincia es libre aunque ARCA traiga otra.
+  assert.ok(!validateCustomer({ ...ri, afipResponsibility: 'consumidor_final' }, { wantsInvoice: true }).includes('Para Factura A la provincia tiene que ser la de ARCA'));
 });
 
 test('validatePayments: medios válidos, detalle obligatorio en crédito, montos en pago dividido', () => {
@@ -362,4 +372,289 @@ test('saldoAmount: saldo + gift, pago único con saldo cubre todo lo que se cobr
   const { totals } = priceOrder(order, { methodsById: new Map([...methodsById, ['saldo', { id: 'saldo', label: 'Saldo', discountPct: 0, details: [] }]]), promotions: [], now: gnow() });
   assert.equal(saldoAmount(order.payments, totals), totals.collect);
   assert.equal(totals.collect, 49995); // 66,67 % en Odoo
+});
+
+test('noInvoicePaymentError: Efectivo USD también puede ir sin factura', () => {
+  assert.equal(noInvoicePaymentError([{ methodId: 'efectivo_usd' }], false), null);
+});
+
+// ---- Cobro en dólares ----
+import { orderFx } from '../posOrders.mjs';
+
+const usdMethods = new Map([
+  ...methodsById,
+  ['efectivo_usd', { id: 'efectivo_usd', label: 'Efectivo USD', currency: 'USD', discountPct: 15, details: [] }],
+]);
+const fxToday = { date: '2026-12-09', rate: 1665, compra: 1655, venta: 1675, source: 'blue', fetchedAt: new Date() };
+const usdOrder = (extra = {}) => ({
+  lines: [{ qty: 1, basePrice: 50000, status: 'activo' }], discountChoice: null, shipping: null, customer: { tagIds: [] },
+  payments: [{ methodId: 'efectivo_usd', usd: 40 }], ...extra,
+});
+const noDiscount = new Map([...usdMethods].map(([id, m]) => [id, { ...m, discountPct: 0 }]));
+
+test('validatePayments: Efectivo USD pide los dólares (aunque sea el único pago) y el monto en pesos lo pone el servidor', () => {
+  assert.deepEqual(validatePayments([{ methodId: 'efectivo_usd', usd: '40.005' }], usdMethods), [{ methodId: 'efectivo_usd', detailId: null, amount: null, usd: 40.01 }]);
+  assert.throws(() => validatePayments([{ methodId: 'efectivo_usd' }], usdMethods), /Monto en dólares inválido/);
+  assert.throws(() => validatePayments([{ methodId: 'efectivo_usd', usd: 0 }], usdMethods), /Monto en dólares inválido/);
+  const split = validatePayments([{ methodId: 'efectivo_usd', usd: 18.02 }, { methodId: 'credito', detailId: '6', amount: 20000 }], usdMethods);
+  assert.deepEqual(split[0], { methodId: 'efectivo_usd', detailId: null, amount: null, usd: 18.02 });
+  assert.equal(split[1].amount, 20000);
+  // Los pagos en pesos no llevan `usd`.
+  assert.deepEqual(validatePayments([{ methodId: 'efectivo', usd: 5 }], usdMethods), [{ methodId: 'efectivo', detailId: null, amount: null }]);
+});
+
+test('claimPricing: Efectivo USD único fija el monto en pesos y el vuelto', () => {
+  const { payments, totals } = claimPricing(usdOrder(), { methodsById: noDiscount, promotions: [], now: Date.now(), fx: fxToday });
+  assert.equal(totals.total, 50000);
+  assert.deepEqual(payments, [{ methodId: 'efectivo_usd', detailId: null, amount: 50000, usd: 40, change: 16600, rate: 1665 }]);
+});
+
+test('claimPricing: Efectivo USD + crédito, el USD cubre el resto', () => {
+  const order = usdOrder({ payments: [{ methodId: 'efectivo_usd', usd: 18.02 }, { methodId: 'credito', detailId: '6', amount: 20000 }] });
+  const { payments } = claimPricing(order, { methodsById: noDiscount, promotions: [], now: Date.now(), fx: fxToday });
+  assert.equal(payments[0].amount, 30000);
+  assert.equal(payments[0].change, 0);
+  const short = usdOrder({ payments: [{ methodId: 'efectivo_usd', usd: 10 }, { methodId: 'credito', detailId: '6', amount: 20000 }] });
+  assert.throws(() => claimPricing(short, { methodsById: noDiscount, promotions: [], now: Date.now(), fx: fxToday }), /Los pagos suman/);
+});
+
+test('claimPricing: Efectivo USD sin cotización no confirma', () => {
+  assert.throws(() => claimPricing(usdOrder(), { methodsById: noDiscount, promotions: [], now: Date.now() }), /No hay cotización del dólar de hoy/);
+});
+
+test('claimPricing: una venta en dólares no admite gift card ni cambio', () => {
+  const gift = usdOrder({ giftCards: [{ code: 'GF0123456789', amount: 10000 }] });
+  assert.throws(() => claimPricing(gift, { methodsById: noDiscount, promotions: [], now: Date.now(), fx: fxToday }), /no admite gift card ni cambio/);
+  const cambio = usdOrder({ returnLines: [{ rlId: 'R1', qty: 1, unitPrice: 10000 }] });
+  assert.throws(() => claimPricing(cambio, { methodsById: noDiscount, promotions: [], now: Date.now(), fx: fxToday }), /no admite gift card ni cambio/);
+});
+
+test('orderFx: con Efectivo USD trae la cotización del día; si no hay, no se confirma', async () => {
+  const fx = await orderFx(usdOrder(), { methodsById: usdMethods, ensureRate: async () => fxToday });
+  assert.deepEqual(fx, { rate: 1665, compra: 1655, venta: 1675, source: 'blue', date: '2026-12-09' });
+  await assert.rejects(
+    orderFx(usdOrder(), { methodsById: usdMethods, ensureRate: async () => { throw new Error('dolarapi caído'); } }),
+    /No hay cotización del dólar de hoy: no se puede confirmar una venta en dólares/,
+  );
+  await assert.rejects(
+    orderFx(usdOrder({ giftCards: [{ code: 'GF0123456789', amount: 10000 }] }), { methodsById: usdMethods, ensureRate: async () => fxToday }),
+    /no admite gift card ni cambio/,
+  );
+});
+
+test('orderFx: un pedido solo en pesos no pide cotización', async () => {
+  let calls = 0;
+  const ensureRate = async () => { calls += 1; return fxToday; };
+  assert.equal(await orderFx(usdOrder({ payments: [{ methodId: 'efectivo' }] }), { methodsById: usdMethods, ensureRate }), null);
+  assert.equal(calls, 0);
+});
+
+test('orderFx: pedido ya en Odoo (reintento) reusa la cotización guardada', async () => {
+  let calls = 0;
+  const ensureRate = async () => { calls += 1; return fxToday; };
+  const stored = { rate: 1600, compra: 1590, venta: 1610, source: 'blue', date: '2026-12-08' };
+  const order = usdOrder({ odooOrderId: 7, totals: { total: 50000 }, fx: stored });
+  assert.deepEqual(await orderFx(order, { methodsById: usdMethods, ensureRate }), stored);
+  assert.equal(calls, 0);
+});
+
+test('orderFx: pedido en error (sin Odoo) reintentado otro día con el cobro USD ya fijado → reusa la cotización guardada', async () => {
+  let calls = 0;
+  const ensureRate = async () => { calls += 1; return { ...fxToday, rate: 1700 }; };
+  const stored = { rate: 1665, compra: 1655, venta: 1675, source: 'blue', date: '2026-12-08' };
+  const settled = [{ methodId: 'efectivo_usd', detailId: null, amount: 50000, usd: 40, change: 16600, rate: 1665 }];
+  assert.deepEqual(await orderFx(usdOrder({ status: 'error', fx: stored, payments: settled }), { methodsById: usdMethods, ensureRate }), stored);
+  assert.equal(calls, 0);
+  // Si el cajero cambió los pagos (sin cotización fijada), pide la de hoy.
+  const fx = await orderFx(usdOrder({ status: 'error', fx: stored }), { methodsById: usdMethods, ensureRate });
+  assert.equal(fx.rate, 1700);
+  assert.equal(calls, 1);
+});
+
+test('priceOrder: Efectivo USD con 25 % da el mismo total que efectivo', () => {
+  const pct = new Map([...usdMethods].map(([id, m]) => [id, { ...m, discountPct: id.startsWith('efectivo') ? 25 : m.discountPct }]));
+  const usd = priceOrder(usdOrder({ lines: [{ qty: 1, basePrice: 100000, status: 'activo' }] }), { methodsById: pct, promotions: [], now: Date.now() });
+  const ars = priceOrder(usdOrder({ lines: [{ qty: 1, basePrice: 100000, status: 'activo' }], payments: [{ methodId: 'efectivo' }] }), { methodsById: pct, promotions: [], now: Date.now() });
+  assert.equal(usd.totals.total, 75000);
+  assert.equal(usd.totals.total, ars.totals.total);
+});
+
+test('validatePayments: dos transferencias con montos → válidas; dos débitos → sigue el error "está repetido"', () => {
+  assert.deepEqual(validatePayments([
+    { methodId: 'transferencia', amount: 600, operationNumber: '11' }, { methodId: 'transferencia', amount: 400 },
+  ], opMethods), [
+    { methodId: 'transferencia', detailId: null, amount: 600, operationNumber: '11' }, { methodId: 'transferencia', detailId: null, amount: 400 },
+  ]);
+  assert.throws(() => validatePayments([{ methodId: 'debito', amount: 1 }, { methodId: 'debito', amount: 1 }], opMethods), /Tarjeta débito está repetido/);
+});
+
+test('validatePayments: transferencia sin n° de operación → válida (operation optional)', async () => {
+  const { DEFAULT_PAYMENT_METHODS, withMethodDefaults } = await import('../posConfig.mjs');
+  const byId = new Map(DEFAULT_PAYMENT_METHODS.map((m) => [m.id, m]));
+  assert.equal(byId.get('transferencia').operation, 'optional');
+  const payments = validatePayments([{ methodId: 'transferencia' }], byId);
+  assert.deepEqual(payments, [{ methodId: 'transferencia', detailId: null, amount: null }]);
+  assert.equal(missingOperationError(payments, byId), null);
+  // El documento guardado no tiene `operation`: toma el valor inicial; uno explícito (null = no pide) se respeta.
+  assert.equal(withMethodDefaults({ id: 'transferencia', label: 'Transferencia' }).operation, 'optional');
+  assert.equal(withMethodDefaults({ id: 'transferencia', operation: null }).operation, null);
+  assert.equal(withMethodDefaults({ id: 'efectivo' }).operation, undefined);
+});
+
+// ---- Cobros de Mercado Pago al confirmar (transferencia pendiente) ----
+import { claimOrderForConfirm } from '../posOrders.mjs';
+import { createFakeFirestore } from './helpers/fakeFirestore.mjs';
+import { DEFAULT_PAYMENT_METHODS, withMethodDefaults, withSettingsDefaults } from '../posConfig.mjs';
+
+const mpMethods = new Map(DEFAULT_PAYMENT_METHODS.map((m) => [m.id, withMethodDefaults(m)]));
+const mpNow = new Date('2026-12-15T15:00:00-03:00');
+// 10.000 con 20 % de transferencia: se cobran 8.000.
+const transferPending = { 'transferencia:#1': { status: 'pendiente', amount: 8000, checkedAt: mpNow.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
+
+async function claimSetup(delivery = 'retira_local') {
+  const db = createFakeFirestore();
+  await db.collection('pos_counters').doc('cash_BL').set({ openSessionId: 'S1' });
+  await db.collection('pos_orders').doc('o1').set({
+    localId: 'BL', status: 'pendiente', number: 'BL-0001', createdAt: new Date('2026-12-15T14:30:00-03:00'), wantsInvoice: true,
+    customer: { ...customer, docNumber: '30123456' }, discountChoice: null, shipping: null,
+    lines: [{ lineId: 'L1', productId: 1, sku: 'A1', name: 'Mesa', qty: 1, basePrice: 10000, origin: 'stock', delivery, status: 'activo' }],
+    payments: [{ methodId: 'transferencia', detailId: null, amount: null }],
+  });
+  const locales = DEFAULT_LOCALES;
+  const deps = {
+    db, getPaymentMethodsById: async () => mpMethods, listActivePromotions: async () => [],
+    getLocale: async (id) => locales.find((l) => l.id === id), getSettings: async () => withSettingsDefaults({}), getLocales: async () => locales,
+  };
+  const stored = async () => (await db.collection('pos_orders').doc('o1').get()).data();
+  return { db, deps, stored };
+}
+const user = { id: 'u1', name: 'Caja BL', role: 'caja', localId: 'BL' };
+// Variables de entorno solo durante el test (null: sin definir).
+function envFor(t, vars) {
+  for (const [k, v] of Object.entries(vars)) {
+    const prev = process.env[k];
+    if (v === null) delete process.env[k]; else process.env[k] = v;
+    t.after(() => { if (prev === undefined) delete process.env[k]; else process.env[k] = prev; });
+  }
+}
+
+test('claimOrderForConfirm: transferencia no verificada sin acceptPendingTransfer → error "La transferencia todavía no está acreditada en Mercado Pago"', async () => {
+  const { deps, stored } = await claimSetup();
+  await assert.rejects(claimOrderForConfirm('o1', user, { mp: transferPending }, deps), { message: 'La transferencia todavía no está acreditada en Mercado Pago' });
+  assert.equal((await stored()).confirmingSince, undefined, 'no reclamó el pedido');
+  // Sin resultado de Mercado Pago (no se pudo consultar) es lo mismo.
+  await assert.rejects(claimOrderForConfirm('o1', user, {}, deps), { message: 'La transferencia todavía no está acreditada en Mercado Pago' });
+});
+
+test('claimOrderForConfirm: transferencia pendiente con una línea "Se lo lleva ahora" → error "Con la transferencia sin acreditar no se puede entregar en el acto: elegí retiro otro día o envío"', async () => {
+  const { deps } = await claimSetup('ahora');
+  await assert.rejects(claimOrderForConfirm('o1', user, { mp: transferPending, acceptPendingTransfer: true }, deps), {
+    message: 'Con la transferencia sin acreditar no se puede entregar en el acto: elegí retiro otro día o envío',
+  });
+});
+
+test('claimOrderForConfirm: con acceptPendingTransfer y sin entrega en el acto → confirma con order.mpOpen = true', async () => {
+  const { deps, stored } = await claimSetup();
+  const { order } = await claimOrderForConfirm('o1', user, { mp: transferPending, acceptPendingTransfer: true }, deps);
+  assert.equal(order.mpOpen, true);
+  assert.equal(order.mp['transferencia:#1'].status, 'pendiente');
+  const saved = await stored();
+  assert.equal(saved.mpOpen, true);
+  assert.equal(saved.mpPendingAccepted, true);
+  assert.equal(saved.mp['transferencia:#1'].deadline, '2026-12-18T18:00:00.000Z');
+  assert.ok(saved.confirmingSince);
+});
+
+test('claimOrderForConfirm: transferencia verificada liga el pago; si ya es de otra orden queda pendiente', async (t) => {
+  envFor(t, { MP_RECONCILE: '1' });
+  const verified = { 'transferencia:#1': { status: 'verificado', paymentId: '900', amount: 8000, checkedAt: mpNow.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
+  const a = await claimSetup('ahora');
+  const { order } = await claimOrderForConfirm('o1', user, { mp: verified }, a.deps);
+  assert.equal(order.mp['transferencia:#1'].status, 'verificado');
+  assert.equal(order.mpOpen, true, 'falta conciliar');
+  assert.deepEqual((await a.db.collection('pos_mp_links').doc('900').get()).data(), { orderId: 'o1', key: 'transferencia:#1', createdAt: (await a.db.collection('pos_mp_links').doc('900').get()).data().createdAt });
+
+  const b = await claimSetup('ahora');
+  await b.db.collection('pos_mp_links').doc('900').set({ orderId: 'o2', key: 'transferencia:#1' });
+  await assert.rejects(claimOrderForConfirm('o1', user, { mp: verified, acceptPendingTransfer: true }, b.deps), /no se puede entregar en el acto/);
+  assert.equal((await b.db.collection('pos_mp_links').doc('900').get()).data().orderId, 'o2');
+});
+
+test('claimOrderForConfirm: venta sin cobros de Mercado Pago no lleva mp', async () => {
+  const { db, deps } = await claimSetup('ahora');
+  await db.collection('pos_orders').doc('o1').update({ payments: [{ methodId: 'efectivo', detailId: null, amount: null }] });
+  const { order } = await claimOrderForConfirm('o1', user, {}, deps);
+  assert.equal(order.mp, undefined);
+  assert.equal(order.mpOpen, undefined);
+});
+
+// ---- Interruptor MP_VERIFY y pagos ligados al cambiar el cobro ----
+import { checkDraftMp, updateDraft } from '../posOrders.mjs';
+
+test('claimOrderForConfirm: sin conciliación prendida una transferencia verificada no deja la venta en el cruce', async (t) => {
+  envFor(t, { MP_RECONCILE: null });
+  const verified = { 'transferencia:#1': { status: 'verificado', paymentId: '900', amount: 8000, checkedAt: mpNow.toISOString(), deadline: '2026-12-18T18:00:00.000Z' } };
+  const { deps, stored } = await claimSetup('ahora');
+  const { order } = await claimOrderForConfirm('o1', user, { mp: verified }, deps);
+  assert.equal(order.mp['transferencia:#1'].status, 'verificado');
+  assert.equal(order.mpOpen, false);
+  assert.equal((await stored()).mpOpen, false);
+});
+
+test('claimOrderForConfirm: con MP_VERIFY=0 no frena la transferencia ni escribe order.mp / mpOpen / links', async (t) => {
+  envFor(t, { MP_VERIFY: '0' });
+  const { db, deps, stored } = await claimSetup('ahora');
+  const { order } = await claimOrderForConfirm('o1', user, { mp: transferPending }, deps);
+  assert.ok(order.confirmingSince, 'confirma con "Se lo lleva ahora" y la transferencia sin verificar');
+  const saved = await stored();
+  assert.equal(saved.mp, undefined);
+  assert.equal(saved.mpOpen, undefined);
+  assert.equal(saved.mpPendingAccepted, undefined);
+  assert.deepEqual((await db.collection('pos_mp_links').get()).docs, []);
+});
+
+test('checkDraftMp: con MP_VERIFY=0 → error "La verificación con Mercado Pago está apagada" sin consultar', async (t) => {
+  envFor(t, { MP_VERIFY: '0' });
+  const mp = { searchPayments: async () => { throw new Error('no debería consultar'); }, getPayment: async () => null };
+  await assert.rejects(checkDraftMp('o1', { db: createFakeFirestore(), mp }), { message: 'La verificación con Mercado Pago está apagada' });
+});
+
+test('updateDraft: al cambiar el pago suelta los pagos de Mercado Pago ligados a la venta y limpia mp, mpOpen y mpPendingAccepted', async () => {
+  const { db, stored } = await claimSetup();
+  await db.collection('pos_orders').doc('o1').update({
+    status: 'error', mp: { 'transferencia:#1': { status: 'verificado', paymentId: '900' } }, mpOpen: true, mpPendingAccepted: true,
+  });
+  await db.collection('pos_mp_links').doc('900').set({ orderId: 'o1', key: 'transferencia:#1' });
+  await db.collection('pos_mp_links').doc('901').set({ orderId: 'o2', key: 'debito:' });
+  const deps = { db, getPaymentMethodsById: async () => mpMethods };
+  // Sin tocar el pago (solo notas) no suelta nada.
+  await updateDraft('o1', user, { notes: 'x' }, deps);
+  assert.equal((await db.collection('pos_mp_links').doc('900').get()).exists, true);
+  const res = await updateDraft('o1', user, { payments: [{ methodId: 'efectivo', detailId: null, amount: null }] }, deps);
+  assert.equal(res.mp, null);
+  const saved = await stored();
+  assert.equal(saved.mp, null);
+  assert.equal(saved.mpOpen, false);
+  assert.equal(saved.mpPendingAccepted, false);
+  assert.equal((await db.collection('pos_mp_links').doc('900').get()).exists, false, 'el pago queda libre para otra venta');
+  assert.equal((await db.collection('pos_mp_links').doc('901').get()).data().orderId, 'o2', 'los de otras ventas no se tocan');
+});
+
+test('updateDraft: si no se pueden soltar los pagos ligados, guarda igual y no tira', async () => {
+  const { db, stored } = await claimSetup();
+  const broken = {
+    ...db,
+    collection: (name) => (name === 'pos_mp_links'
+      ? { where: () => ({ get: async () => { throw new Error('Firestore caído'); } }), doc: () => ({}) }
+      : db.collection(name)),
+    runTransaction: db.runTransaction,
+  };
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    await updateDraft('o1', user, { payments: [{ methodId: 'efectivo', detailId: null, amount: null }] }, { db: broken, getPaymentMethodsById: async () => mpMethods });
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal((await stored()).payments[0].methodId, 'efectivo');
 });

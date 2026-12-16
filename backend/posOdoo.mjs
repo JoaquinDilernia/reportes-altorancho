@@ -40,9 +40,37 @@ export async function findResponsibilityIds() {
 }
 
 async function allIds() {
-  const [types, responsibility] = await Promise.all([findIdentificationTypeIds(), findResponsibilityIds()]);
-  return { ...types, responsibility };
+  const [types, responsibility, arStates] = await Promise.all([findIdentificationTypeIds(), findResponsibilityIds(), listArStates()]);
+  return { ...types, responsibility, arStates };
 }
+
+// Provincias de Argentina en Odoo (desplegable del cliente). Una vez por proceso.
+let arStatesCache = null;
+export async function listArStates() {
+  if (arStatesCache) return arStatesCache;
+  const rows = await callKwReadWithRetry('res.country.state', 'search_read', [
+    [['country_id.code', '=', 'AR']],
+  ], { fields: ['id', 'name', 'code', 'country_id'], order: 'name' });
+  arStatesCache = rows.map((r) => ({ id: r.id, name: r.name, code: r.code, countryId: r.country_id?.[0] ?? null }));
+  return arStatesCache;
+}
+
+const stateKey = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase()
+  .replace(/[^A-Z ]/g, ' ').split(/\s+/).filter((w) => w && !['DE', 'DEL', 'LA', 'E'].includes(w)).join(' ');
+
+// descripcionProvincia de ARCA ("CIUDAD AUTONOMA BUENOS AIRES", "ENTRE RIOS")
+// → id de la provincia en Odoo. null si no la reconoce. Puro.
+export function matchArStateId(province, states) {
+  const key = stateKey(province);
+  if (!key) return null;
+  if (/^(CIUDAD|CAPITAL)\b/.test(key)) return states.find((s) => s.code === 'C')?.id ?? null;
+  const exact = states.find((s) => s.code !== 'C' && stateKey(s.name) === key);
+  if (exact) return exact.id;
+  const prefix = states.find((s) => s.code !== 'C' && (key.startsWith(`${stateKey(s.name)} `) || stateKey(s.name).startsWith(`${key} `)));
+  return prefix?.id ?? null;
+}
+
+const countryOfState = (stateId, ids) => (ids.arStates ?? []).find((s) => s.id === Number(stateId))?.countryId ?? null;
 
 function responsibilityCode(customer) {
   if (customer.afipResponsibility) return customer.afipResponsibility;
@@ -56,6 +84,11 @@ export function buildPartnerVals(customer, ids) {
   const code = responsibilityCode(customer);
   if (code && ids.responsibility[code]) vals.l10n_ar_afip_responsibility_type_id = ids.responsibility[code];
   for (const field of ['street', 'city', 'zip']) if (customer[field]) vals[field] = customer[field];
+  if (customer.stateId) {
+    vals.state_id = Number(customer.stateId);
+    const country = countryOfState(customer.stateId, ids);
+    if (country) vals.country_id = country;
+  }
   return vals;
 }
 
@@ -75,10 +108,16 @@ export function partnerUpdate(existing, customer, ids) {
   if (wanted && (customer.fromArca || !current) && wanted !== current) update.l10n_ar_afip_responsibility_type_id = wanted;
   if (customer.email && customer.email.toLowerCase() !== (existing.email || '').toLowerCase()) update.email = customer.email;
   if (!existing.phone && customer.phone) update.phone = customer.phone;
+  // La provincia la eligió la caja (o vino de ARCA): se guarda si cambió.
+  if (customer.stateId && Number(customer.stateId) !== (existing.state_id?.[0] ?? null)) {
+    update.state_id = Number(customer.stateId);
+    const country = countryOfState(customer.stateId, ids);
+    if (country && !existing.country_id) update.country_id = country;
+  }
   return Object.keys(update).length ? update : null;
 }
 
-const PARTNER_FIELDS = ['id', 'name', 'email', 'phone', 'street', 'city', 'zip', 'category_id', 'l10n_ar_afip_responsibility_type_id'];
+const PARTNER_FIELDS = ['id', 'name', 'email', 'phone', 'street', 'city', 'zip', 'category_id', 'l10n_ar_afip_responsibility_type_id', 'state_id', 'country_id'];
 const CODE_BY_NAME = Object.fromEntries(Object.entries(AFIP_RESPONSIBILITY_NAMES).map(([code, name]) => [name, code]));
 
 export async function findPartnerForLookup(docNumber) {
@@ -89,6 +128,7 @@ export async function findPartnerForLookup(docNumber) {
   return {
     id: p.id, name: p.name, email: p.email || '', phone: p.phone || '', street: p.street || '', city: p.city || '', zip: p.zip || '',
     afipResponsibility: CODE_BY_NAME[p.l10n_ar_afip_responsibility_type_id?.[1]] ?? null, tagIds: p.category_id ?? [],
+    stateId: p.state_id?.[0] ?? null,
   };
 }
 
@@ -162,6 +202,29 @@ export function orderNoteFor(groupLines, { sellerName } = {}, locale, locales) {
 export async function writePickingNotes(odooOrderId, note, odoo = defaultOdoo) {
   const pickings = await odoo.read('stock.picking', 'search_read', [[['sale_id', '=', odooOrderId], ['state', '!=', 'cancel']]], { fields: ['id'] });
   if (pickings.length) await odoo.write('stock.picking', 'write', [pickings.map((p) => p.id), { note }]);
+}
+
+// Aviso a logística mientras una transferencia de la venta no está acreditada.
+export const PICKING_WARNING = 'TRANSFERENCIA PENDIENTE – NO ENTREGAR';
+// La línea del aviso en la nota (HTML en Odoo 16, el párrafo puede traer atributos
+// como style), con la raya tal cual o escapada.
+const WARNING_LINE = /<p(?:\s[^>]*)?>\s*TRANSFERENCIA PENDIENTE (?:–|&ndash;|&#8211;) NO ENTREGAR\s*<\/p>/g;
+const noteText = (note) => (typeof note === 'string' ? note : '');
+
+// Agrega (on) o saca el aviso al principio de la nota de los remitos abiertos
+// (no hechos ni cancelados) de esos pedidos, sin tocar el resto. Idempotente:
+// solo escribe los remitos que cambian.
+export async function setPickingWarning(odooOrderNames, on, odoo = defaultOdoo) {
+  const names = [...new Set((odooOrderNames ?? []).filter(Boolean))];
+  if (!names.length) return;
+  const pickings = await odoo.read('stock.picking', 'search_read', [[['origin', 'in', names], ['state', 'not in', ['done', 'cancel']]]], { fields: ['id', 'note'] });
+  for (const p of pickings) {
+    const note = noteText(p.note);
+    const has = note.search(WARNING_LINE) !== -1;
+    if (has === on) continue;
+    const next = on ? `<p>${PICKING_WARNING}</p>${note}` : note.replace(WARNING_LINE, '');
+    await odoo.write('stock.picking', 'write', [[p.id], { note: next }]);
+  }
 }
 
 // Venta interna (sin factura fiscal, diario VINTE): precio con IVA incluido y
@@ -349,14 +412,71 @@ export async function findDirectPaymentMethodLineId(journalId, paymentType = 'in
 // factura queda pagada o parcialmente pagada. `paymentMethodLineId`: con el
 // cobro directo de una caja, el pago va a la cuenta de la caja y queda
 // conciliado (no pasa por Recibos pendientes).
-export async function registerInvoicePayment(invoiceId, { journalId, amount, date, memo, paymentMethodLineId = null }) {
-  await ensureAuth();
+// Devuelve el id del `account.payment` creado (o null si no se pudo leer).
+// `currencyId`: cobro en otra moneda (USD: `amount` en dólares). `writeoff =
+// { accountId, label }`: la diferencia que quede se cancela contra esa cuenta
+// (centavos de cambio); sin él, la diferencia queda abierta.
+export async function registerInvoicePayment(invoiceId, {
+  journalId, amount, date, memo, paymentMethodLineId = null, currencyId = null, writeoff = null,
+}, odoo = defaultOdoo) {
   const context = { active_model: 'account.move', active_ids: [invoiceId], active_id: invoiceId };
-  const [wizardId] = await callKw('account.payment.register', 'create', [[{
+  const [wizardId] = await odoo.write('account.payment.register', 'create', [[{
     journal_id: journalId, amount, payment_date: date, communication: memo,
     ...(paymentMethodLineId ? { payment_method_line_id: paymentMethodLineId } : {}),
+    ...(currencyId ? { currency_id: currencyId } : {}),
+    ...(writeoff
+      ? { payment_difference_handling: 'reconcile', writeoff_account_id: writeoff.accountId, writeoff_label: writeoff.label }
+      : { payment_difference_handling: 'open' }),
   }]], { context });
-  await callKw('account.payment.register', 'action_create_payments', [[wizardId]], { context });
+  await odoo.write('account.payment.register', 'action_create_payments', [[wizardId]], { context });
+  // El asistente no devuelve el pago: se busca por el memo (su `ref`), único en
+  // la venta. Si la búsqueda falla el cobro ya está hecho: null, nunca tira
+  // (tirar acá haría que un reintento lo repita).
+  try {
+    const [payment] = await odoo.read('account.payment', 'search_read', [[
+      ['ref', '=', memo], ['journal_id', '=', journalId], ['state', '!=', 'cancel'],
+    ]], { fields: ['id'], order: 'id desc', limit: 1 });
+    return payment?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// Vuelto en pesos de un cobro en dólares: el cobro USD pagó la factura y dejó
+// un sobrante a favor del cliente; este pago saliente en pesos (desde la caja
+// de pesos) lo cancela conciliando las dos líneas de deudores. `partnerId`
+// null → el del cobro USD. Reintentable: busca el pago por su memo antes de
+// crear otro. Devuelve el id del pago.
+export async function registerChangePayment({ partnerId = null, journalId, amount, date, memo, paymentMethodLineId = null, invoiceId }, odoo = defaultOdoo) {
+  let usdLine;
+  const findUsdLine = async () => {
+    if (usdLine) return usdLine;
+    [usdLine] = await odoo.read('account.move.line', 'search_read', [[
+      ['matched_debit_ids.debit_move_id.move_id', '=', invoiceId], ['account_id.account_type', '=', 'asset_receivable'],
+      ['reconciled', '=', false], ['parent_state', '=', 'posted'], ['currency_id', '=', USD_CURRENCY_ID],
+    ]], { fields: ['id', 'partner_id'], limit: 1 });
+    if (!usdLine) throw new Error('no se encontró el cobro en dólares abierto de la factura');
+    return usdLine;
+  };
+  const [existing] = await odoo.read('account.payment', 'search_read', [[
+    ['ref', '=', memo], ['journal_id', '=', journalId], ['payment_type', '=', 'outbound'], ['partner_type', '=', 'customer'], ['state', '!=', 'cancel'],
+  ]], { fields: ['id', 'state'], limit: 1 });
+  let paymentId = existing?.id;
+  if (!paymentId) {
+    const partner = partnerId ?? (await findUsdLine()).partner_id?.[0];
+    const created = await odoo.write('account.payment', 'create', [{
+      payment_type: 'outbound', partner_type: 'customer', partner_id: partner, amount, journal_id: journalId, date, ref: memo,
+      ...(paymentMethodLineId ? { payment_method_line_id: paymentMethodLineId } : {}),
+    }]);
+    paymentId = Array.isArray(created) ? created[0] : created;
+  }
+  if (existing?.state !== 'posted') await odoo.write('account.payment', 'action_post', [[paymentId]]);
+  const [changeLine] = await odoo.read('account.move.line', 'search_read', [[
+    ['payment_id', '=', paymentId], ['account_id.account_type', '=', 'asset_receivable'], ['reconciled', '=', false],
+  ]], { fields: ['id'], limit: 1 });
+  if (!changeLine) return paymentId; // ya conciliado (un intento anterior)
+  await odoo.write('account.move.line', 'reconcile', [[(await findUsdLine()).id, changeLine.id]]);
+  return paymentId;
 }
 
 // Una sola factura para todos los pedidos de la venta (spike S1b): el
@@ -441,4 +561,35 @@ export async function findGiftCardProducts() {
   return callKwReadWithRetry('product.product', 'search_read', [[['default_code', '=like', 'GFT%'], ['active', '=', true]]], {
     fields: ['id', 'default_code', 'lst_price'],
   });
+}
+
+// ---- Cotización del dólar en Odoo ----
+export const USD_CURRENCY_ID = 2;
+const FX_COMPANY_ID = 1;
+
+const usdRateDomain = (date) => [['currency_id', '=', USD_CURRENCY_ID], ['name', '=', date], ['company_id', '=', FX_COMPANY_ID]];
+
+async function readUsdRateRow(date, read) {
+  const rows = await read('res.currency.rate', 'search_read', [usdRateDomain(date)], { fields: ['inverse_company_rate'], limit: 1 });
+  return rows?.[0] ?? null;
+}
+
+// Pesos por dólar que Odoo tiene para `date`, o null si no hay cotización.
+export async function readOdooUsdRate(date, read = callKwReadWithRetry) {
+  const row = await readUsdRateRow(date, read);
+  return row ? row.inverse_company_rate : null;
+}
+
+// Escribe la cotización USD del día sin pisar una existente: si ya hay una igual
+// devuelve su id; si hay otra distinta tira error. Devuelve el id del registro.
+export async function writeOdooUsdRate(date, rate, { read = callKwReadWithRetry, write = callKw, auth = ensureAuth } = {}) {
+  const row = await readUsdRateRow(date, read);
+  if (row) {
+    if (Math.abs(row.inverse_company_rate - rate) < 0.005) return row.id;
+    throw new Error(`Odoo ya tiene otra cotización USD para ${date}: ${row.inverse_company_rate}`);
+  }
+  await auth();
+  return write('res.currency.rate', 'create', [{
+    currency_id: USD_CURRENCY_ID, name: date, company_id: FX_COMPANY_ID, inverse_company_rate: rate,
+  }]);
 }

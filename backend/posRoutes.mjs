@@ -18,15 +18,18 @@ import { readReservationsFor, appReservedFor } from './posStock.mjs';
 import * as orders from './posOrders.mjs';
 import { addGiftCard, removeGiftCard, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
 import { claimAndConfirmPos, annulPosOrder, invoicePosOrder, invoicingEnabledFor, payInvoiceAfterRetry, isInternal } from './posConfirm.mjs';
-import { findPartnerForLookup, listOdooOptions } from './posOdoo.mjs';
+import { findPartnerForLookup, listOdooOptions, listArStates, matchArStateId } from './posOdoo.mjs';
 import { lookupArca } from './posArca.mjs';
 import * as cash from './posCash.mjs';
 import * as cashClose from './posCashClose.mjs';
 import { computePosStats, monthsBetween } from './posStats.mjs';
 import { fetchProductImage } from './odoo.mjs';
 import { getDb } from './firestore.mjs';
+import { ensureDailyRate } from './posFx.mjs';
 import { statusOf, handle, httpError, validId } from './posHttp.mjs';
 import { createWebReturnsRouter } from './posWebReturnsRoutes.mjs';
+import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus, listPendingTransfers } from './posMpAdmin.mjs';
+import { mpVerifyEnabled } from './posMpService.mjs';
 
 const router = Router();
 const auth = [requirePosAuth];
@@ -113,6 +116,9 @@ export function publicLocale(locale, settings) {
   };
 }
 
+// Cotización del dólar del día (la crea si todavía no está); 503 si dolarapi no responde.
+router.get('/fx/today', ...cajas, handle(async () => ensureDailyRate()));
+
 router.get('/config', ...auth, handle(async () => {
   const [locales, paymentMethods, promotions, settings] = await Promise.all([
     getLocales(), getPaymentMethods(), listActivePromotions(), getSettings(),
@@ -129,6 +135,8 @@ router.get('/config', ...auth, handle(async () => {
       returnWindowDays: settings.returnWindowDays,
       // Diarios de venta interna: una compra facturada en estos fue "sin factura".
       internalJournalIds: [...new Set([settings.internalInvoiceJournalId, ...locales.map((l) => l.internalInvoiceJournalId)].filter(Boolean))],
+      // Verificación de cobros con Mercado Pago (MP_VERIFY=0 la apaga): sin ella, la caja no muestra "Buscar en Mercado Pago".
+      mpVerify: mpVerifyEnabled(),
     },
   };
 }));
@@ -180,12 +188,16 @@ router.get('/customers/lookup', ...sellers, handle(async (req) => {
   if (doc.length === 11 || !odoo) {
     try {
       arca = await lookupArca(doc);
+      // Provincia de ARCA como id de Odoo (null si no la reconoce).
+      if (arca) arca = { ...arca, stateId: matchArStateId(arca.province, await listArStates()) };
     } catch (err) {
       arcaError = `No se pudo consultar ARCA: ${err.message}`;
     }
   }
   return { odoo, arca, arcaError };
 }));
+
+router.get('/customers/states', ...sellers, handle(async () => ({ states: await listArStates() })));
 
 // ---- Carritos ----
 router.get('/carts', ...sellers, handle((req) => orders.listMyCarts(req.posUser)));
@@ -286,6 +298,13 @@ router.get('/orders/queue', ...cajas, handle((req) => {
   return orders.listQueue(localId);
 }));
 
+// Caja del día: transferencias del local sin acreditar (pendiente, dudosa o no encontrada).
+router.get('/orders/mp-pending', ...cajas, handle((req) => {
+  const localId = scopeLocalId(req.posUser, req.query.localId);
+  if (!localId) throw new Error('Elegí el local');
+  return listPendingTransfers(localId);
+}));
+
 // { order, preview } de una orden: lo que devuelve GET /orders/:id y las rutas de gift cards.
 async function orderWithPreview(order) {
   if (!['pendiente', 'error', 'carrito'].includes(order.status)) return { order, preview: null };
@@ -318,7 +337,15 @@ router.patch('/orders/:id', ...cajas, handle(async (req) => {
 
 router.post('/orders/:id/confirm', ...cajas, handle(async (req) => {
   const order = await orderFor(req);
-  return claimAndConfirmPos(req.params.id, actingUser(req, order.localId));
+  return claimAndConfirmPos(req.params.id, actingUser(req, order.localId), undefined, {
+    acceptPendingTransfer: req.body?.acceptPendingTransfer === true,
+  });
+}));
+
+// "Buscar en Mercado Pago": consulta los cobros de Mercado Pago del borrador y lo guarda en `order.mp`.
+router.post('/orders/:id/mp-check', ...cajas, handle(async (req) => {
+  await orderFor(req);
+  return orders.checkDraftMp(req.params.id);
 }));
 
 router.post('/orders/:id/invoice', ...cajas, handle(async (req) => {
@@ -362,7 +389,7 @@ const cashLocal = (req) => {
 };
 router.get('/cash/current', ...cajas, handle((req) => cash.getCurrentCash(cashLocal(req))));
 router.post('/cash/open', ...cajas, handle((req) => cash.openCashSession({ localId: cashLocal(req), openingCash: req.body?.openingCash, openingByBox: req.body?.openingByBox ?? null, user: req.posUser.name })));
-router.post('/cash/close', ...cajas, handle((req) => cash.closeCashSession({ localId: cashLocal(req), countedCash: req.body?.countedCash, countedByBox: req.body?.countedByBox ?? null, sentByBox: req.body?.sentByBox ?? null, notes: req.body?.notes, user: req.posUser.name })));
+router.post('/cash/close', ...cajas, handle((req) => cash.closeCashSession({ localId: cashLocal(req), countedCash: req.body?.countedCash, countedByBox: req.body?.countedByBox ?? null, sentByBox: req.body?.sentByBox ?? null, countedUsdByBox: req.body?.countedUsdByBox ?? null, notes: req.body?.notes, user: req.posUser.name })));
 router.post('/cash/movements', ...cajas, handle((req) => cash.addCashMovement(cashLocal(req), req.body ?? {}, req.posUser.name)));
 router.post('/cash/movements/:movementId/void', ...cajas, handle((req) => cash.voidOpenCashMovement(cashLocal(req), req.params.movementId, req.posUser.name)));
 router.patch('/cash/notes', ...cajas, handle((req) => cash.updateCashNotes(cashLocal(req), req.body?.notes)));
@@ -379,6 +406,12 @@ router.get('/admin/credits', ...admins, handle((req) => listCreditsForAdmin({
   docNumber: req.query.doc ? String(req.query.doc).replace(/\D/g, '') : null, expiredOnly: req.query.expired === '1',
 })));
 router.post('/admin/credits/:id/extend', ...admins, validId(CONFIG_ID, 'Id de saldo'), handle((req) => extendCredit(req.params.id, req.body ?? {}, req.posUser.name)));
+
+// Mercado Pago: lo que el cruce automático no cerró y los sobrantes del posnet.
+router.get('/admin/mp', ...admins, handle((req) => listMpIssues({ localId: req.query.localId ? String(req.query.localId) : null, status: req.query.status ? String(req.query.status) : null })));
+router.get('/admin/mp/surplus', ...admins, handle((req) => listMpSurplus({ localId: String(req.query.localId ?? ''), date: String(req.query.date ?? '') })));
+router.post('/admin/mp/:id/assign', ...admins, validId(CONFIG_ID, 'Id de venta'), handle((req) => assignMpPayment(req.params.id, req.body ?? {}, req.posUser)));
+router.post('/admin/mp/:id/resolve', ...admins, validId(CONFIG_ID, 'Id de venta'), handle((req) => resolveMpPayment(req.params.id, req.body ?? {}, req.posUser)));
 
 router.get('/admin/options', ...admins, handle(() => listOdooOptions()));
 router.get('/admin/locales', ...admins, handle(() => getLocales()));

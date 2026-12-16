@@ -521,7 +521,7 @@ test('planInvoicePayments: un cobro por medio real, con su diario; el saldo a fa
     { methodId: 'efectivo', amount: 4000 }, { methodId: 'transferencia', amount: 3000 }, { methodId: 'saldo', amount: 3000 },
   ] };
   assert.deepEqual(planInvoicePayments(order, payCtx().methodsById, DEFAULT_LOCALES[0]).map((p) => [p.key, p.journalId, p.amount]), [
-    ['efectivo:', 54, 4000], ['transferencia:', 7, 3000],
+    ['efectivo:', 54, 4000], ['transferencia:#1', 35, 3000],
   ]);
   const single = planInvoicePayments({ totals: { total: 1598.08 }, payments: [{ methodId: 'credito', detailId: '3', amount: null }] }, payCtx().methodsById, DEFAULT_LOCALES[1]);
   assert.deepEqual(single, [{ key: 'credito:3', label: 'Tarjeta crédito', journalId: 35, amount: 1598.08 }]);
@@ -536,7 +536,7 @@ test('payInvoiceStep: registra lo cobrado hasta lo abierto, cubre centavos y no 
   };
   const order = { id: 'o1', number: 'LL-0016', totals: { collect: 5595.76, total: 5595.76 }, payments: [{ methodId: 'transferencia', amount: null }] };
   assert.deepEqual(await payInvoiceStep(order, 400, payCtx(), deps), []);
-  assert.deepEqual(calls.filter((c) => c[0] === 'pay'), [['pay', 400, 7, 5595.75]]);
+  assert.deepEqual(calls.filter((c) => c[0] === 'pay'), [['pay', 400, 35, 5595.75]]);
   calls.length = 0;
   await payInvoiceStep({ ...order, odooPayments: { 'transferencia:': { amount: 5595.75 } } }, 400, payCtx(), deps);
   assert.equal(calls.length, 0);
@@ -659,6 +659,192 @@ test('payInvoiceStep: venta interna sin cobro directo → el aviso nombra la caj
   const order = { ...cashOrder(), invoiceMode: 'internal' };
   const warnings = await payInvoiceStep(order, 400, payCtx(), deps);
   assert.deepEqual(warnings, ['Efectivo: la caja sin factura del local en Odoo (diario 33) no tiene cobro directo; el cobro quedó en Recibos pendientes']);
+});
+
+// ---- Cobro en dólares (Efectivo USD) ----
+const FX = { rate: 1665, compra: 1650, venta: 1680, source: 'dolarapi', date: '2026-12-09' };
+const usdCtx = () => ({ ...payCtx(), settings: DEFAULT_SETTINGS });
+// USD 40 a 1665 = $ 66.600 por una factura de $ 50.000: vuelto $ 16.600.
+const usdOrder = (over = {}) => ({
+  id: 'o1', number: 'LL-0030', totals: { total: 50000, collect: 50000 }, fx: FX,
+  payments: [{ methodId: 'efectivo_usd', detailId: null, amount: 50000, usd: 40, change: 16600, rate: 1665 }], ...over,
+});
+function usdDeps({ residual = 50000, odooRate = 1665, ...over } = {}) {
+  const calls = [];
+  const deps = {
+    readInvoiceResidual: async () => residual,
+    registerInvoicePayment: async (id, vals) => { calls.push(['pay', id, vals]); },
+    registerChangePayment: async (vals) => { calls.push(['vuelto', vals]); return 900; },
+    findDirectPaymentMethodLineId: async (journalId, type = 'inbound') => { calls.push(['line', journalId, type]); return 500 + journalId; },
+    readOdooUsdRate: async (date) => { calls.push(['readRate', date]); return odooRate; },
+    writeOdooUsdRate: async (date, rate) => { calls.push(['writeRate', date, rate]); return 77; },
+    findAccountIdsByCode: async (codes) => { calls.push(['accounts', codes]); return { '4.2.1.01.020': 140 }; },
+    saveOdooPayments: async (id, done) => { calls.push(['save', structuredClone(done)]); },
+    ...over,
+  };
+  return { calls, deps };
+}
+const only = (calls, name) => calls.filter((c) => c[0] === name);
+
+test('planInvoicePayments: Efectivo USD → diario de dólares, en USD, con los pesos y el vuelto', () => {
+  const plan = planInvoicePayments(usdOrder(), usdCtx().methodsById, DEFAULT_LOCALES[0], DEFAULT_SETTINGS);
+  assert.deepEqual(plan, [{ key: 'efectivo_usd:', label: 'Efectivo USD', journalId: 71, currencyId: 2, amount: 40, pesos: 50000, change: 16600 }]);
+  assert.equal(planInvoicePayments(usdOrder({ invoiceMode: 'internal' }), usdCtx().methodsById, DEFAULT_LOCALES[0], DEFAULT_SETTINGS)[0].journalId, 45);
+});
+
+test('payInvoiceStep: USD con factura → cobro en USD en la caja 71 y vuelto en pesos desde la caja con factura', async () => {
+  const { calls, deps } = usdDeps();
+  assert.deepEqual(await payInvoiceStep(usdOrder(), 400, usdCtx(), deps), []);
+  const [[, invoiceId, pay]] = only(calls, 'pay');
+  assert.equal(invoiceId, 400);
+  assert.deepEqual(pay, { journalId: 71, currencyId: 2, amount: 40, date: '2026-12-09', memo: 'LL-0030 · Efectivo USD', paymentMethodLineId: 571, writeoff: null });
+  assert.deepEqual(only(calls, 'vuelto'), [['vuelto', {
+    partnerId: null, journalId: 54, amount: 16600, date: '2026-12-09', memo: 'LL-0030 · Vuelto en pesos', paymentMethodLineId: 554, invoiceId: 400,
+  }]]);
+  assert.deepEqual(only(calls, 'line'), [['line', 71, 'inbound'], ['line', 54, 'outbound']]);
+  assert.deepEqual(only(calls, 'writeRate'), []);
+  assert.deepEqual(only(calls, 'save').at(-1)[1], {
+    'efectivo_usd:': { journalId: 71, currencyId: 2, amount: 40, pesos: 50000, paymentId: null },
+    vuelto: { journalId: 54, amount: 16600, paymentId: 900 },
+  });
+});
+
+test('payInvoiceStep: USD en venta interna → caja 45 y vuelto desde la caja sin factura', async () => {
+  const { calls, deps } = usdDeps();
+  assert.deepEqual(await payInvoiceStep(usdOrder({ invoiceMode: 'internal' }), 400, usdCtx(), deps), []);
+  assert.equal(only(calls, 'pay')[0][2].journalId, 45);
+  assert.equal(only(calls, 'vuelto')[0][1].journalId, 33);
+});
+
+test('payInvoiceStep: Odoo con otra cotización → no registra el cobro USD ni el vuelto y avisa', async () => {
+  const { calls, deps } = usdDeps({ odooRate: 1600 });
+  const warnings = await payInvoiceStep(usdOrder(), 400, usdCtx(), deps);
+  assert.deepEqual(warnings, ['Efectivo USD: la cotización de Odoo del 09/12/2026 no es la de la venta (1665): registrá el cobro en dólares a mano y el vuelto de $ 16.600']);
+  assert.deepEqual(only(calls, 'pay'), []);
+  assert.deepEqual(only(calls, 'vuelto'), []);
+  assert.deepEqual(only(calls, 'save'), []);
+});
+
+test('payInvoiceStep: Odoo sin cotización del día → la escribe y cobra; si no puede, avisa', async () => {
+  const ok = usdDeps({ odooRate: null });
+  assert.deepEqual(await payInvoiceStep(usdOrder(), 400, usdCtx(), ok.deps), []);
+  assert.deepEqual(only(ok.calls, 'writeRate'), [['writeRate', '2026-12-09', 1665]]);
+  assert.equal(only(ok.calls, 'pay').length, 1);
+  const fail = usdDeps({ odooRate: null, writeOdooUsdRate: async () => { throw new Error('Odoo ya tiene otra'); } });
+  const warnings = await payInvoiceStep(usdOrder(), 400, usdCtx(), fail.deps);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /registrá el cobro en dólares a mano/);
+  assert.deepEqual(only(fail.calls, 'pay'), []);
+});
+
+test('payInvoiceStep: reintento con el cobro USD y el vuelto ya registrados → no llama a nada', async () => {
+  const { calls, deps } = usdDeps();
+  const odooPayments = { 'efectivo_usd:': { journalId: 71, amount: 40 }, vuelto: { journalId: 54, amount: 16600, paymentId: 900 } };
+  assert.deepEqual(await payInvoiceStep(usdOrder({ odooPayments }), 400, usdCtx(), deps), []);
+  assert.deepEqual(calls, []);
+});
+
+test('payInvoiceStep: reintento con el cobro USD hecho y el vuelto pendiente → solo el vuelto', async () => {
+  const { calls, deps } = usdDeps({ residual: 0 });
+  const odooPayments = { 'efectivo_usd:': { journalId: 71, amount: 40 } };
+  assert.deepEqual(await payInvoiceStep(usdOrder({ odooPayments }), 400, usdCtx(), deps), []);
+  assert.deepEqual(only(calls, 'pay'), []);
+  assert.deepEqual(only(calls, 'readRate'), []);
+  assert.equal(only(calls, 'vuelto').length, 1);
+});
+
+test('payInvoiceStep: USD único sin vuelto con residuo de centavos → diferencia de cambio', async () => {
+  // USD 30,03 × 1665 = $ 49.999,95: quedan $ 0,05 (tolerancia $ 16,65).
+  const { calls, deps } = usdDeps();
+  const order = usdOrder({ payments: [{ methodId: 'efectivo_usd', detailId: null, amount: 50000, usd: 30.03, change: 0, rate: 1665 }] });
+  assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
+  const pay = only(calls, 'pay')[0][2];
+  assert.equal(pay.amount, 30.03);
+  assert.deepEqual(pay.writeoff, { accountId: 140, label: 'Diferencia de cambio USD' });
+  assert.deepEqual(only(calls, 'accounts'), [['accounts', ['4.2.1.01.020']]]);
+  assert.deepEqual(only(calls, 'vuelto'), []);
+});
+
+test('payInvoiceStep: USD justo sin vuelto → sin diferencia de cambio', async () => {
+  // USD 30 × 1665 = $ 49.950 exactos.
+  const { calls, deps } = usdDeps({ residual: 49950 });
+  const order = usdOrder({ totals: { total: 49950, collect: 49950 }, payments: [{ methodId: 'efectivo_usd', detailId: null, amount: 49950, usd: 30, change: 0, rate: 1665 }] });
+  assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
+  assert.equal(only(calls, 'pay')[0][2].writeoff, null);
+});
+
+test('payInvoiceStep: USD + crédito → el crédito sigue como hoy (diario 35, en pesos)', async () => {
+  // USD 20 × 1665 = $ 33.300 + crédito $ 16.700 = $ 50.000.
+  const { calls, deps } = usdDeps();
+  const order = usdOrder({ payments: [
+    { methodId: 'efectivo_usd', detailId: null, amount: 33300, usd: 20, change: 0, rate: 1665 },
+    { methodId: 'credito', detailId: '3', amount: 16700, operationNumber: '55' },
+  ] });
+  assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
+  const pays = only(calls, 'pay').map((c) => c[2]);
+  // El cobro USD va siempre último (absorbe los centavos de diferencia).
+  assert.deepEqual(pays.map((p) => [p.journalId, p.currencyId ?? null, p.amount, p.writeoff]), [[35, null, 16700, undefined], [71, 2, 20, null]]);
+  assert.equal(pays[0].memo, 'LL-0030 · Tarjeta crédito · op 55');
+  assert.deepEqual(only(calls, 'vuelto'), []);
+});
+
+test('payInvoiceStep: USD primero y después un pago chico en pesos → sin diferencia de cambio y el efectivo se registra', async () => {
+  // USD 20 × 1665 = $ 33.300 + efectivo $ 5 = $ 33.305: los $ 5 no son diferencia de cambio.
+  const { calls, deps } = usdDeps({ residual: 33305 });
+  const order = usdOrder({ totals: { total: 33305, collect: 33305 }, payments: [
+    { methodId: 'efectivo_usd', detailId: null, amount: 33300, usd: 20, change: 0, rate: 1665 },
+    { methodId: 'efectivo', detailId: null, amount: 5 },
+  ] });
+  assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
+  const pays = only(calls, 'pay').map((c) => c[2]);
+  assert.deepEqual(pays.map((p) => [p.journalId, p.amount, p.writeoff ?? null]), [[54, 5, null], [71, 20, null]]);
+  assert.deepEqual(only(calls, 'accounts'), []);
+});
+
+// Factura de $ 50.000: crédito $ 20.000 y el resto en dólares, con el USD cargado primero.
+const usdFirstSplit = (usd) => usdOrder({ payments: [
+  { methodId: 'efectivo_usd', detailId: null, amount: 30000, usd, change: 0, rate: 1665 },
+  { methodId: 'credito', detailId: '3', amount: 20000 },
+] });
+const FX_WRITEOFF = { accountId: 140, label: 'Diferencia de cambio USD' };
+
+test('payInvoiceStep: USD primero y sobran centavos (USD 18,02 = $ 30.003,30) → el crédito entero y el USD último con diferencia de cambio', async () => {
+  const { calls, deps } = usdDeps();
+  assert.deepEqual(await payInvoiceStep(usdFirstSplit(18.02), 400, usdCtx(), deps), []);
+  const pays = only(calls, 'pay').map((c) => c[2]);
+  assert.deepEqual(pays.map((p) => [p.journalId, p.amount, p.writeoff ?? null]), [[35, 20000, null], [71, 18.02, FX_WRITEOFF]]);
+});
+
+test('payInvoiceStep: USD primero y faltan centavos (USD 18,01 = $ 29.986,65) → el crédito entero y el USD último cierra la factura', async () => {
+  const { calls, deps } = usdDeps();
+  assert.deepEqual(await payInvoiceStep(usdFirstSplit(18.01), 400, usdCtx(), deps), []);
+  const pays = only(calls, 'pay').map((c) => c[2]);
+  assert.deepEqual(pays.map((p) => [p.journalId, p.amount, p.writeoff ?? null]), [[35, 20000, null], [71, 18.01, FX_WRITEOFF]]);
+});
+
+test('payInvoiceStep: reintento con el cobro USD en Odoo pero sin guardar (factura cerrada) → no lo repite y registra el vuelto', async () => {
+  const { calls, deps } = usdDeps({ residual: 0 });
+  assert.deepEqual(await payInvoiceStep(usdOrder({ odooPayments: {} }), 400, usdCtx(), deps), []);
+  assert.deepEqual(only(calls, 'pay'), []);
+  assert.deepEqual(only(calls, 'readRate'), []);
+  assert.deepEqual(only(calls, 'vuelto').map((c) => c[1].amount), [16600]);
+});
+
+test('payInvoiceStep: Odoo con otra cotización y sin vuelto → el aviso no habla de vuelto', async () => {
+  const { deps } = usdDeps({ odooRate: 1600 });
+  const order = usdOrder({ payments: [{ methodId: 'efectivo_usd', detailId: null, amount: 50000, usd: 30.03, change: 0, rate: 1665 }] });
+  assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), ['Efectivo USD: la cotización de Odoo del 09/12/2026 no es la de la venta (1665): registrá el cobro en dólares a mano']);
+});
+
+test('payInvoiceStep: USD dividido con monto en pesos 0 → no registra el cobro USD', async () => {
+  const { calls, deps } = usdDeps();
+  const order = usdOrder({ payments: [
+    { methodId: 'credito', detailId: '3', amount: 50000 },
+    { methodId: 'efectivo_usd', detailId: null, amount: 0, usd: 0.005, change: 0, rate: 1665 },
+  ] });
+  assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
+  assert.deepEqual(only(calls, 'pay').map((c) => c[2].journalId), [35]);
+  assert.deepEqual(only(calls, 'readRate'), []);
 });
 
 // Cambio de una compra sin factura (diario interno 85 de Las Lomas) que se confirma con factura.
@@ -894,4 +1080,125 @@ test('claimAndConfirmPos: ya confirmada con gift cards → no se vuelven a desac
 
 test('annulPosOrder: las deps por defecto anulan liberando las gift cards', () => {
   assert.equal(defaultAnnulDeps().markOrderAnnulled, annulOrderReleasingGifts);
+});
+
+test('planInvoicePayments: dos transferencias → claves transferencia:#1 y transferencia:#2 con su monto y diario 35', () => {
+  const order = { totals: { total: 10000 }, payments: [
+    { methodId: 'transferencia', amount: 6000, operationNumber: '11' }, { methodId: 'efectivo', amount: 1000 }, { methodId: 'transferencia', amount: 3000 },
+  ] };
+  assert.deepEqual(planInvoicePayments(order, payCtx().methodsById, DEFAULT_LOCALES[0]), [
+    { key: 'transferencia:#1', label: 'Transferencia', journalId: 35, amount: 6000, operationNumber: '11' },
+    { key: 'efectivo:', label: 'Efectivo', journalId: 54, amount: 1000 },
+    { key: 'transferencia:#2', label: 'Transferencia 2', journalId: 35, amount: 3000 },
+  ]);
+  const single = planInvoicePayments({ totals: { total: 500 }, payments: [{ methodId: 'transferencia', amount: null }] }, payCtx().methodsById, DEFAULT_LOCALES[0]);
+  assert.deepEqual(single.map((p) => [p.key, p.label]), [['transferencia:#1', 'Transferencia']]);
+});
+
+test('payInvoiceStep: guarda paymentId de cada cobro y usa memos distintos para cada transferencia', async () => {
+  const calls = [];
+  let saved = null;
+  let nextId = 900;
+  const deps = {
+    readInvoiceResidual: async () => 1000,
+    registerInvoicePayment: async (id, vals) => { calls.push(vals); return nextId++; },
+    saveOdooPayments: async (id, done) => { saved = done; },
+  };
+  const order = { id: 'o1', number: 'BL-0019', totals: { total: 1000 }, payments: [
+    { methodId: 'transferencia', amount: 600 }, { methodId: 'transferencia', amount: 400, operationNumber: '77' },
+  ] };
+  assert.deepEqual(await payInvoiceStep(order, 400, payCtx(), deps), []);
+  assert.deepEqual(calls.map((c) => [c.journalId, c.amount, c.memo]), [
+    [35, 600, 'BL-0019 · Transferencia'], [35, 400, 'BL-0019 · Transferencia 2 · op 77'],
+  ]);
+  assert.deepEqual(saved, {
+    'transferencia:#1': { journalId: 35, amount: 600, paymentId: 900 },
+    'transferencia:#2': { journalId: 35, amount: 400, paymentId: 901 },
+  });
+});
+
+test('payInvoiceStep: venta anterior con el cobro guardado como transferencia: → no lo repite', async () => {
+  const calls = [];
+  const deps = {
+    readInvoiceResidual: async () => 0,
+    registerInvoicePayment: async (id, vals) => { calls.push(vals); return 1; },
+    saveOdooPayments: async () => { calls.push('save'); },
+  };
+  const order = { id: 'o1', number: 'LL-0016', totals: { total: 500 }, payments: [{ methodId: 'transferencia', amount: null }], odooPayments: { 'transferencia:': { journalId: 35, amount: 500 } } };
+  assert.deepEqual(await payInvoiceStep({ ...order }, 400, payCtx(), { ...deps, readInvoiceResidual: async () => 500 }), []);
+  assert.equal(calls.length, 0);
+});
+
+// ---- Mercado Pago al confirmar ----
+import { odooPaymentOf } from '../posConfirm.mjs';
+
+test('claimAndConfirmPos: consulta Mercado Pago antes del reclamo y le pasa el resultado y la aceptación', async () => {
+  const order = confirmedForClaim({ postConfirmPending: false });
+  const seen = [];
+  const mp = { 'transferencia:#1': { status: 'pendiente' } };
+  const { deps } = fakeDeps({
+    checkMpForOrder: async (id) => { seen.push(['check', id]); return { results: mp }; },
+    claimOrderForConfirm: async (id, user, opts) => { seen.push(['claim', id, opts]); return { order, alreadyConfirmed: true }; },
+    loadCtx: async () => ctx,
+  });
+  await claimAndConfirmPos('o1', { name: 'Caja', localId: 'LL' }, deps, { acceptPendingTransfer: true });
+  assert.deepEqual(seen, [['check', 'o1'], ['claim', 'o1', { mp, acceptPendingTransfer: true }]]);
+});
+
+test('odooPaymentOf: la clave, y transferencia:#1 cae en la vieja transferencia:', () => {
+  const done = { 'transferencia:': { paymentId: 1 }, 'debito:': { paymentId: 2 } };
+  assert.equal(odooPaymentOf(done, 'transferencia:#1').paymentId, 1);
+  assert.equal(odooPaymentOf(done, 'transferencia:#2'), undefined);
+  assert.equal(odooPaymentOf(done, 'debito:').paymentId, 2);
+  assert.equal(odooPaymentOf({ 'transferencia:#1': { paymentId: 3 }, 'transferencia:': { paymentId: 1 } }, 'transferencia:#1').paymentId, 3);
+  assert.equal(odooPaymentOf(undefined, 'debito:'), undefined);
+});
+
+test('runPostConfirmSteps: transferencia sin verificar → aviso en los remitos después de la nota de entrega; si falla, aviso y no tira', async () => {
+  const odooOrders = [{ group: 'local', odooOrderId: 9000, odooOrderName: 'S9000' }, { group: 'rolon', odooOrderId: 9001, odooOrderName: 'S9001' }];
+  const pending = { ...baseOrder(), status: 'confirmado', odooOrders, mp: { 'transferencia:#1': { status: 'pendiente' }, 'debito:': { status: 'verificado' } } };
+  const { deps, calls } = fakeDeps({
+    writePickingNotes: async () => { calls.push(['writePickingNotes']); },
+    markPickingWarningOn: async (id) => { calls.push(['markPickingWarningOn', id]); },
+    setPickingWarning: async (...args) => { calls.push(['setPickingWarning', ...args]); },
+  });
+  await runPostConfirmSteps(pending, 'Caja', ctx, deps);
+  const names = calls.map((c) => c[0]);
+  assert.deepEqual(named(calls, 'markPickingWarningOn'), [['markPickingWarningOn', pending.id]]);
+  assert.ok(names.indexOf('markPickingWarningOn') < names.indexOf('setPickingWarning'), 'se anota antes de ponerla: la tarea la saca seguro');
+  assert.deepEqual(named(calls, 'setPickingWarning'), [['setPickingWarning', ['S9000', 'S9001'], true]]);
+  assert.ok(names.lastIndexOf('writePickingNotes') < names.indexOf('setPickingWarning'), 'la nota de entrega pisa la nota: el aviso va después');
+  // Transferencias verificadas (o sin transferencia): no se llama.
+  const ok = fakeDeps({ setPickingWarning: async (...args) => { ok.calls.push(['setPickingWarning', ...args]); } });
+  await runPostConfirmSteps({ ...pending, mp: { 'transferencia:#1': { status: 'verificado' }, 'debito:': { status: 'pendiente' } } }, 'Caja', ctx, ok.deps);
+  assert.deepEqual(named(ok.calls, 'setPickingWarning'), []);
+  // Si Odoo falla, la venta sigue con un aviso.
+  const failing = fakeDeps({ setPickingWarning: async () => { throw new Error('timeout'); } });
+  await runPostConfirmSteps(pending, 'Caja', ctx, failing.deps);
+  assert.match(named(failing.calls, 'setOrderWarning')[0][2], /TRANSFERENCIA PENDIENTE – NO ENTREGAR.*S9000, S9001 \(timeout\)/);
+});
+
+test('MP_VERIFY=0: claimAndConfirmPos no consulta Mercado Pago y runPostConfirmSteps no pone el aviso en los remitos', async (t) => {
+  const prev = process.env.MP_VERIFY;
+  process.env.MP_VERIFY = '0';
+  t.after(() => { if (prev === undefined) delete process.env.MP_VERIFY; else process.env.MP_VERIFY = prev; });
+  const seen = [];
+  const order = confirmedForClaim({ postConfirmPending: false });
+  const { deps } = fakeDeps({
+    checkMpForOrder: async (id) => { seen.push(['check', id]); return { results: {} }; },
+    claimOrderForConfirm: async (id, user, opts) => { seen.push(['claim', id, opts]); return { order, alreadyConfirmed: true }; },
+    loadCtx: async () => ctx,
+  });
+  await claimAndConfirmPos('o1', { name: 'Caja', localId: 'LL' }, deps);
+  assert.deepEqual(seen, [['claim', 'o1', { mp: undefined, acceptPendingTransfer: false }]]);
+
+  const odooOrders = [{ group: 'local', odooOrderId: 9000, odooOrderName: 'S9000' }];
+  const pending = { ...baseOrder(), status: 'confirmado', odooOrders, mp: { 'transferencia:#1': { status: 'pendiente' } } };
+  const off = fakeDeps({
+    markPickingWarningOn: async (id) => { off.calls.push(['markPickingWarningOn', id]); },
+    setPickingWarning: async (...args) => { off.calls.push(['setPickingWarning', ...args]); },
+  });
+  await runPostConfirmSteps(pending, 'Caja', ctx, off.deps);
+  assert.deepEqual(named(off.calls, 'markPickingWarningOn'), []);
+  assert.deepEqual(named(off.calls, 'setPickingWarning'), []);
 });

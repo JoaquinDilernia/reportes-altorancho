@@ -6,7 +6,7 @@
 // factura) no deshace la venta: queda un aviso para resolverlo.
 import {
   getLocale, getLocales, getSettings, getPaymentMethodsById, originLocationId, resolveOdooPaymentName, paymentJournalId,
-  internalInvoiceJournalIdOf, isInternalJournal,
+  internalInvoiceJournalIdOf, isInternalJournal, isUsdMethod, usdJournalId, USD_METHOD_ID, TRANSFER_METHOD_ID,
 } from './posConfig.mjs';
 import { principalPayment, isDirectorio, round2 } from './posPricing.mjs';
 import { shouldAutoRetry, isConfirming, CONFIRMING_MESSAGE, webTransferItems } from './posLines.mjs';
@@ -21,6 +21,7 @@ import { paymentsOf, addSessionMovementOnce } from './posCash.mjs';
 import { todayArg } from './posReturnsOdoo.mjs';
 import { deactivateGiftCards, markGiftCardsUsed, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
 import { receiveGiftStock } from './posGiftStock.mjs';
+import { hasUnverifiedTransfer, markPickingWarningOn, mpVerifyEnabled } from './posMpService.mjs';
 
 const RETRY_EVERY_MS = 3 * 60 * 1000;
 
@@ -113,13 +114,17 @@ function defaultDeps() {
     confirmSaleOrder: odoo.confirmSaleOrder,
     markOrderConfirmed: orders.markOrderConfirmed, getOrder: orders.getOrder,
     alignFirstLegMoves: odoo.alignFirstLegMoves, validateTwoStep, writePickingNotes: odoo.writePickingNotes,
+    setPickingWarning: odoo.setPickingWarning, markPickingWarningOn: (orderId) => markPickingWarningOn(orderId),
     markLinesDelivered: orders.markLinesDelivered, setOrderWarning: orders.setOrderWarning,
     clearPostConfirmPending: orders.clearPostConfirmPending,
     invoice: (order, locale, options) => invoicePosOrder(order, locale, undefined, options),
     readInvoiceResidual: odoo.readInvoiceResidual, registerInvoicePayment: odoo.registerInvoicePayment,
     findDirectPaymentMethodLineId: odoo.findDirectPaymentMethodLineId, addSessionMovementOnce,
+    // Cobro en dólares: cotización de Odoo, vuelto en pesos y cuenta de diferencias de cambio.
+    readOdooUsdRate: (date) => odoo.readOdooUsdRate(date), writeOdooUsdRate: (date, rate) => odoo.writeOdooUsdRate(date, rate),
+    registerChangePayment: (vals) => odoo.registerChangePayment(vals), findAccountIdsByCode: (codes) => odoo.findAccountIdsByCode(codes),
     saveOdooPayments: orders.saveOdooPayments, saveOdooRefund: orders.saveOdooRefund,
-    claimOrderForConfirm: orders.claimOrderForConfirm, markOrderError: orders.markOrderError, loadCtx,
+    claimOrderForConfirm: orders.claimOrderForConfirm, checkMpForOrder: (id) => orders.checkMpForOrder(id), markOrderError: orders.markOrderError, loadCtx,
     deactivateGiftCards: (order) => deactivateGiftCards(order), markGiftCardsUsed: (order) => markGiftCardsUsed(order),
     receiveGiftStock: (odooOrderId, productIds) => receiveGiftStock(odooOrderId, productIds),
   };
@@ -328,6 +333,19 @@ export async function runPostConfirmSteps(order, user, ctx, deps = defaultDeps()
     }
   }
 
+  // 3c. Transferencia sin acreditar: aviso a logística en los remitos (después
+  // de la nota de entrega, que la reescribe). La tarea de Mercado Pago lo saca:
+  // primero se anota en la venta (pickingWarningOn) para que lo saque seguro.
+  if (deps.setPickingWarning && mpVerifyEnabled() && hasUnverifiedTransfer(order.mp)) {
+    const names = odooOrders.map((o) => o.odooOrderName).filter(Boolean);
+    try {
+      if (deps.markPickingWarningOn) await deps.markPickingWarningOn(order.id);
+      await deps.setPickingWarning(names, true);
+    } catch (err) {
+      warnings.push(`No se pudo poner "${odoo.PICKING_WARNING}" en los remitos de ${names.join(', ')} (${err.message}): agregalo en Odoo`);
+    }
+  }
+
   // 4. Exhibición: el PICK tiene que salir de la exhibición, no del Stock.
   const exhibicion = local.filter((l) => l.origin === 'exhibicion');
   let exhibicionAligned = true;
@@ -463,17 +481,35 @@ export function cambioTransferAmount(order, { locales, settings }) {
 }
 
 // Cobros a registrar en la factura: uno por medio real (el saldo a favor ya
-// está en la NC aplicada), con el diario de Odoo del medio. Puro.
-export function planInvoicePayments(order, methodsById, locale) {
-  return paymentsOf(order).filter((p) => p.methodId !== 'saldo' && p.amount > 0).map((p) => {
+// está en la NC aplicada), con el diario de Odoo del medio. Efectivo USD: en
+// dólares (`amount` en USD, `pesos` lo aplicado), al diario de dólares según
+// el modo, con el vuelto en pesos (`change`), siempre al final: así cierra la
+// factura con la diferencia de cambio aunque el cajero lo haya cargado primero. Puro.
+// Transferencias: puede haber varias, cada una con su clave `transferencia:#n`
+// (n = 1, 2… en el orden de la venta) y su nombre ("Transferencia 2"), así el
+// memo es único en la venta.
+export function planInvoicePayments(order, methodsById, locale, settings) {
+  let transfers = 0;
+  const numbered = paymentsOf(order).map((p) => ({ ...p, n: p.methodId === TRANSFER_METHOD_ID ? ++transfers : null }));
+  const plan = numbered.filter((p) => p.methodId !== 'saldo' && p.amount > 0).map(({ n, ...p }) => {
     const method = methodsById.get(p.methodId);
+    if (isUsdMethod(method) || p.methodId === USD_METHOD_ID) {
+      const raw = (order.payments ?? []).find((x) => x.methodId === p.methodId) ?? {};
+      return {
+        key: `${p.methodId}:`, label: method?.label ?? p.methodId,
+        journalId: settings?.usdJournals ? usdJournalId(order, settings) : null, currencyId: odoo.USD_CURRENCY_ID,
+        amount: round2(raw.usd ?? 0), pesos: round2(p.amount), change: raw.change ?? 0,
+      };
+    }
+    const label = method?.label ?? p.methodId;
     return {
-      key: `${p.methodId}:${p.detailId ?? ''}`, label: method?.label ?? p.methodId,
+      key: n ? `${p.methodId}:#${n}` : `${p.methodId}:${p.detailId ?? ''}`, label: n > 1 ? `${label} ${n}` : label,
       // Venta interna: todo a la Caja Interna del local.
       journalId: isInternal(order) ? locale?.internalCashJournalId ?? null : paymentJournalId(method, locale), amount: round2(p.amount),
       ...(p.operationNumber ? { operationNumber: p.operationNumber } : {}),
     };
   });
+  return [...plan.filter((p) => !p.currencyId), ...plan.filter((p) => p.currencyId)];
 }
 
 // Registra los cobros que falten (`odooPayments` del pedido: un reintento no
@@ -499,14 +535,115 @@ async function directLineFor(p, locale, deps, warnings) {
   return id;
 }
 
+// ---- Cobro en dólares ----
+const usdDateText = (date) => (/^\d{4}-\d{2}-\d{2}$/.test(date ?? '') ? date.split('-').reverse().join('/') : String(date));
+const usdManualWarning = (p, fx) => `${p.label}: la cotización de Odoo del ${usdDateText(fx?.date)} no es la de la venta (${fx?.rate}): registrá el cobro en dólares a mano${p.change > 0 ? ` y el vuelto de ${pesosText(p.change)}` : ''}`;
+
+// ¿Odoo tiene para el día de la venta la misma cotización? Si no tiene ninguna,
+// la escribe. Nunca tira.
+async function odooRateMatches(fx, deps) {
+  if (!fx?.date || !fx?.rate) return false;
+  try {
+    let rate = await deps.readOdooUsdRate(fx.date);
+    if (rate == null) {
+      await deps.writeOdooUsdRate(fx.date, fx.rate);
+      rate = fx.rate;
+    }
+    return Math.abs(Number(rate) - fx.rate) < 0.005;
+  } catch {
+    return false;
+  }
+}
+
+// Cuenta de Diferencias de cambio (Ajustes) → id en Odoo, o null.
+async function fxWriteoffAccountId(ctx, deps) {
+  const code = ctx.settings?.fxWriteoffAccountCode;
+  if (!code || !deps.findAccountIdsByCode) return null;
+  return (await deps.findAccountIdsByCode([code]))[code] ?? null;
+}
+
+// Cobro USD en el diario de dólares (fecha y cotización de la venta) y, si hubo,
+// el vuelto en pesos desde la caja de pesos del modo. `state` = { residual, done }
+// (lo abierto en pesos y lo ya registrado —un reintento no repite nada—). Va
+// último: los cobros en pesos ya están registrados.
+async function payUsdStep(order, invoiceId, p, state, ctx, deps, warnings) {
+  const fx = order.fx;
+  const date = fx?.date ?? todayArg();
+  if (!state.done[p.key] && p.amount < 0.01) return;
+  // Factura ya cerrada sin el cobro USD guardado (llegó a Odoo y se cortó antes
+  // de guardarlo): no se repite, pero el vuelto sigue (se busca antes de crearlo).
+  if (!state.done[p.key] && state.residual < 0.01 && !(p.change > 0)) return;
+  if (!state.done[p.key] && state.residual >= 0.01) {
+    if (!p.journalId) {
+      warnings.push(`${p.label} no tiene diario de cobro en Ajustes → diarios de dólares: registrá el cobro en Odoo`);
+      return;
+    }
+    if (!(await odooRateMatches(fx, deps))) {
+      warnings.push(usdManualWarning(p, fx));
+      return;
+    }
+    // Lo que queda en pesos después del cobro (negativo: sobra).
+    const left = round2(state.residual - p.amount * fx.rate);
+    let writeoff = null;
+    // La diferencia de cambio cierra la factura (los cobros en pesos ya se registraron).
+    if (!(p.change > 0) && Math.abs(left) >= 0.01 && Math.abs(left) <= round2(fx.rate * 0.01)) {
+      const accountId = await fxWriteoffAccountId(ctx, deps);
+      if (accountId) writeoff = { accountId, label: 'Diferencia de cambio USD' };
+      else warnings.push(`${p.label}: no se encontró en Odoo la cuenta de diferencias de cambio (${ctx.settings?.fxWriteoffAccountCode}): la diferencia de ${pesosText(Math.abs(left))} quedó abierta en la factura`);
+    }
+    const paymentMethodLineId = await directLineFor(p, ctx.locale, deps, warnings);
+    const paymentId = await deps.registerInvoicePayment(invoiceId, {
+      journalId: p.journalId, currencyId: p.currencyId, amount: p.amount, date, memo: paymentMemo(order, p), paymentMethodLineId, writeoff,
+    });
+    state.done[p.key] = { journalId: p.journalId, currencyId: p.currencyId, amount: p.amount, pesos: p.pesos, paymentId: paymentId ?? null };
+    await deps.saveOdooPayments(order.id, state.done);
+    state.residual = writeoff ? 0 : Math.max(0, left);
+  }
+  if (!(p.change > 0) || state.done.vuelto) return;
+  const box = isInternal(order) ? 'internal' : 'fiscal';
+  const journalId = box === 'internal' ? ctx.locale?.internalCashJournalId : ctx.locale?.cashJournalId;
+  if (!journalId) {
+    warnings.push(`Vuelto en pesos: el local no tiene la ${BOX_LABEL[box]} configurada: cargá el vuelto de ${pesosText(p.change)} a mano en Odoo`);
+    return;
+  }
+  let lineId = null;
+  try {
+    lineId = await deps.findDirectPaymentMethodLineId(journalId, 'outbound');
+  } catch {
+    lineId = null;
+  }
+  if (!lineId) warnings.push(`Vuelto en pesos: la ${BOX_LABEL[box]} del local en Odoo (diario ${journalId}) no tiene pago directo; quedó en Pagos pendientes`);
+  const changeId = await deps.registerChangePayment({
+    partnerId: null, journalId, amount: p.change, date, memo: `${order.number} · Vuelto en pesos`, paymentMethodLineId: lineId, invoiceId,
+  });
+  state.done.vuelto = { journalId, amount: p.change, paymentId: changeId };
+  await deps.saveOdooPayments(order.id, state.done);
+}
+
+// Ventas anteriores a las varias transferencias guardaron el cobro como
+// `transferencia:`: es el de `transferencia:#1` (no se repite).
+const LEGACY_TRANSFER_KEY = `${TRANSFER_METHOD_ID}:`;
+// Cobro de Odoo de una clave de `odooPayments`, con ese alias. Lo usan también
+// la verificación y la conciliación de Mercado Pago.
+export const odooPaymentOf = (done, key) => done?.[key]
+  ?? (key === `${TRANSFER_METHOD_ID}:#1` ? done?.[LEGACY_TRANSFER_KEY] : undefined);
+const isPaid = (done, key) => !!odooPaymentOf(done, key);
+
 export async function payInvoiceStep(order, invoiceId, ctx, deps) {
   const warnings = [];
   const done = { ...(order.odooPayments ?? {}) };
   try {
-    const plan = planInvoicePayments(order, ctx.methodsById, ctx.locale).filter((p) => !done[p.key]);
+    const plan = planInvoicePayments(order, ctx.methodsById, ctx.locale, ctx.settings)
+      .filter((p) => !isPaid(done, p.key) || (p.currencyId && p.change > 0 && !done.vuelto));
     if (!plan.length) return warnings;
     let residual = round2(await deps.readInvoiceResidual(invoiceId));
     for (const [i, p] of plan.entries()) {
+      if (p.currencyId) {
+        const state = { residual, done };
+        await payUsdStep(order, invoiceId, p, state, ctx, deps, warnings);
+        residual = round2(state.residual);
+        continue;
+      }
       if (residual < 0.01) break;
       if (!p.journalId) {
         warnings.push(`${p.label} no tiene diario de cobro en Admin → Medios de pago: registrá el cobro en Odoo`);
@@ -515,8 +652,8 @@ export async function payInvoiceStep(order, invoiceId, ctx, deps) {
       const last = i === plan.length - 1;
       const amount = last && Math.abs(residual - p.amount) <= 1 ? residual : Math.min(p.amount, residual);
       const paymentMethodLineId = await directLineFor(p, ctx.locale, deps, warnings);
-      await deps.registerInvoicePayment(invoiceId, { journalId: p.journalId, amount, date: todayArg(), memo: paymentMemo(order, p), paymentMethodLineId });
-      done[p.key] = { journalId: p.journalId, amount };
+      const paymentId = await deps.registerInvoicePayment(invoiceId, { journalId: p.journalId, amount, date: todayArg(), memo: paymentMemo(order, p), paymentMethodLineId });
+      done[p.key] = { journalId: p.journalId, amount, paymentId: paymentId ?? null };
       await deps.saveOdooPayments(order.id, done);
       residual = round2(residual - amount);
     }
@@ -599,10 +736,14 @@ async function loadCtx(localId) {
   return { locale, locales, settings, methodsById };
 }
 
-export async function claimAndConfirmPos(orderId, user, deps = defaultDeps()) {
+// `acceptPendingTransfer`: la caja confirma igual con una transferencia que
+// todavía no aparece en Mercado Pago (queda pendiente de acreditación).
+export async function claimAndConfirmPos(orderId, user, deps = defaultDeps(), { acceptPendingTransfer = false } = {}) {
   let claim;
   try {
-    claim = await deps.claimOrderForConfirm(orderId, user);
+    // Mercado Pago se consulta antes de la transacción del reclamo (que solo valida y liga).
+    const mp = deps.checkMpForOrder && mpVerifyEnabled() ? (await deps.checkMpForOrder(orderId)).results : undefined;
+    claim = await deps.claimOrderForConfirm(orderId, user, { mp, acceptPendingTransfer });
   } catch (err) {
     err.stage = 'claim';
     throw err;

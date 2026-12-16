@@ -13,11 +13,12 @@ const CACHE_MS = 30 * 1000;
 // con defaultReturnDestinations si el local no tiene los suyos.
 // Diario de venta interna (sin factura) de cada local, verificado el
 // 2026-11-17: Ventas Internas San Isidro (VINSI) 85, Belgrano (VINBE) 86,
-// Alcorta (VINAL) 87.
+// Alcorta (VINAL) 87. `mpStoreId`: store_id de Mercado Pago del posnet de
+// cada local (docs/cobros/README.md), para cruzar sus cobros.
 export const DEFAULT_LOCALES = [
-  { id: 'LL', name: 'Las Lomas', warehouseId: 1, stockLocationId: 8, exhibicionLocationId: 324, teamId: 6, invoiceJournalId: 32, internalInvoiceJournalId: 85, cashJournalId: 54, internalCashJournalId: 33, address: '', active: true, returnPickingTypeId: 6, internalPickingTypeId: 5 },
-  { id: 'BL', name: 'Belgrano', warehouseId: 40, stockLocationId: 372, exhibicionLocationId: 379, teamId: 18, invoiceJournalId: 65, internalInvoiceJournalId: 86, cashJournalId: 67, internalCashJournalId: 66, address: '', active: true, returnPickingTypeId: 308, internalPickingTypeId: 307 },
-  { id: 'AL', name: 'Alcorta', warehouseId: 41, stockLocationId: 397, exhibicionLocationId: 415, teamId: 25, invoiceJournalId: 78, internalInvoiceJournalId: 87, cashJournalId: 79, internalCashJournalId: 80, address: '', active: true, returnPickingTypeId: 352, internalPickingTypeId: 351 },
+  { id: 'LL', name: 'Las Lomas', warehouseId: 1, stockLocationId: 8, exhibicionLocationId: 324, teamId: 6, invoiceJournalId: 32, internalInvoiceJournalId: 85, cashJournalId: 54, internalCashJournalId: 33, address: '', active: true, returnPickingTypeId: 6, internalPickingTypeId: 5, mpStoreId: '47430197' },
+  { id: 'BL', name: 'Belgrano', warehouseId: 40, stockLocationId: 372, exhibicionLocationId: 379, teamId: 18, invoiceJournalId: 65, internalInvoiceJournalId: 86, cashJournalId: 67, internalCashJournalId: 66, address: '', active: true, returnPickingTypeId: 308, internalPickingTypeId: 307, mpStoreId: '72892788' },
+  { id: 'AL', name: 'Alcorta', warehouseId: 41, stockLocationId: 397, exhibicionLocationId: 415, teamId: 25, invoiceJournalId: 78, internalInvoiceJournalId: 87, cashJournalId: 79, internalCashJournalId: 80, address: '', active: true, returnPickingTypeId: 352, internalPickingTypeId: 351, mpStoreId: '83180306' },
 ];
 
 export const DEFAULT_SETTINGS = {
@@ -54,6 +55,10 @@ export const DEFAULT_SETTINGS = {
   // Gastos que puede sacar cada local (lista de administración, 2026-12-09;
   // cuentas verificadas en Odoo). Retiro: de la caja sin factura a CAIN Caja
   // Interna (52), de la con factura a EFEPE Caja Mayorista Pesos (44).
+  // Diarios de Odoo donde se cobra Efectivo USD (ids verificados): sin factura / con factura.
+  usdJournals: { internal: 45, fiscal: 71 },
+  // Cuenta donde va la diferencia de centavos de un cobro en dólares (Diferencias de cambio).
+  fxWriteoffAccountCode: '4.2.1.01.020',
   cashClose: {
     expenseCategories: [
       { id: 'mantenimiento', label: 'Mantenimiento y limpieza', accountCode: '5.1.2.01.120' },
@@ -98,14 +103,24 @@ export function withSettingsDefaults(stored) {
     ...DEFAULT_SETTINGS, ...saved,
     webReturns: { ...DEFAULT_SETTINGS.webReturns, ...(saved.webReturns ?? {}) },
     cashClose: { ...DEFAULT_SETTINGS.cashClose, ...(saved.cashClose ?? {}) },
+    usdJournals: { ...DEFAULT_SETTINGS.usdJournals, ...(saved.usdJournals ?? {}) },
   };
 }
 
 const cuotas = (n, name) => ({ id: String(n), label: n === 1 ? '1 cuota' : `${n} cuotas`, odooName: name });
 
+// Medio de pago en dólares; su diario sale de settings.usdJournals, no del medio.
+export const USD_METHOD_ID = 'efectivo_usd';
+export const isUsdMethod = (method) => method?.currency === 'USD';
+// Transferencia: el único medio que se puede repetir en una venta (el cliente
+// transfiere en partes); cada una es un cobro propio en Odoo.
+export const TRANSFER_METHOD_ID = 'transferencia';
+export const usdJournalId = (order, settings) => (order?.invoiceMode === 'internal' ? settings.usdJournals.internal : settings.usdJournals.fiscal);
+
 export const DEFAULT_PAYMENT_METHODS = [
   { id: 'efectivo', label: 'Efectivo', discountPct: 15, odooName: 'Efectivo', details: [], order: 1, active: true },
-  { id: 'transferencia', label: 'Transferencia', discountPct: 20, odooName: 'Transferencia', details: [], order: 2, active: true, operation: 'required' },
+  { id: USD_METHOD_ID, label: 'Efectivo USD', currency: 'USD', discountPct: 15, odooName: 'Efectivo', odooJournal: null, details: [], order: 1.5, active: false },
+  { id: 'transferencia', label: 'Transferencia', discountPct: 20, odooName: 'Transferencia', details: [], order: 2, active: true, operation: 'optional' },
   { id: 'debito', label: 'Tarjeta débito', discountPct: 0, odooName: 'Mercado Pago Debito', details: [], order: 3, active: true, operation: 'optional' },
   {
     id: 'credito', label: 'Tarjeta crédito', discountPct: 0, odooName: null, order: 4, active: true, operation: 'optional',
@@ -153,16 +168,20 @@ export function validateLocale(input) {
   if (input.internalCashJournalId != null && !isId(input.internalCashJournalId)) errors.push('Caja interna inválida');
   if (input.returnPickingTypeId != null && !isId(input.returnPickingTypeId)) errors.push('Tipo de remito de devolución inválido');
   if (input.internalPickingTypeId != null && !isId(input.internalPickingTypeId)) errors.push('Tipo de transferencia interna inválido');
+  if (input.mpStoreId != null && input.mpStoreId !== '' && !/^\d{1,20}$/.test(String(input.mpStoreId))) errors.push('Local de Mercado Pago (store_id) inválido');
   errors.push(...validateDestinations(input.returnDestinations));
   return errors;
 }
 
-export function validatePaymentMethod(input) {
+// `id`: el del documento al guardar (el input puede no traerlo).
+export function validatePaymentMethod(input, id = input.id) {
   const errors = [];
   if (!String(input.label ?? '').trim()) errors.push('Falta el nombre');
   const pct = input.discountPct;
   if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 0 || pct > 100) errors.push('El descuento tiene que estar entre 0 y 100');
   if (input.odooJournal != null && input.odooJournal !== 'local' && !isId(input.odooJournal)) errors.push('Diario de cobro inválido');
+  if (input.currency != null && !['ARS', 'USD'].includes(input.currency)) errors.push('Moneda inválida');
+  else if (input.currency === 'USD' && id !== USD_METHOD_ID) errors.push('Solo Efectivo USD puede ser en dólares');
   if (input.operation != null && !['required', 'optional'].includes(input.operation)) errors.push('Pedido de n° de operación inválido');
   const details = input.details ?? [];
   if (!details.length && !String(input.odooName ?? '').trim()) errors.push('Falta el medio de pago de Odoo');
@@ -205,6 +224,10 @@ export function validateSettings(input) {
   if (search !== undefined && !(Number.isInteger(search) && search >= 1 && search <= 1095)) errors.push('Días de búsqueda de compras: entre 1 y 1095');
   const creditName = input.creditOdooPaymentName;
   if (creditName != null && !(typeof creditName === 'string' && creditName.trim())) errors.push('Medio de Odoo para saldo a favor inválido');
+  if (input.usdJournals !== undefined) {
+    const j = input.usdJournals;
+    if (!j || typeof j !== 'object' || !isId(j.internal) || !isId(j.fiscal)) errors.push('Diarios de dólares inválidos');
+  }
   if (input.webReturns !== undefined) validateWebReturns(input.webReturns, errors);
   return errors;
 }
@@ -300,6 +323,7 @@ export function withLocaleDefaults(locale) {
     internalPickingTypeId: locale.internalPickingTypeId ?? base.internalPickingTypeId ?? null,
     cashJournalId: locale.cashJournalId ?? base.cashJournalId ?? null,
     internalCashJournalId: locale.internalCashJournalId ?? base.internalCashJournalId ?? null,
+    mpStoreId: locale.mpStoreId ?? base.mpStoreId ?? null,
   };
 }
 
@@ -315,8 +339,16 @@ export function isInternalJournal(journalId, locales, settings) {
 // Diario de Odoo donde se registra el cobro de cada medio (la factura queda
 // paga). 'local' = la caja del local (cashJournalId). Ids verificados el
 // 2026-11-03: Banco Galicia Cta Cte $ 7, Mercado Pago 35, GoCuotas 47.
-export const DEFAULT_PAYMENT_JOURNALS = { efectivo: 'local', transferencia: 7, debito: 35, credito: 35, gocuotas: 47 };
-const withMethodDefaults = (m) => ({ ...m, odooJournal: m.odooJournal !== undefined ? m.odooJournal : DEFAULT_PAYMENT_JOURNALS[m.id] ?? null });
+// 2026-12-15: transferencia a Mercado Pago (los clientes transfieren al alias de MP).
+export const DEFAULT_PAYMENT_JOURNALS = { efectivo: 'local', transferencia: 35, debito: 35, credito: 35, gocuotas: 47 };
+// Lo guardado en Firestore sin `odooJournal` u `operation` toma el valor
+// inicial del medio (un null guardado = no tiene / no pide: se respeta).
+const DEFAULT_OPERATIONS = Object.fromEntries(DEFAULT_PAYMENT_METHODS.filter((m) => m.operation).map((m) => [m.id, m.operation]));
+export const withMethodDefaults = (m) => ({
+  ...m,
+  odooJournal: m.odooJournal !== undefined ? m.odooJournal : DEFAULT_PAYMENT_JOURNALS[m.id] ?? null,
+  ...(m.operation === undefined && DEFAULT_OPERATIONS[m.id] ? { operation: DEFAULT_OPERATIONS[m.id] } : {}),
+});
 
 export function paymentJournalId(method, locale) {
   if (method?.odooJournal === 'local') return locale?.cashJournalId ?? null;
@@ -398,7 +430,7 @@ export async function saveSettings(input, db) {
 }
 
 export async function savePaymentMethod(id, input) {
-  const errors = validatePaymentMethod(input);
+  const errors = validatePaymentMethod(input, id);
   if (errors.length) throw new Error(errors.join('; '));
   const { id: _omit, ...data } = input;
   await getDb().collection(PAYMENT_METHODS).doc(id).set({ ...data, updatedAt: new Date() });
