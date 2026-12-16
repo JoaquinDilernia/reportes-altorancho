@@ -16,8 +16,8 @@ import {
 } from './posMpService.mjs';
 import { PURCHASE_REFUNDS, mpRefundsEnabled } from './posRefundPlan.mjs';
 import {
-  updateRefund, finishRefund, isUnknownOutcome, refundIdempotencyKey, rejectedReason, refundedEntry,
-  payRefundAndSave, defaultPayRefundInOdoo, MP_NO_ANSWER,
+  updateRefund, finishRefund, finishRefunded, isUnknownOutcome, refundIdempotencyKey, rejectedReason,
+  payRefundAndSave, defaultPayRefundInOdoo, MP_NO_ANSWER, MP_REFUND_LINKS,
 } from './posRefundAdmin.mjs';
 
 const ORDERS = 'pos_orders';
@@ -153,28 +153,50 @@ async function reconcileOrder(order, mp, deps, now, res) {
 // Un devolviendo sin error recién aprobado lo está esperando administración: la tarea no lo toca.
 export const REFUND_RETRY_AFTER_MS = 2 * 60_000;
 // Diferencia de reloj aceptada entre el POS y Mercado Pago al buscar el reembolso ya hecho.
-const REFUND_CLOCK_SKEW_MS = 5 * 60_000;
+const REFUND_CLOCK_SKEW_MS = 60_000;
 const FAILED_MP_REFUNDS = ['rejected', 'cancelled'];
+
+// Reembolso de Mercado Pago ya ligado a alguna devolución (abierta o cerrada).
+async function refundTaken(db, refundId, claimed) {
+  if (claimed.has(refundId)) return true;
+  return (await db.collection(MP_REFUND_LINKS).doc(refundId).get()).exists;
+}
+
+// El reembolso de este reintegro que ya está en Mercado Pago (se hizo pero no llegó la
+// respuesta), o null. Solo si no hay dudas: un único candidato libre de ese monto desde
+// la aprobación y ninguna otra devolución del mismo pago y monto devolviéndose. Si hay
+// dudas, refundPayment con la clave de esta devolución trae el suyo (o lo hace).
+async function findOwnRefund(payment, order, id, e, ctx) {
+  const { db, claimed, orders } = ctx;
+  const twin = orders.some((o) => o.id !== order.id && o.status === 'confirmado'
+    && o.mpRefunds?.[id]?.status === 'devolviendo' && cents(o.mpRefunds[id].amount) === cents(e.amount));
+  if (twin) return null;
+  const since = Date.parse(e.approvedAt) - REFUND_CLOCK_SKEW_MS;
+  const candidates = [];
+  for (const r of payment.refunds ?? []) {
+    if (r?.id == null || FAILED_MP_REFUNDS.includes(r.status) || cents(r.amount) !== cents(e.amount)) continue;
+    if (!(Date.parse(r.createdAt) >= since)) continue;
+    if (await refundTaken(db, String(r.id), claimed)) continue;
+    candidates.push(r);
+  }
+  return candidates.length === 1 ? candidates[0] : null;
+}
 
 // Un reintegro: devolviendo → busca el reembolso en Mercado Pago (o reintenta con
 // la misma clave), devuelto → paga en Odoo, y con la conciliación prendida, la
 // línea "Devolución … <id>" del extracto → conciliado. Cada escritura solo pisa
 // el reintegro si sigue en el estado que se leyó.
-async function settleRefund(order, id, entry, deps, now, res, claimed) {
+async function settleRefund(order, id, entry, deps, now, res, ctx) {
   const { db, payRefundInOdoo, reconcile } = deps.refunds;
   let cur = order;
   let e = entry;
   if (e?.status === 'devolviendo') {
-    const approvedMs = Date.parse(e.approvedAt);
-    if (!e.error && !(now.getTime() - approvedMs >= REFUND_RETRY_AFTER_MS)) return;
+    if (!e.error && !(now.getTime() - Date.parse(e.approvedAt) >= REFUND_RETRY_AFTER_MS)) return;
     if (!deps.mp) throw new Error(MP_UNAVAILABLE);
     const payment = await deps.mp.getPayment(id);
     if (!payment) throw new Error(`El pago ${id} no aparece en Mercado Pago`);
-    // Reembolso de ese monto hecho desde la aprobación (la devolución se hizo pero no llegó la respuesta).
-    // No se vuelve a mirar lo que queda por devolver: vería este mismo reembolso.
-    const since = approvedMs - REFUND_CLOCK_SKEW_MS;
-    let refund = (payment.refunds ?? []).find((r) => r?.id != null && !claimed.has(String(r.id))
-      && !FAILED_MP_REFUNDS.includes(r.status) && cents(r.amount) === cents(e.amount) && Date.parse(r.createdAt) >= since);
+    // No se vuelve a mirar lo que queda por devolver: vería el reembolso de esta misma devolución.
+    let refund = await findOwnRefund(payment, order, id, e, ctx);
     let refundedAt = refund?.createdAt ?? now.toISOString();
     if (!refund) {
       // Con los reintegros apagados (MP_REFUNDS=0) no sale plata.
@@ -191,15 +213,16 @@ async function settleRefund(order, id, entry, deps, now, res, claimed) {
         return;
       }
     }
-    if (refund?.id != null) claimed.add(String(refund.id));
-    cur = await finishRefund(db, order.id, id, e.approvedAt, (x) => refundedEntry(x, refund, refundedAt));
+    // Devuelto y ligado en una transacción; si el reembolso ya es de otra devolución → a_mano.
+    cur = await finishRefunded(db, order.id, id, e.approvedAt, refund, refundedAt);
     e = cur?.mpRefunds?.[id];
     if (e?.status !== 'devuelto') return;
+    if (e.refundId != null) ctx.claimed.add(String(e.refundId));
     res.refunds.refunded += 1;
   }
-  // Devuelto sin el pago de Odoo ni el aviso: se paga la nota de crédito (una vez).
+  // Devuelto sin el pago de Odoo ni el aviso: se paga la nota de crédito (una vez, con marca).
   if (e?.status === 'devuelto' && e.odooPaymentId == null && !e.odooWarning) {
-    cur = await payRefundAndSave(db, cur, id, payRefundInOdoo);
+    cur = await payRefundAndSave(db, cur, id, payRefundInOdoo, now);
     e = cur?.mpRefunds?.[id];
   }
   // Conciliación (MP_RECONCILE=1): la línea negativa del extracto contra el pago de Odoo.
@@ -208,23 +231,25 @@ async function settleRefund(order, id, entry, deps, now, res, claimed) {
     if (!line) return;
     if (!line.isReconciled) await reconcile.reconcileStatementLine({ statementLineId: line.id, paymentId: e.odooPaymentId });
     const at = now.toISOString();
-    await updateRefund(db, order.id, id, (x) => (x.status === 'devuelto' && String(x.odooPaymentId) === String(e.odooPaymentId)
+    const after = await updateRefund(db, order.id, id, (x) => (x.status === 'devuelto' && String(x.odooPaymentId) === String(e.odooPaymentId)
       ? { ...x, status: 'conciliado', reconciledAt: at } : null));
-    res.refunds.reconciled += 1;
+    const saved = after?.mpRefunds?.[id];
+    if (saved?.status === 'conciliado' && saved.reconciledAt === at) res.refunds.reconciled += 1;
   }
 }
 
 async function settleRefunds(deps, now, res) {
   const orders = await deps.refunds.listOpenOrders();
-  // Reembolsos de Mercado Pago que ya son de algún reintegro: no se toman para otro.
+  // Reembolsos ya tomados por reintegros del listado (los cerrados están en pos_mp_refund_links).
   const claimed = new Set(orders.flatMap((o) => Object.values(o.mpRefunds ?? {}).map((r) => r?.refundId))
     .filter((v) => v != null).map(String));
+  const ctx = { db: deps.refunds.db, claimed, orders };
   for (const order of orders) {
     // Solo devoluciones confirmadas (las que quedaron en error no se devuelven).
     if (order.status !== 'confirmado') continue;
     for (const [id, entry] of Object.entries(order.mpRefunds ?? {})) {
       try {
-        await settleRefund(order, id, entry, deps, now, res, claimed);
+        await settleRefund(order, id, entry, deps, now, res, ctx);
       } catch (err) {
         res.errors.push(`${order.number ?? order.id}: ${err.message}`);
       }

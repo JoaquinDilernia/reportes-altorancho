@@ -754,3 +754,87 @@ test('reconcileOrder: cobro refunded cubierto por un reintegro del POS → no pa
   await runMpCycle(cb.deps, new Date('2026-12-16T10:00:00-03:00'));
   assert.equal(cb.saved.get('o1').mp['transferencia:#1'].status, 'devuelto');
 });
+
+// ---- Fix round 1: un reembolso para una sola devolución; un solo pago en Odoo ----
+const links = async (db) => Object.fromEntries((await db.collection('pos_mp_refund_links').get()).docs.map((d) => [d.id, d.data()]));
+
+test('runMpCycle: refundPayment devuelve un reembolso ya ligado a otra devolución → a_mano, sin pagar en Odoo', async () => {
+  const payRefundInOdoo = refundOdoo();
+  const { db, deps, read } = await refundDeps({ r1: refundOrder() }, { payRefundInOdoo });
+  await db.collection('pos_mp_refund_links').doc('r-99').set({ orderId: 'r0', paymentId: '555' });
+  await runMpCycle(deps, refundNow);
+  const e = (await read('r1')).mpRefunds['555'];
+  assert.equal(e.status, 'a_mano');
+  assert.equal(e.reason, 'El reembolso de Mercado Pago ya es de otra devolución');
+  assert.deepEqual(payRefundInOdoo.calls, []);
+  assert.equal((await links(db))['r-99'].orderId, 'r0');
+});
+
+test('runMpCycle: devuelto liga el reembolso; uno ya ligado (devolución conciliada, fuera del listado) no se toma', async () => {
+  const mp = refundMp({ pay: mpRefundPayment({ refunds: [{ id: 'r-77', amount: 15000, createdAt: '2026-12-16T15:00:03.000Z', status: 'approved' }] }) });
+  const { db, deps, read } = await refundDeps({
+    r0: refundOrder({ number: 'BL-R-0000', mpRefundOpen: false, mpRefunds: { 555: refundEntry({ status: 'conciliado', refundId: 'r-77' }) } }),
+    r1: refundOrder(),
+  }, { mp });
+  await db.collection('pos_mp_refund_links').doc('r-77').set({ orderId: 'r0', paymentId: '555' });
+  await runMpCycle(deps, refundNow);
+  assert.deepEqual(mp.calls, [['getPayment', '555'], ['refundPayment', '555', 15000, 'pos-refund-r1-555']]);
+  assert.equal((await read('r1')).mpRefunds['555'].refundId, 'r-99');
+  assert.equal((await links(db))['r-99'].orderId, 'r1');
+});
+
+test('runMpCycle: dos candidatos, o otra devolución del mismo pago y monto devolviéndose → refundPayment con su propia clave', async () => {
+  const two = refundMp({ pay: mpRefundPayment({ refunds: [
+    { id: 'r-77', amount: 15000, createdAt: '2026-12-16T15:00:03.000Z', status: 'approved' },
+    { id: 'r-78', amount: 15000, createdAt: '2026-12-16T15:00:09.000Z', status: 'approved' },
+  ] }) });
+  const a = await refundDeps({ r1: refundOrder() }, { mp: two });
+  await runMpCycle(a.deps, refundNow);
+  assert.deepEqual(two.calls.map(([c]) => c), ['getPayment', 'refundPayment']);
+  assert.equal((await a.read('r1')).mpRefunds['555'].refundId, 'r-99');
+
+  const one = refundMp({ pay: mpRefundPayment({ refunds: [{ id: 'r-77', amount: 15000, createdAt: '2026-12-16T15:00:03.000Z', status: 'approved' }] }) });
+  const b = await refundDeps({
+    r1: refundOrder(),
+    // Otra devolución del mismo pago y monto, aprobada recién (administración espera a Mercado Pago).
+    r2: refundOrder({ number: 'BL-R-0002', mpRefunds: { 555: refundEntry({ approvedAt: '2026-12-16T15:09:30.000Z' }) } }),
+  }, { mp: one });
+  await runMpCycle(b.deps, refundNow);
+  assert.deepEqual(one.calls, [['getPayment', '555'], ['refundPayment', '555', 15000, 'pos-refund-r1-555']]);
+});
+
+test('runMpCycle: un reembolso de más de 60 segundos antes de la aprobación no se toma', async () => {
+  const mp = refundMp({ pay: mpRefundPayment({ refunds: [{ id: 'r-70', amount: 15000, createdAt: '2026-12-16T14:58:30.000Z', status: 'approved' }] }) });
+  const { deps, read } = await refundDeps({ r1: refundOrder() }, { mp });
+  await runMpCycle(deps, refundNow);
+  assert.deepEqual(mp.calls.map(([c]) => c), ['getPayment', 'refundPayment']);
+  assert.equal((await read('r1')).mpRefunds['555'].refundId, 'r-99');
+});
+
+test('runMpCycle: aprobación pagando en Odoo (odooPayingAt reciente) → la tarea no llama a payRefundInOdoo; vencido (más de 5 min) sí', async () => {
+  const payRefundInOdoo = refundOdoo();
+  const { deps, read } = await refundDeps({
+    r1: refundOrder({ mpRefunds: { 555: refundEntry({ status: 'devuelto', refundId: 'r-77', odooPayingAt: '2026-12-16T15:09:00.000Z' }) } }),
+    r2: refundOrder({ number: 'BL-R-0002', mpRefunds: { 556: refundEntry({ status: 'devuelto', refundId: 'r-78', odooPayingAt: '2026-12-16T15:04:00.000Z' }) } }),
+  }, { payRefundInOdoo });
+  await runMpCycle(deps, refundNow);
+  assert.deepEqual(payRefundInOdoo.calls, [['BL-R-0002', '556', 'devuelto']]);
+  assert.equal((await read('r1')).mpRefunds['555'].odooPaymentId, undefined);
+  const e2 = (await read('r2')).mpRefunds['556'];
+  assert.equal(e2.odooPaymentId, 901);
+  assert.equal(e2.odooPayingAt, undefined, 'con el resultado se saca la marca');
+});
+
+test('runMpCycle: si la conciliación no se guarda (el reintegro cambió mientras tanto) no se cuenta', async () => {
+  const fake = fakeRefundReconcile({ 555: { id: 8, amount: -15000, isReconciled: false } });
+  const { db, deps, read } = await refundDeps({
+    r1: refundOrder({ mpRefunds: { 555: refundEntry({ status: 'devuelto', refundId: 'r-555', refundAmount: 15000, odooPaymentId: 901, odooWarning: null }) } }),
+  }, { reconcile: fake.reconcile });
+  fake.reconcile.reconcileStatementLine = async () => {
+    const cur = (await db.collection('pos_orders').doc('r1').get()).data();
+    await db.collection('pos_orders').doc('r1').update({ mpRefunds: { 555: { ...cur.mpRefunds['555'], odooPaymentId: 999 } } });
+  };
+  const res = await runMpCycle(deps, refundNow);
+  assert.equal(res.refunds, undefined);
+  assert.equal((await read('r1')).mpRefunds['555'].status, 'devuelto');
+});

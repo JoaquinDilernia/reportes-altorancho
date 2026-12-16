@@ -65,10 +65,41 @@ export function updateRefund(db, orderId, key, apply) {
     const cur = snap.exists ? { id: orderId, ...snap.data() } : null;
     const next = apply(refundEntryOf(cur, key));
     if (!next) return cur;
-    const mpRefunds = { ...cur.mpRefunds, [key]: next };
-    const mpRefundOpen = computeMpRefundOpen(mpRefunds);
-    tx.update(ref, { mpRefunds, mpRefundOpen, updatedAt: new Date() });
-    return { ...cur, mpRefunds, mpRefundOpen };
+    return writeRefund(tx, ref, cur, key, next);
+  });
+}
+
+function writeRefund(tx, ref, cur, key, next) {
+  const mpRefunds = { ...cur.mpRefunds, [key]: next };
+  const mpRefundOpen = computeMpRefundOpen(mpRefunds);
+  tx.update(ref, { mpRefunds, mpRefundOpen, updatedAt: new Date() });
+  return { ...cur, mpRefunds, mpRefundOpen };
+}
+
+// Reembolsos de Mercado Pago ya tomados: `pos_mp_refund_links/{refundId}` = { orderId, paymentId }.
+// Un reembolso cuenta para una sola devolución (aunque esa devolución ya esté cerrada).
+export const MP_REFUND_LINKS = 'pos_mp_refund_links';
+export const REFUND_TAKEN = 'El reembolso de Mercado Pago ya es de otra devolución';
+
+// Devolviendo → devuelto con el reembolso, ligándolo en la misma transacción (solo si
+// sigue devolviendo con esta aprobación). Si el reembolso ya es de otra devolución → a_mano.
+export function finishRefunded(db, orderId, key, approvedAt, refund, refundedAt) {
+  const ref = db.collection(ORDERS).doc(orderId);
+  const refundId = refund?.id != null ? String(refund.id) : null;
+  const linkRef = refundId ? db.collection(MP_REFUND_LINKS).doc(refundId) : null;
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const link = linkRef ? await tx.get(linkRef) : null;
+    const cur = snap.exists ? { id: orderId, ...snap.data() } : null;
+    const e = refundEntryOf(cur, key);
+    if (e.status !== 'devolviendo' || e.approvedAt !== approvedAt) return cur;
+    const owner = link?.exists ? link.data() : null;
+    if (owner && (owner.orderId !== orderId || String(owner.paymentId) !== String(key))) {
+      const { error: _e, ...base } = e;
+      return writeRefund(tx, ref, cur, key, { ...base, status: 'a_mano', reason: REFUND_TAKEN });
+    }
+    if (linkRef && !owner) tx.set(linkRef, { orderId, paymentId: String(key), createdAt: new Date() });
+    return writeRefund(tx, ref, cur, key, refundedEntry(e, refund, refundedAt));
   });
 }
 
@@ -95,16 +126,30 @@ export function refundedEntry(e, refund, refundedAt) {
 
 // Paga la nota de crédito en Odoo (nunca tira ni deshace la devolución) y guarda
 // el pago o el aviso en el reintegro, si sigue devuelto.
-export async function payRefundAndSave(db, order, paymentId, payInOdoo) {
+// Mientras uno paga en Odoo (odooPayingAt de hace menos de esto) nadie más lo intenta.
+export const ODOO_PAYING_LEASE_MS = 5 * 60_000;
+
+export async function payRefundAndSave(db, order, paymentId, payInOdoo, now = new Date()) {
+  // Marca en una transacción: solo uno paga (la búsqueda por memo de Odoo no es atómica).
+  const stamp = new Date(now).toISOString();
+  const leased = await updateRefund(db, order.id, paymentId, (e) => {
+    if (e.status !== 'devuelto' || e.odooPaymentId != null || e.odooWarning) return null;
+    const paying = Date.parse(e.odooPayingAt);
+    if (paying && new Date(now).getTime() - paying < ODOO_PAYING_LEASE_MS) return null;
+    return { ...e, odooPayingAt: stamp };
+  });
+  if (leased?.mpRefunds?.[paymentId]?.odooPayingAt !== stamp) return leased;
   let odoo;
   try {
     odoo = await payInOdoo(order, paymentId);
   } catch (err) {
     odoo = { odooPaymentIds: [], warning: `No se pudo registrar en Odoo: ${err.message}` };
   }
-  return updateRefund(db, order.id, paymentId, (e) => (e.status !== 'devuelto' ? null : {
-    ...e, odooPaymentId: odoo?.odooPaymentIds?.[0] ?? null, odooWarning: odoo?.warning ?? null,
-  }));
+  return updateRefund(db, order.id, paymentId, (e) => {
+    if (e.status !== 'devuelto') return null;
+    const { odooPayingAt: _p, ...base } = e;
+    return { ...base, odooPaymentId: odoo?.odooPaymentIds?.[0] ?? null, odooWarning: odoo?.warning ?? null };
+  });
 }
 
 // Administración aprueba: el POS devuelve el reintegro por Mercado Pago al mismo pago.
@@ -155,7 +200,7 @@ export async function approveRefund(orderId, { paymentId } = {}, user, deps = {}
     return toManual(rejectedReason(err));
   }
   const refundedAt = new Date().toISOString();
-  const done = await finishRefund(db, orderId, id, approvedAt, (e) => refundedEntry(e, refund, refundedAt));
+  const done = await finishRefunded(db, orderId, id, approvedAt, refund, refundedAt);
   if (done.mpRefunds?.[id]?.status !== 'devuelto') return done;
 
   // 4. Pago de la nota de crédito en Odoo (nunca deshace la devolución).

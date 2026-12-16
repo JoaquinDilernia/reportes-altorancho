@@ -74,7 +74,7 @@ test('approveRefund: Odoo sin pago (aviso) o con error → devuelto igual; el av
   assert.equal(e1.odooPaymentId, null);
   assert.match(e1.odooWarning, /Sin nota de crédito/);
   const failing = async () => { throw new Error('Odoo caído'); };
-  await approveRefund('r2', { paymentId: '555' }, admin, { db, mp: fakeMp(), payRefundInOdoo: failing });
+  await approveRefund('r2', { paymentId: '555' }, admin, { db, mp: fakeMp({ refund: { id: 'r-78', amount: 15000, status: 'approved' } }), payRefundInOdoo: failing });
   const e2 = (await readOrder(db, 'r2')).mpRefunds['555'];
   assert.equal(e2.status, 'devuelto', 'un error de Odoo no deshace el reintegro');
   assert.match(e2.odooWarning, /Odoo caído/);
@@ -268,4 +268,19 @@ test('approveRefund: monto 0, negativo o no numérico → a_mano "Monto inválid
     assert.equal(e.reason, 'Monto inválido');
     assert.equal(payRefundInOdoo.calls.length, 0);
   }
+});
+
+test('approveRefund: el reembolso queda ligado a la devolución; si Mercado Pago devuelve uno ya de otra devolución → a_mano', async () => {
+  const db = await seed({ r1: ret(), r2: ret({ number: 'BL-R-0002' }) });
+  const payRefundInOdoo = odooOk();
+  await approveRefund('r1', { paymentId: '555' }, admin, { db, mp: fakeMp(), payRefundInOdoo });
+  const link = (await db.collection('pos_mp_refund_links').doc('r-77').get()).data();
+  assert.equal(link.orderId, 'r1');
+  assert.equal(link.paymentId, '555');
+  // r2 recibe el mismo reembolso r-77 (no debería pasar con claves distintas, pero no se cuenta dos veces).
+  await approveRefund('r2', { paymentId: '555' }, admin, { db, mp: fakeMp(), payRefundInOdoo });
+  const e2 = (await readOrder(db, 'r2')).mpRefunds['555'];
+  assert.equal(e2.status, 'a_mano');
+  assert.equal(e2.reason, 'El reembolso de Mercado Pago ya es de otra devolución');
+  assert.deepEqual(payRefundInOdoo.calls, [['BL-R-0001', '555', 'devuelto']], 'Odoo se paga una sola vez');
 });
