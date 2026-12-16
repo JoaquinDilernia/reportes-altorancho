@@ -291,12 +291,15 @@ export function computeMoney({ kind, returnLines = [], newLines = [], shippingCh
 export function buildOdooNoteLines(request) {
   const r = request || {};
   const mode = r.logistics?.mode;
-  const ours = mode === 'retiro_domicilio' || mode === 'logistica_paga_cliente';
-  const external = mode === 'envio_cliente';
+  // Interior (fuera de AMBA): no llega nuestra logística, va por transporte
+  // externo y Logística arma la etiqueta.
+  const interior = r.customer?.zone === 'interior';
+  const ours = !interior && (mode === 'retiro_domicilio' || mode === 'logistica_paga_cliente');
+  const external = interior || mode === 'envio_cliente';
   const label = str(r.reasonLabel) || str(r.reason);
   const long = [
     str(r.reasonNote), 'CAMBIO PEDIDO ORIGINAL', str(r.purchase?.ref),
-    ours ? 'ENVIO NUESTRO' : external ? 'ENVIO NUBE' : '',
+    ours ? 'ENVIO NUESTRO' : interior ? 'ENVIO EXTERNO' : external ? 'ENVIO NUBE' : '',
     str(r.customer?.name), str(r.customer?.phone),
     r.customer?.address ? `Dirección: ${str(r.customer.address)}` : '',
   ].filter(Boolean).join(' ');

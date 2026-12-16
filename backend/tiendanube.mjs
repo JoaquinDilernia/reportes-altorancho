@@ -124,6 +124,8 @@ export async function findOrderByNumber(number, req = request) {
       identification: o.contact_identification || c.identification || '',
     },
     shippingAddress: shippingAddressString(o.shipping_address),
+    shippingZip: o.shipping_address?.zipcode ? String(o.shipping_address.zipcode).trim() : '',
+    shippingProvince: o.shipping_address?.province ? String(o.shipping_address.province).trim() : '',
   };
 }
 

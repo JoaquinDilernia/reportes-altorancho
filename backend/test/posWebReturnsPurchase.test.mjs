@@ -80,7 +80,7 @@ test('findOrderByNumber: match exacto, mapeo y 404 como null', async () => {
   assert.match(urls[0], /orders\?q=123456&per_page=50&fields=/);
   assert.deepEqual(o, { id: 2, number: '123456', createdAt: '2026-11-20T10:00:00-0300',
     customer: { name: 'Ana', email: 'a@x.com', phone: '11', identification: '30' },
-    shippingAddress: 'Calle 12, Loc, CABA, BA (1000)' });
+    shippingAddress: 'Calle 12, Loc, CABA, BA (1000)', shippingZip: '1000', shippingProvince: 'BA' });
   assert.equal(await findOrderByNumber('55555', async () => ({ data: orders })), null);
   assert.equal(await findOrderByNumber('55555', async () => { throw new Error('Tiendanube API error 404: Last page is 0'); }), null);
   await assert.rejects(findOrderByNumber('55555', async () => { throw new Error('Tiendanube API error 500: x'); }), /500/);

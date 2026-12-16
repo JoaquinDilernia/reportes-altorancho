@@ -7,6 +7,18 @@ import { resolveWebPurchase, resolveReturnLine } from './posWebReturnsPurchase.m
 const CUSTOMER_FIELDS = ['name', 'phone', 'email', 'doc', 'address', 'zone'];
 const nonEmpty = (v) => typeof v === 'string' && v.trim() !== '';
 
+// Zona según la dirección de envío del pedido: códigos postales 1000-1999 son
+// CABA y el Gran Buenos Aires (AMBA); el resto del país, interior. Sin código
+// postal, por la provincia. null si no se puede saber.
+export function zoneFromShipping({ zip, province } = {}) {
+  const cp = String(zip ?? '').match(/\d{4}/)?.[0];
+  if (cp) return Number(cp) >= 1000 && Number(cp) <= 1999 ? 'amba' : 'interior';
+  const p = String(province ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  if (!p) return null;
+  if (/capital|caba|ciudad autonoma|buenos aires/.test(p)) return 'amba';
+  return 'interior';
+}
+
 const defaultResolve = (n, opts) => resolveWebPurchase(n, undefined, opts);
 
 // excludeRequestId: al editar, la propia solicitud no cuenta contra sí misma.
@@ -28,6 +40,8 @@ export async function buildDraftFromInput(input, { channel, settings, now = new 
     name: tn?.customer?.name ?? '', phone: tn?.customer?.phone ?? '', email: tn?.customer?.email ?? '',
     doc: tn?.customer?.identification ?? '', address: tn?.shippingAddress ?? '',
   };
+  const zone = zoneFromShipping({ zip: tn?.shippingZip, province: tn?.shippingProvince });
+  if (zone) customer.zone = zone;
   for (const k of CUSTOMER_FIELDS) if (nonEmpty(i.customer?.[k])) customer[k] = i.customer[k];
   const lg = i.logistics || {};
   const draft = {

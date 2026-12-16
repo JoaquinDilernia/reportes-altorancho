@@ -266,3 +266,24 @@ test('validateDraft: cambio por el mismo producto carga el reemplazo solo', () =
     requestedNewLines: [{ name: 'Lámpara LED inalámbrica metal forma cúpula celeste', qty: 1 }] }), { settings });
   assert.deepEqual(devol.newLines, []);
 });
+
+test('zona según el envío del pedido: CP 1000-1999 AMBA, resto interior; sin CP por provincia', async () => {
+  const { zoneFromShipping } = await import('../posWebReturnsDraft.mjs');
+  assert.equal(zoneFromShipping({ zip: '4401', province: 'Salta' }), 'interior');
+  assert.equal(zoneFromShipping({ zip: '1642', province: 'Buenos Aires' }), 'amba');
+  assert.equal(zoneFromShipping({ zip: 'C1425', province: 'Capital Federal' }), 'amba');
+  assert.equal(zoneFromShipping({ zip: '7600', province: 'Buenos Aires' }), 'interior');
+  assert.equal(zoneFromShipping({ province: 'Córdoba' }), 'interior');
+  assert.equal(zoneFromShipping({ province: 'Ciudad Autónoma de Buenos Aires' }), 'amba');
+  assert.equal(zoneFromShipping({}), null);
+});
+
+test('nota de Odoo: retiro en el interior va como ENVIO EXTERNO (transporte externo)', () => {
+  const base = { reasonLabel: 'Falla', purchase: { ref: '64798' }, logistics: { mode: 'retiro_domicilio' } };
+  const amba = buildOdooNoteLines({ ...base, customer: { zone: 'amba' } });
+  assert.ok(amba.includes('ENVIO NUESTRO'));
+  const interior = buildOdooNoteLines({ ...base, customer: { zone: 'interior' } });
+  assert.ok(interior.includes('ENVIO EXTERNO'));
+  assert.ok(!interior.includes('ENVIO NUESTRO'));
+  assert.match(interior.at(-1), /ENVIO EXTERNO/);
+});
