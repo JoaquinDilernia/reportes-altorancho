@@ -429,10 +429,17 @@ export async function saveSettings(input, db) {
   clearConfigCache();
 }
 
+// Lo que se guarda de un medio. Ajustes no manda la moneda y el guardado pisa
+// el documento: Efectivo USD siempre queda en dólares (si no, cobraría en pesos).
+export function paymentMethodData(id, input) {
+  const { id: _omit, ...data } = input;
+  return id === USD_METHOD_ID ? { ...data, currency: 'USD' } : data;
+}
+
 export async function savePaymentMethod(id, input) {
   const errors = validatePaymentMethod(input, id);
   if (errors.length) throw new Error(errors.join('; '));
-  const { id: _omit, ...data } = input;
+  const data = paymentMethodData(id, input);
   await getDb().collection(PAYMENT_METHODS).doc(id).set({ ...data, updatedAt: new Date() });
   clearConfigCache();
 }

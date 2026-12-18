@@ -309,6 +309,14 @@ test('validatePaymentMethod: solo Efectivo USD puede ser en dólares', async () 
   await assert.rejects(savePaymentMethod('efectivo', { ...noId, currency: 'USD' }), /Solo Efectivo USD puede ser en dólares/);
 });
 
+test('paymentMethodData: Ajustes no manda la moneda → Efectivo USD sigue en dólares y el resto en pesos', async () => {
+  const { paymentMethodData } = await import('../posConfig.mjs');
+  const form = { id: 'x', label: 'Efectivo USD', discountPct: 25, odooName: 'Efectivo', odooJournal: null, operation: null, details: [], order: 1.5, active: true };
+  const { id: _formId, ...formNoId } = form;
+  assert.deepEqual(paymentMethodData(USD_METHOD_ID, form), { ...formNoId, currency: 'USD' });
+  assert.equal(paymentMethodData('efectivo', { ...form, label: 'Efectivo' }).currency, undefined);
+});
+
 test('usdJournals: diarios de dólares por defecto, validados y elegidos según la factura', () => {
   const s = withSettingsDefaults({});
   assert.deepEqual(s.usdJournals, { internal: 45, fiscal: 71 });
