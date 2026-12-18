@@ -197,21 +197,25 @@ test('lateMovementError: a una caja aprobada (o aprobándose) ya no se le agrega
   assert.equal(lateMovementError({ status: 'cerrada', approval: { status: 'error' } }), null);
 });
 
-test('computeCashSummary: dólares esperados por caja; el vuelto resta de los pesos; anuladas no suman', () => {
+// Decisión 18/12/2026: los dólares van a una caja aparte que no se cuenta ni
+// se cierra: no se tocan y se mandan siempre completos a administración.
+test('computeCashSummary: caja en dólares aparte (ventas con y sin factura + ingresos en dólares); el vuelto resta de los pesos; anuladas no suman', () => {
   const usdOrder = (usd, change, total, over = {}) => order([{ methodId: 'efectivo_usd', detailId: null, amount: total, usd, change, rate: 1665 }], total, over);
   const orders = [
     usdOrder(40, 16600, 50000, { invoiceMode: 'fiscal' }),
     usdOrder(20, 0, 33300, { invoiceMode: 'internal' }),
     usdOrder(99, 0, 1, { invoiceMode: 'internal', status: 'anulado', odooOrderId: 7 }),
   ];
-  const s = computeCashSummary(orders, { openingCash: 0, countedUsdByBox: { fiscal: 39, internal: 20 }, movements: [] });
-  assert.deepEqual(s.usdByBox.fiscal, { expected: 40, counted: 39, difference: -1 });
-  assert.deepEqual(s.usdByBox.internal, { expected: 20, counted: 20, difference: 0 });
+  const movements = [
+    { id: 'u1', type: 'ingreso_usd', usdAmount: 100, rate: 1100, amount: 110000 },
+    { id: 'u2', type: 'ingreso_usd', usdAmount: 5, rate: 1100, amount: 5500, voidedAt: new Date() },
+  ];
+  const s = computeCashSummary(orders, { openingCash: 0, movements });
+  assert.deepEqual(s.usdBox, { fromSales: { fiscal: 40, internal: 20 }, movements: 100, total: 160 });
+  assert.equal(s.usdByBox, undefined);
   assert.equal(s.byBox.fiscal.expected, -16600);
   assert.equal(s.byBox.internal.expected, 0);
   assert.equal(s.expectedCash, -16600);
-  const sin = computeCashSummary(orders, { openingCash: 0, movements: [] });
-  assert.deepEqual(sin.usdByBox.fiscal, { expected: 40, counted: null, difference: null });
 });
 
 test('computeCashSummary: venta mixta Efectivo USD + crédito → los dólares aparte y la caja de pesos no cambia', () => {
@@ -220,8 +224,7 @@ test('computeCashSummary: venta mixta Efectivo USD + crédito → los dólares a
     { methodId: 'credito', detailId: '3', amount: 20000 },
   ], 50000, { invoiceMode: 'fiscal' });
   const s = computeCashSummary([mixed], { openingCash: 0, movements: [] });
-  assert.deepEqual(s.usdByBox.fiscal, { expected: 18.02, counted: null, difference: null });
-  assert.deepEqual(s.usdByBox.internal, { expected: 0, counted: null, difference: null });
+  assert.deepEqual(s.usdBox, { fromSales: { fiscal: 18.02, internal: 0 }, movements: 0, total: 18.02 });
   assert.equal(s.byBox.fiscal.expected, 0);
   assert.equal(s.byBox.internal.expected, 0);
   assert.equal(s.expectedCash, 0);

@@ -31,7 +31,7 @@ export function planCashClose(session, orders, { locale, settings, decisions = {
   const summary = computeCashSummary(orders, {
     openingCash: session.openingCash ?? 0, openingByBox: session.openingByBox ?? null,
     countedCash: session.countedCash ?? null, countedByBox: session.countedByBox ?? null, sentByBox: session.sentByBox ?? null,
-    countedUsdByBox: session.countedUsdByBox ?? null, movements,
+    movements,
   });
   const journalOf = { fiscal: locale?.cashJournalId ?? null, internal: locale?.internalCashJournalId ?? null };
   const date = argDay(session.closedAt);
