@@ -412,6 +412,7 @@ router.get('/cash/sessions/:id/export', ...cajas, async (req, res) => {
     const { filename, csv } = await exportCashSession(req.params.id, req.posUser);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
     res.send(csv);
   } catch (err) {
     const status = statusOf(err);
