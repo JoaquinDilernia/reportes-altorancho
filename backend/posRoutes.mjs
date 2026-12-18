@@ -22,6 +22,7 @@ import { findPartnerForLookup, listOdooOptions, listArStates, matchArStateId } f
 import { lookupArca } from './posArca.mjs';
 import * as cash from './posCash.mjs';
 import * as cashClose from './posCashClose.mjs';
+import { previewSessionMp } from './posMpSessionPreview.mjs';
 import { computePosStats, monthsBetween } from './posStats.mjs';
 import { fetchProductImage } from './odoo.mjs';
 import { getDb } from './firestore.mjs';
@@ -407,6 +408,7 @@ router.get('/cash/sessions', ...cajas, handle((req) => cash.listCashSessions(sco
 // Cobros etapa 2: cualquier admin aprueba la caja cerrada y el cierre se manda a Odoo.
 router.post('/cash/sessions/:id/preview', ...admins, handle((req) => cashClose.previewCashClose(req.params.id, req.body?.decisions)));
 router.post('/cash/sessions/:id/approve', ...admins, handle((req) => cashClose.approveCashSession(req.params.id, req.body?.decisions, req.posUser.name)));
+router.get('/cash/sessions/:id/mp-preview', ...admins, handle((req) => previewSessionMp(req.params.id)));
 router.post('/cash/sessions/:id/approve-mp', ...admins, handle((req) => cashClose.approveCashSessionMp(req.params.id, req.posUser.name)));
 
 // ---- Admin ----
