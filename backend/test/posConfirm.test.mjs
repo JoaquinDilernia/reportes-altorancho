@@ -662,22 +662,26 @@ test('payInvoiceStep: venta interna sin cobro directo → el aviso nombra la caj
 });
 
 // ---- Cobro en dólares (Efectivo USD) ----
-const FX = { rate: 1665, compra: 1650, venta: 1680, source: 'dolarapi', date: '2026-12-09' };
+// Decisión 18/12/2026: el cobro va a Odoo EN PESOS (convertido con la cotización
+// que cargó la caja) al diario de dólares del modo, con método Manual (queda en
+// Recibos pendientes); así no hace falta cotización en Odoo. El vuelto sale en
+// pesos de la caja de pesos del modo.
+const FX = { rate: 1665, source: 'manual', date: '2026-12-09' };
 const usdCtx = () => ({ ...payCtx(), settings: DEFAULT_SETTINGS });
 // USD 40 a 1665 = $ 66.600 por una factura de $ 50.000: vuelto $ 16.600.
 const usdOrder = (over = {}) => ({
   id: 'o1', number: 'LL-0030', totals: { total: 50000, collect: 50000 }, fx: FX,
   payments: [{ methodId: 'efectivo_usd', detailId: null, amount: 50000, usd: 40, change: 16600, rate: 1665 }], ...over,
 });
-function usdDeps({ residual = 50000, odooRate = 1665, ...over } = {}) {
+function usdDeps({ residual = 50000, ...over } = {}) {
   const calls = [];
   const deps = {
     readInvoiceResidual: async () => residual,
     registerInvoicePayment: async (id, vals) => { calls.push(['pay', id, vals]); },
     registerChangePayment: async (vals) => { calls.push(['vuelto', vals]); return 900; },
     findDirectPaymentMethodLineId: async (journalId, type = 'inbound') => { calls.push(['line', journalId, type]); return 500 + journalId; },
-    readOdooUsdRate: async (date) => { calls.push(['readRate', date]); return odooRate; },
-    writeOdooUsdRate: async (date, rate) => { calls.push(['writeRate', date, rate]); return 77; },
+    readOdooUsdRate: async () => { throw new Error('no debería leer la cotización de Odoo'); },
+    writeOdooUsdRate: async () => { throw new Error('no debería escribir la cotización en Odoo'); },
     findAccountIdsByCode: async (codes) => { calls.push(['accounts', codes]); return { '4.2.1.01.020': 140 }; },
     saveOdooPayments: async (id, done) => { calls.push(['save', structuredClone(done)]); },
     ...over,
@@ -686,25 +690,30 @@ function usdDeps({ residual = 50000, odooRate = 1665, ...over } = {}) {
 }
 const only = (calls, name) => calls.filter((c) => c[0] === name);
 
-test('planInvoicePayments: Efectivo USD → diario de dólares, en USD, con los pesos y el vuelto', () => {
+test('planInvoicePayments: Efectivo USD → diario de dólares del modo, en pesos (lo entregado: aplicado + vuelto)', () => {
   const plan = planInvoicePayments(usdOrder(), usdCtx().methodsById, DEFAULT_LOCALES[0], DEFAULT_SETTINGS);
-  assert.deepEqual(plan, [{ key: 'efectivo_usd:', label: 'Efectivo USD', journalId: 71, currencyId: 2, amount: 40, pesos: 50000, change: 16600 }]);
+  assert.deepEqual(plan, [{
+    key: 'efectivo_usd:', label: 'Efectivo USD', journalId: 71, currencyId: 20, usdPayment: true,
+    amount: 66600, pesos: 50000, change: 16600, usd: 40, rate: 1665,
+  }]);
   assert.equal(planInvoicePayments(usdOrder({ invoiceMode: 'internal' }), usdCtx().methodsById, DEFAULT_LOCALES[0], DEFAULT_SETTINGS)[0].journalId, 45);
 });
 
-test('payInvoiceStep: USD con factura → cobro en USD en la caja 71 y vuelto en pesos desde la caja con factura', async () => {
+test('payInvoiceStep: USD con factura → cobro en pesos en la caja 71 (Manual) y vuelto en pesos desde la caja con factura', async () => {
   const { calls, deps } = usdDeps();
   assert.deepEqual(await payInvoiceStep(usdOrder(), 400, usdCtx(), deps), []);
   const [[, invoiceId, pay]] = only(calls, 'pay');
   assert.equal(invoiceId, 400);
-  assert.deepEqual(pay, { journalId: 71, currencyId: 2, amount: 40, date: '2026-12-09', memo: 'LL-0030 · Efectivo USD', paymentMethodLineId: 571, writeoff: null });
+  assert.deepEqual(pay, {
+    journalId: 71, currencyId: 20, amount: 66600, date: '2026-12-09', memo: 'LL-0030 · Efectivo USD · USD 40 a $ 1.665', paymentMethodLineId: null, writeoff: null,
+  });
   assert.deepEqual(only(calls, 'vuelto'), [['vuelto', {
     partnerId: null, journalId: 54, amount: 16600, date: '2026-12-09', memo: 'LL-0030 · Vuelto en pesos', paymentMethodLineId: 554, invoiceId: 400,
   }]]);
-  assert.deepEqual(only(calls, 'line'), [['line', 71, 'inbound'], ['line', 54, 'outbound']]);
-  assert.deepEqual(only(calls, 'writeRate'), []);
+  // El cobro USD no busca cobro directo (las cuentas de 45/71 solo aceptan dólares).
+  assert.deepEqual(only(calls, 'line'), [['line', 54, 'outbound']]);
   assert.deepEqual(only(calls, 'save').at(-1)[1], {
-    'efectivo_usd:': { journalId: 71, currencyId: 2, amount: 40, pesos: 50000, paymentId: null },
+    'efectivo_usd:': { journalId: 71, currencyId: 20, amount: 66600, pesos: 50000, usd: 40, rate: 1665, paymentId: null },
     vuelto: { journalId: 54, amount: 16600, paymentId: 900 },
   });
 });
@@ -716,64 +725,33 @@ test('payInvoiceStep: USD en venta interna → caja 45 y vuelto desde la caja si
   assert.equal(only(calls, 'vuelto')[0][1].journalId, 33);
 });
 
-test('payInvoiceStep: Odoo con otra cotización → no registra el cobro USD ni el vuelto y avisa', async () => {
-  const { calls, deps } = usdDeps({ odooRate: 1600 });
-  const warnings = await payInvoiceStep(usdOrder(), 400, usdCtx(), deps);
-  assert.deepEqual(warnings, ['Efectivo USD: la cotización de Odoo del 09/12/2026 no es la de la venta (1665): registrá el cobro en dólares a mano y el vuelto de $ 16.600']);
-  assert.deepEqual(only(calls, 'pay'), []);
-  assert.deepEqual(only(calls, 'vuelto'), []);
-  assert.deepEqual(only(calls, 'save'), []);
-});
-
-test('payInvoiceStep: Odoo sin cotización del día → la escribe y cobra; si no puede, avisa', async () => {
-  const ok = usdDeps({ odooRate: null });
-  assert.deepEqual(await payInvoiceStep(usdOrder(), 400, usdCtx(), ok.deps), []);
-  assert.deepEqual(only(ok.calls, 'writeRate'), [['writeRate', '2026-12-09', 1665]]);
-  assert.equal(only(ok.calls, 'pay').length, 1);
-  const fail = usdDeps({ odooRate: null, writeOdooUsdRate: async () => { throw new Error('Odoo ya tiene otra'); } });
-  const warnings = await payInvoiceStep(usdOrder(), 400, usdCtx(), fail.deps);
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /registrá el cobro en dólares a mano/);
-  assert.deepEqual(only(fail.calls, 'pay'), []);
-});
-
 test('payInvoiceStep: reintento con el cobro USD y el vuelto ya registrados → no llama a nada', async () => {
   const { calls, deps } = usdDeps();
-  const odooPayments = { 'efectivo_usd:': { journalId: 71, amount: 40 }, vuelto: { journalId: 54, amount: 16600, paymentId: 900 } };
+  const odooPayments = { 'efectivo_usd:': { journalId: 71, amount: 66600 }, vuelto: { journalId: 54, amount: 16600, paymentId: 900 } };
   assert.deepEqual(await payInvoiceStep(usdOrder({ odooPayments }), 400, usdCtx(), deps), []);
   assert.deepEqual(calls, []);
 });
 
 test('payInvoiceStep: reintento con el cobro USD hecho y el vuelto pendiente → solo el vuelto', async () => {
   const { calls, deps } = usdDeps({ residual: 0 });
-  const odooPayments = { 'efectivo_usd:': { journalId: 71, amount: 40 } };
+  const odooPayments = { 'efectivo_usd:': { journalId: 71, amount: 66600 } };
   assert.deepEqual(await payInvoiceStep(usdOrder({ odooPayments }), 400, usdCtx(), deps), []);
   assert.deepEqual(only(calls, 'pay'), []);
-  assert.deepEqual(only(calls, 'readRate'), []);
   assert.equal(only(calls, 'vuelto').length, 1);
 });
 
-test('payInvoiceStep: USD único sin vuelto con residuo de centavos → diferencia de cambio', async () => {
-  // USD 30,03 × 1665 = $ 49.999,95: quedan $ 0,05 (tolerancia $ 16,65).
+test('payInvoiceStep: USD sin vuelto que no llega justo (USD 30,03 = $ 49.999,95) → cobra lo abierto de la factura, sin diferencia de cambio', async () => {
   const { calls, deps } = usdDeps();
   const order = usdOrder({ payments: [{ methodId: 'efectivo_usd', detailId: null, amount: 50000, usd: 30.03, change: 0, rate: 1665 }] });
   assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
   const pay = only(calls, 'pay')[0][2];
-  assert.equal(pay.amount, 30.03);
-  assert.deepEqual(pay.writeoff, { accountId: 140, label: 'Diferencia de cambio USD' });
-  assert.deepEqual(only(calls, 'accounts'), [['accounts', ['4.2.1.01.020']]]);
+  assert.equal(pay.amount, 50000);
+  assert.equal(pay.writeoff, null);
+  assert.deepEqual(only(calls, 'accounts'), []);
   assert.deepEqual(only(calls, 'vuelto'), []);
 });
 
-test('payInvoiceStep: USD justo sin vuelto → sin diferencia de cambio', async () => {
-  // USD 30 × 1665 = $ 49.950 exactos.
-  const { calls, deps } = usdDeps({ residual: 49950 });
-  const order = usdOrder({ totals: { total: 49950, collect: 49950 }, payments: [{ methodId: 'efectivo_usd', detailId: null, amount: 49950, usd: 30, change: 0, rate: 1665 }] });
-  assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
-  assert.equal(only(calls, 'pay')[0][2].writeoff, null);
-});
-
-test('payInvoiceStep: USD + crédito → el crédito sigue como hoy (diario 35, en pesos)', async () => {
+test('payInvoiceStep: USD + crédito → el crédito sigue como hoy (diario 35) y el USD va último, en pesos', async () => {
   // USD 20 × 1665 = $ 33.300 + crédito $ 16.700 = $ 50.000.
   const { calls, deps } = usdDeps();
   const order = usdOrder({ payments: [
@@ -782,58 +760,26 @@ test('payInvoiceStep: USD + crédito → el crédito sigue como hoy (diario 35, 
   ] });
   assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
   const pays = only(calls, 'pay').map((c) => c[2]);
-  // El cobro USD va siempre último (absorbe los centavos de diferencia).
-  assert.deepEqual(pays.map((p) => [p.journalId, p.currencyId ?? null, p.amount, p.writeoff]), [[35, null, 16700, undefined], [71, 2, 20, null]]);
+  assert.deepEqual(pays.map((p) => [p.journalId, p.currencyId ?? null, p.amount]), [[35, null, 16700], [71, 20, 33300]]);
   assert.equal(pays[0].memo, 'LL-0030 · Tarjeta crédito · op 55');
   assert.deepEqual(only(calls, 'vuelto'), []);
 });
 
-test('payInvoiceStep: USD primero y después un pago chico en pesos → sin diferencia de cambio y el efectivo se registra', async () => {
-  // USD 20 × 1665 = $ 33.300 + efectivo $ 5 = $ 33.305: los $ 5 no son diferencia de cambio.
+test('payInvoiceStep: USD primero y después un pago chico en pesos → el efectivo se registra y el USD cubre el resto', async () => {
   const { calls, deps } = usdDeps({ residual: 33305 });
   const order = usdOrder({ totals: { total: 33305, collect: 33305 }, payments: [
     { methodId: 'efectivo_usd', detailId: null, amount: 33300, usd: 20, change: 0, rate: 1665 },
     { methodId: 'efectivo', detailId: null, amount: 5 },
   ] });
   assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
-  const pays = only(calls, 'pay').map((c) => c[2]);
-  assert.deepEqual(pays.map((p) => [p.journalId, p.amount, p.writeoff ?? null]), [[54, 5, null], [71, 20, null]]);
-  assert.deepEqual(only(calls, 'accounts'), []);
-});
-
-// Factura de $ 50.000: crédito $ 20.000 y el resto en dólares, con el USD cargado primero.
-const usdFirstSplit = (usd) => usdOrder({ payments: [
-  { methodId: 'efectivo_usd', detailId: null, amount: 30000, usd, change: 0, rate: 1665 },
-  { methodId: 'credito', detailId: '3', amount: 20000 },
-] });
-const FX_WRITEOFF = { accountId: 140, label: 'Diferencia de cambio USD' };
-
-test('payInvoiceStep: USD primero y sobran centavos (USD 18,02 = $ 30.003,30) → el crédito entero y el USD último con diferencia de cambio', async () => {
-  const { calls, deps } = usdDeps();
-  assert.deepEqual(await payInvoiceStep(usdFirstSplit(18.02), 400, usdCtx(), deps), []);
-  const pays = only(calls, 'pay').map((c) => c[2]);
-  assert.deepEqual(pays.map((p) => [p.journalId, p.amount, p.writeoff ?? null]), [[35, 20000, null], [71, 18.02, FX_WRITEOFF]]);
-});
-
-test('payInvoiceStep: USD primero y faltan centavos (USD 18,01 = $ 29.986,65) → el crédito entero y el USD último cierra la factura', async () => {
-  const { calls, deps } = usdDeps();
-  assert.deepEqual(await payInvoiceStep(usdFirstSplit(18.01), 400, usdCtx(), deps), []);
-  const pays = only(calls, 'pay').map((c) => c[2]);
-  assert.deepEqual(pays.map((p) => [p.journalId, p.amount, p.writeoff ?? null]), [[35, 20000, null], [71, 18.01, FX_WRITEOFF]]);
+  assert.deepEqual(only(calls, 'pay').map((c) => [c[2].journalId, c[2].amount]), [[54, 5], [71, 33300]]);
 });
 
 test('payInvoiceStep: reintento con el cobro USD en Odoo pero sin guardar (factura cerrada) → no lo repite y registra el vuelto', async () => {
   const { calls, deps } = usdDeps({ residual: 0 });
   assert.deepEqual(await payInvoiceStep(usdOrder({ odooPayments: {} }), 400, usdCtx(), deps), []);
   assert.deepEqual(only(calls, 'pay'), []);
-  assert.deepEqual(only(calls, 'readRate'), []);
   assert.deepEqual(only(calls, 'vuelto').map((c) => c[1].amount), [16600]);
-});
-
-test('payInvoiceStep: Odoo con otra cotización y sin vuelto → el aviso no habla de vuelto', async () => {
-  const { deps } = usdDeps({ odooRate: 1600 });
-  const order = usdOrder({ payments: [{ methodId: 'efectivo_usd', detailId: null, amount: 50000, usd: 30.03, change: 0, rate: 1665 }] });
-  assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), ['Efectivo USD: la cotización de Odoo del 09/12/2026 no es la de la venta (1665): registrá el cobro en dólares a mano']);
 });
 
 test('payInvoiceStep: USD dividido con monto en pesos 0 → no registra el cobro USD', async () => {
@@ -844,7 +790,15 @@ test('payInvoiceStep: USD dividido con monto en pesos 0 → no registra el cobro
   ] });
   assert.deepEqual(await payInvoiceStep(order, 400, usdCtx(), deps), []);
   assert.deepEqual(only(calls, 'pay').map((c) => c[2].journalId), [35]);
-  assert.deepEqual(only(calls, 'readRate'), []);
+});
+
+test('payInvoiceStep: sin diario de dólares en Ajustes → avisa y no cobra', async () => {
+  const { calls, deps } = usdDeps();
+  const ctx = { ...usdCtx(), settings: { ...DEFAULT_SETTINGS, usdJournals: null } };
+  const warnings = await payInvoiceStep(usdOrder(), 400, ctx, deps);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /no tiene diario de cobro/);
+  assert.deepEqual(only(calls, 'pay'), []);
 });
 
 // Cambio de una compra sin factura (diario interno 85 de Las Lomas) que se confirma con factura.
