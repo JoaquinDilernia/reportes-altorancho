@@ -124,6 +124,125 @@ test('readOdooPayment: estado y monto del account.payment; cancelado = state can
   assert.equal(await readOdooPayment(77, fakeOdoo([]).odoo), null);
 });
 
-test('reconcileStatementLine: pendiente de la prueba técnica, tira sin escribir', async () => {
-  await assert.rejects(reconcileStatementLine({ statementLineId: 5, paymentId: 77 }), /Task 6/);
+// Odoo falso para conciliar: la línea del extracto (asiento 900), el recibo
+// (asiento 800) y sus líneas, como quedaron en producción el 18/12/2026.
+function reconcileOdoo({ st = {}, pay = {}, stLines, payLines, failOn = null } = {}) {
+  const calls = [];
+  const stLine = { id: 5, journal_id: [35, 'Mercado Pago'], amount: 30, move_id: [900, 'PMPAGO/1'], is_reconciled: false, ...st };
+  const payment = { id: 77, state: 'posted', amount: 29.99, journal_id: [35, 'Mercado Pago'], partner_id: [87827, 'Cliente'], move_id: [800, 'PMPAGO/2'], ...pay };
+  const lines = {
+    900: stLines ?? [
+      { id: 11, account_id: [307, 'Mercado Pago'], debit: 30, credit: 0, reconciled: false },
+      { id: 12, account_id: [300, 'Cuenta transitoria'], debit: 0, credit: 30, reconciled: false },
+    ],
+    800: payLines ?? [
+      { id: 21, account_id: [301, 'Recibos pendientes'], debit: 29.99, credit: 0, reconciled: false },
+      { id: 22, account_id: [6, 'Deudores por ventas'], debit: 0, credit: 29.99, reconciled: true },
+    ],
+  };
+  const odoo = {
+    read: async (model, method, args) => {
+      if (model === 'account.bank.statement.line') return [stLine];
+      if (model === 'account.payment') return [payment];
+      if (model === 'account.move.line') return lines[args[0][0][2]] ?? [];
+      throw new Error(`lectura inesperada ${model}`);
+    },
+    write: async (model, method, args) => {
+      calls.push([model, method, args]);
+      if (failOn === method) throw new Error(`Odoo falló en ${method}`);
+      return true;
+    },
+  };
+  return { odoo, calls };
+}
+
+test('reconcileStatementLine: monto igual → borrador, contrapartida 300 → 301 con partner, publica y concilia', async () => {
+  const { odoo, calls } = reconcileOdoo({
+    st: { amount: 50 }, pay: { amount: 50 },
+    stLines: [
+      { id: 11, account_id: [307, 'MP'], debit: 50, credit: 0, reconciled: false },
+      { id: 12, account_id: [300, 'Transitoria'], debit: 0, credit: 50, reconciled: false },
+    ],
+  });
+  await reconcileStatementLine({ statementLineId: 5, paymentId: 77 }, odoo);
+  assert.deepEqual(calls, [
+    ['account.move', 'button_draft', [[900]]],
+    ['account.move', 'write', [[900], { line_ids: [
+      [1, 11, { partner_id: 87827 }],
+      [1, 12, { account_id: 301, partner_id: 87827, credit: 50, debit: 0 }],
+    ] }]],
+    ['account.move', 'action_post', [[900]]],
+    ['account.move.line', 'reconcile', [[12, 21]]],
+  ]);
+});
+
+test('reconcileStatementLine: $30 contra recibo de $29,99 → 0,01 al haber de 141 sin partner', async () => {
+  const { odoo, calls } = reconcileOdoo();
+  await reconcileStatementLine({ statementLineId: 5, paymentId: 77 }, odoo);
+  assert.deepEqual(calls[1][2][1].line_ids, [
+    [1, 11, { partner_id: 87827 }],
+    [1, 12, { account_id: 301, partner_id: 87827, credit: 29.99, debit: 0 }],
+    [0, 0, { account_id: WRITEOFF_ACCOUNT_ID, partner_id: false, name: 'Ajuste por redondeo', credit: 0.01, debit: 0 }],
+  ]);
+  assert.deepEqual(calls.at(-1), ['account.move.line', 'reconcile', [[12, 21]]]);
+});
+
+test('reconcileStatementLine: reintegro (línea −80 contra pago de 79,99 en 302) → debe en 302 y 0,01 al debe de 141', async () => {
+  const { odoo, calls } = reconcileOdoo({
+    st: { amount: -80 }, pay: { amount: 79.99 },
+    stLines: [
+      { id: 11, account_id: [307, 'MP'], debit: 0, credit: 80, reconciled: false },
+      { id: 12, account_id: [300, 'Transitoria'], debit: 80, credit: 0, reconciled: false },
+    ],
+    payLines: [
+      { id: 21, account_id: [302, 'Pagos pendientes'], debit: 0, credit: 79.99, reconciled: false },
+      { id: 22, account_id: [6, 'Deudores por ventas'], debit: 79.99, credit: 0, reconciled: true },
+    ],
+  });
+  await reconcileStatementLine({ statementLineId: 5, paymentId: 77 }, odoo);
+  assert.deepEqual(calls[1][2][1].line_ids, [
+    [1, 11, { partner_id: 87827 }],
+    [1, 12, { account_id: 302, partner_id: 87827, debit: 79.99, credit: 0 }],
+    [0, 0, { account_id: WRITEOFF_ACCOUNT_ID, partner_id: false, name: 'Ajuste por redondeo', debit: 0.01, credit: 0 }],
+  ]);
+  assert.deepEqual(calls.at(-1), ['account.move.line', 'reconcile', [[12, 21]]]);
+});
+
+for (const [name, setup, msg] of [
+  ['línea ya conciliada', { st: { is_reconciled: true } }, /ya está conciliada/],
+  ['línea de otro diario', { st: { journal_id: [7, 'Banco'] } }, /diario 35/],
+  ['contrapartida que no es la transitoria 300', {
+    stLines: [
+      { id: 11, account_id: [307, 'MP'], debit: 30, credit: 0, reconciled: false },
+      { id: 12, account_id: [301, 'Recibos'], debit: 0, credit: 30, reconciled: false },
+    ],
+  }, /transitoria/],
+  ['asiento del extracto con dos contrapartidas', {
+    stLines: [
+      { id: 11, account_id: [307, 'MP'], debit: 30, credit: 0, reconciled: false },
+      { id: 12, account_id: [300, 'T'], debit: 0, credit: 20, reconciled: false },
+      { id: 13, account_id: [300, 'T'], debit: 0, credit: 10, reconciled: false },
+    ],
+  }, /contrapartida/],
+  ['recibo sin publicar', { pay: { state: 'draft' } }, /publicado/],
+  ['recibo de otro diario', { pay: { journal_id: [9, 'Caja'] } }, /diario 35/],
+  ['línea 301 del recibo ya conciliada', {
+    payLines: [{ id: 21, account_id: [301, 'Recibos'], debit: 29.99, credit: 0, reconciled: true }],
+  }, /recibo ya está conciliada/],
+  ['cobro contra un pago de salida', {
+    payLines: [{ id: 21, account_id: [302, 'Pagos pendientes'], debit: 0, credit: 29.99, reconciled: false }],
+  }, /sentido/],
+  ['más de $1 de diferencia', { pay: { amount: 28 } }, /más de \$1/],
+]) {
+  test(`reconcileStatementLine: ${name} → tira sin escribir`, async () => {
+    const { odoo, calls } = reconcileOdoo(setup);
+    await assert.rejects(reconcileStatementLine({ statementLineId: 5, paymentId: 77 }, odoo), msg);
+    assert.deepEqual(calls, []);
+  });
+}
+
+test('reconcileStatementLine: Odoo falla al cambiar la contrapartida → vuelve a publicar el asiento, no concilia y tira', async () => {
+  const { odoo, calls } = reconcileOdoo({ failOn: 'write' });
+  await assert.rejects(reconcileStatementLine({ statementLineId: 5, paymentId: 77 }, odoo), /Odoo falló en write/);
+  assert.deepEqual(calls.map((c) => c[1]), ['button_draft', 'write', 'action_post']);
 });
