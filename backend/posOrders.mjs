@@ -9,7 +9,7 @@ import {
   getLocale, getLocales, getSettings, getPaymentMethodsById, originLocationId, localeIdsOf, resolveOdooPaymentName,
   returnDestinationsOf, isInternalJournal, isUsdMethod, TRANSFER_METHOD_ID,
 } from './posConfig.mjs';
-import { ensureDailyRate, settleUsdPayments } from './posFx.mjs';
+import { fxDateOf, settleUsdPayments } from './posFx.mjs';
 import { httpError } from './posHttp.mjs';
 import {
   computeTotals, computeExchangeTotals, collectOf, round2, assertPriceList, isDirectorio, priceListTagError,
@@ -92,7 +92,7 @@ export function validateCustomer(c, { wantsInvoice }) {
 export function validatePayments(payments, methodsById) {
   if (!Array.isArray(payments) || !payments.length) throw new Error('Cargá al menos un medio de pago');
   const seen = new Set();
-  return payments.map(({ methodId, detailId = null, amount = null, operationNumber = null, usd = null }) => {
+  return payments.map(({ methodId, detailId = null, amount = null, operationNumber = null, usd = null, rate = null }) => {
     const method = methodsById.get(methodId);
     if (!method || method.active === false) throw new Error(`Medio de pago inválido: ${methodId}`);
     resolveOdooPaymentName(method, detailId); // tira si falta el detalle (cuotas)
@@ -102,13 +102,27 @@ export function validatePayments(payments, methodsById) {
     seen.add(key);
     const op = operationNumberFor(method, operationNumber);
     const withOp = (p) => (op ? { ...p, operationNumber: op } : p);
-    // Efectivo USD: la caja carga los dólares; los pesos los calcula el servidor al confirmar.
-    if (isUsdMethod(method)) return withOp({ methodId, detailId, amount: null, usd: usdAmountOf(usd) });
+    // Efectivo USD: la caja carga los dólares y la cotización; los pesos los calcula el servidor al confirmar.
+    if (isUsdMethod(method)) return withOp({ methodId, detailId, amount: null, usd: usdAmountOf(usd), rate: usdRateOf(rate) });
     if (payments.length === 1) return withOp({ methodId, detailId, amount: null });
     const n = typeof amount === 'string' && amount.trim() !== '' ? Number(amount) : amount;
     if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) throw new Error(`Monto inválido para ${method.label}`);
     return withOp({ methodId, detailId, amount: round2(n) });
   });
+}
+
+// Cotización del dólar que carga la caja: pesos por dólar, a centavos. Acepta
+// "1665,50" o "1.665,50" (como se escribe en la caja).
+const MAX_USD_RATE = 1_000_000;
+export function usdRateOf(raw) {
+  let n = raw;
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    n = s === '' ? null : Number(s.includes(',') ? s.replace(/\./g, '').replace(',', '.') : s);
+  }
+  if (n == null || n === 0) throw new Error('Cargá la cotización del dólar');
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > MAX_USD_RATE) throw new Error('Cotización del dólar inválida');
+  return round2(n);
 }
 
 // Dólares entregados en Efectivo USD: obligatorios y a centavos.
@@ -178,26 +192,24 @@ function assertUsdSale(order) {
   if (giftTotal(order.giftCards ?? []) > 0 || (order.returnLines ?? []).length) throw new Error(USD_NO_GIFT_OR_EXCHANGE);
 }
 
-// Cotización para confirmar el pedido (antes de la transacción): solo si paga
-// en Efectivo USD. Pedido ya en Odoo: reusa la guardada (sus precios ya quedaron).
-// Pedido en error reintentado (aunque sea otro día) con el cobro USD ya fijado
-// con la cotización guardada: también la reusa. `ensureRate` se inyecta en los tests.
-export async function orderFx(order, { methodsById, ensureRate = ensureDailyRate }) {
+// Cotización para confirmar el pedido: solo si paga en Efectivo USD. La carga
+// la caja en el pago (decisión 18/12/2026; antes se traía sola del blue).
+// Pedido ya en Odoo: reusa la guardada (sus precios ya quedaron). Pedido en
+// error reintentado con el cobro USD ya fijado con la cotización guardada: también.
+export async function orderFx(order, { methodsById, now = Date.now() }) {
   if (order.odooOrderId && order.totals) return order.fx ?? null;
   if (isDirectorio(order) || !hasUsdPayment(order.payments, methodsById)) return null;
   assertUsdSale(order);
-  const settled = order.status === 'error' && order.fx?.rate
-    && (order.payments ?? []).some((p) => isUsdMethod(methodsById.get(p.methodId)) && p.rate === order.fx.rate);
+  const usdPayment = (order.payments ?? []).find((p) => isUsdMethod(methodsById.get(p.methodId)));
+  const settled = order.status === 'error' && order.fx?.rate && usdPayment?.rate === order.fx.rate;
   if (settled) return order.fx;
-  let fx;
+  let rate;
   try {
-    fx = await ensureRate();
+    rate = usdRateOf(usdPayment?.rate);
   } catch (err) {
-    console.error('[fx] sin cotización para confirmar:', err.message);
-    throw httpError(NO_RATE_CONFIRM, 503);
+    throw httpError(err.message, 400);
   }
-  const { rate, compra, venta, source, date } = fx;
-  return { rate, compra, venta, source, date };
+  return { rate, source: 'manual', date: fxDateOf(now) };
 }
 
 // Pedido que ya existe en Odoo: los precios quedaron fijos, no se recalculan.

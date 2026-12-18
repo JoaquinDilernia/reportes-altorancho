@@ -388,16 +388,19 @@ const usdMethods = new Map([
 const fxToday = { date: '2026-12-09', rate: 1665, compra: 1655, venta: 1675, source: 'blue', fetchedAt: new Date() };
 const usdOrder = (extra = {}) => ({
   lines: [{ qty: 1, basePrice: 50000, status: 'activo' }], discountChoice: null, shipping: null, customer: { tagIds: [] },
-  payments: [{ methodId: 'efectivo_usd', usd: 40 }], ...extra,
+  payments: [{ methodId: 'efectivo_usd', usd: 40, rate: 1665 }], ...extra,
 });
 const noDiscount = new Map([...usdMethods].map(([id, m]) => [id, { ...m, discountPct: 0 }]));
 
-test('validatePayments: Efectivo USD pide los dólares (aunque sea el único pago) y el monto en pesos lo pone el servidor', () => {
-  assert.deepEqual(validatePayments([{ methodId: 'efectivo_usd', usd: '40.005' }], usdMethods), [{ methodId: 'efectivo_usd', detailId: null, amount: null, usd: 40.01 }]);
-  assert.throws(() => validatePayments([{ methodId: 'efectivo_usd' }], usdMethods), /Monto en dólares inválido/);
-  assert.throws(() => validatePayments([{ methodId: 'efectivo_usd', usd: 0 }], usdMethods), /Monto en dólares inválido/);
-  const split = validatePayments([{ methodId: 'efectivo_usd', usd: 18.02 }, { methodId: 'credito', detailId: '6', amount: 20000 }], usdMethods);
-  assert.deepEqual(split[0], { methodId: 'efectivo_usd', detailId: null, amount: null, usd: 18.02 });
+test('validatePayments: Efectivo USD pide los dólares y la cotización que carga la caja; el monto en pesos lo pone el servidor', () => {
+  assert.deepEqual(validatePayments([{ methodId: 'efectivo_usd', usd: '40.005', rate: '1665,50' }], usdMethods), [{ methodId: 'efectivo_usd', detailId: null, amount: null, usd: 40.01, rate: 1665.5 }]);
+  assert.throws(() => validatePayments([{ methodId: 'efectivo_usd', rate: 1665 }], usdMethods), /Monto en dólares inválido/);
+  assert.throws(() => validatePayments([{ methodId: 'efectivo_usd', usd: 0, rate: 1665 }], usdMethods), /Monto en dólares inválido/);
+  assert.throws(() => validatePayments([{ methodId: 'efectivo_usd', usd: 40 }], usdMethods), /Cargá la cotización del dólar/);
+  assert.throws(() => validatePayments([{ methodId: 'efectivo_usd', usd: 40, rate: 0 }], usdMethods), /Cargá la cotización del dólar/);
+  assert.throws(() => validatePayments([{ methodId: 'efectivo_usd', usd: 40, rate: 2_000_000 }], usdMethods), /Cotización del dólar inválida/);
+  const split = validatePayments([{ methodId: 'efectivo_usd', usd: 18.02, rate: 1665 }, { methodId: 'credito', detailId: '6', amount: 20000 }], usdMethods);
+  assert.deepEqual(split[0], { methodId: 'efectivo_usd', detailId: null, amount: null, usd: 18.02, rate: 1665 });
   assert.equal(split[1].amount, 20000);
   // Los pagos en pesos no llevan `usd`.
   assert.deepEqual(validatePayments([{ methodId: 'efectivo', usd: 5 }], usdMethods), [{ methodId: 'efectivo', detailId: null, amount: null }]);
@@ -410,11 +413,11 @@ test('claimPricing: Efectivo USD único fija el monto en pesos y el vuelto', () 
 });
 
 test('claimPricing: Efectivo USD + crédito, el USD cubre el resto', () => {
-  const order = usdOrder({ payments: [{ methodId: 'efectivo_usd', usd: 18.02 }, { methodId: 'credito', detailId: '6', amount: 20000 }] });
+  const order = usdOrder({ payments: [{ methodId: 'efectivo_usd', usd: 18.02, rate: 1665 }, { methodId: 'credito', detailId: '6', amount: 20000 }] });
   const { payments } = claimPricing(order, { methodsById: noDiscount, promotions: [], now: Date.now(), fx: fxToday });
   assert.equal(payments[0].amount, 30000);
   assert.equal(payments[0].change, 0);
-  const short = usdOrder({ payments: [{ methodId: 'efectivo_usd', usd: 10 }, { methodId: 'credito', detailId: '6', amount: 20000 }] });
+  const short = usdOrder({ payments: [{ methodId: 'efectivo_usd', usd: 10, rate: 1665 }, { methodId: 'credito', detailId: '6', amount: 20000 }] });
   assert.throws(() => claimPricing(short, { methodsById: noDiscount, promotions: [], now: Date.now(), fx: fxToday }), /Los pagos suman/);
 });
 
@@ -429,46 +432,35 @@ test('claimPricing: una venta en dólares no admite gift card ni cambio', () => 
   assert.throws(() => claimPricing(cambio, { methodsById: noDiscount, promotions: [], now: Date.now(), fx: fxToday }), /no admite gift card ni cambio/);
 });
 
-test('orderFx: con Efectivo USD trae la cotización del día; si no hay, no se confirma', async () => {
-  const fx = await orderFx(usdOrder(), { methodsById: usdMethods, ensureRate: async () => fxToday });
-  assert.deepEqual(fx, { rate: 1665, compra: 1655, venta: 1675, source: 'blue', date: '2026-12-09' });
+// Decisión 18/12/2026: la cotización la carga la caja en cada venta (ya no se trae sola).
+const now = new Date('2026-12-18T15:00:00-03:00').getTime();
+
+test('orderFx: con Efectivo USD usa la cotización que cargó la caja en el pago, con la fecha de hoy', async () => {
+  const fx = await orderFx(usdOrder({ payments: [{ methodId: 'efectivo_usd', usd: 40, rate: '1665,5' }] }), { methodsById: usdMethods, now });
+  assert.deepEqual(fx, { rate: 1665.5, source: 'manual', date: '2026-12-18' });
+  await assert.rejects(orderFx(usdOrder({ payments: [{ methodId: 'efectivo_usd', usd: 40 }] }), { methodsById: usdMethods, now }), (e) => e.status === 400 && /Cargá la cotización del dólar/.test(e.message));
   await assert.rejects(
-    orderFx(usdOrder(), { methodsById: usdMethods, ensureRate: async () => { throw new Error('dolarapi caído'); } }),
-    /No hay cotización del dólar de hoy: no se puede confirmar una venta en dólares/,
-  );
-  await assert.rejects(
-    orderFx(usdOrder({ giftCards: [{ code: 'GF0123456789', amount: 10000 }] }), { methodsById: usdMethods, ensureRate: async () => fxToday }),
+    orderFx(usdOrder({ giftCards: [{ code: 'GF0123456789', amount: 10000 }] }), { methodsById: usdMethods, now }),
     /no admite gift card ni cambio/,
   );
 });
 
 test('orderFx: un pedido solo en pesos no pide cotización', async () => {
-  let calls = 0;
-  const ensureRate = async () => { calls += 1; return fxToday; };
-  assert.equal(await orderFx(usdOrder({ payments: [{ methodId: 'efectivo' }] }), { methodsById: usdMethods, ensureRate }), null);
-  assert.equal(calls, 0);
+  assert.equal(await orderFx(usdOrder({ payments: [{ methodId: 'efectivo' }] }), { methodsById: usdMethods, now }), null);
 });
 
 test('orderFx: pedido ya en Odoo (reintento) reusa la cotización guardada', async () => {
-  let calls = 0;
-  const ensureRate = async () => { calls += 1; return fxToday; };
-  const stored = { rate: 1600, compra: 1590, venta: 1610, source: 'blue', date: '2026-12-08' };
-  const order = usdOrder({ odooOrderId: 7, totals: { total: 50000 }, fx: stored });
-  assert.deepEqual(await orderFx(order, { methodsById: usdMethods, ensureRate }), stored);
-  assert.equal(calls, 0);
+  const stored = { rate: 1600, source: 'manual', date: '2026-12-08' };
+  const order = usdOrder({ odooOrderId: 7, totals: { total: 50000 }, fx: stored, payments: [{ methodId: 'efectivo_usd', usd: 40, rate: 1700 }] });
+  assert.deepEqual(await orderFx(order, { methodsById: usdMethods, now }), stored);
 });
 
-test('orderFx: pedido en error (sin Odoo) reintentado otro día con el cobro USD ya fijado → reusa la cotización guardada', async () => {
-  let calls = 0;
-  const ensureRate = async () => { calls += 1; return { ...fxToday, rate: 1700 }; };
-  const stored = { rate: 1665, compra: 1655, venta: 1675, source: 'blue', date: '2026-12-08' };
+test('orderFx: pedido en error (sin Odoo) reintentado con el cobro USD ya fijado → reusa la cotización guardada; si la caja la cambió, usa la nueva', async () => {
+  const stored = { rate: 1665, source: 'manual', date: '2026-12-08' };
   const settled = [{ methodId: 'efectivo_usd', detailId: null, amount: 50000, usd: 40, change: 16600, rate: 1665 }];
-  assert.deepEqual(await orderFx(usdOrder({ status: 'error', fx: stored, payments: settled }), { methodsById: usdMethods, ensureRate }), stored);
-  assert.equal(calls, 0);
-  // Si el cajero cambió los pagos (sin cotización fijada), pide la de hoy.
-  const fx = await orderFx(usdOrder({ status: 'error', fx: stored }), { methodsById: usdMethods, ensureRate });
-  assert.equal(fx.rate, 1700);
-  assert.equal(calls, 1);
+  assert.deepEqual(await orderFx(usdOrder({ status: 'error', fx: stored, payments: settled }), { methodsById: usdMethods, now }), stored);
+  const fx = await orderFx(usdOrder({ status: 'error', fx: stored, payments: [{ methodId: 'efectivo_usd', usd: 40, rate: 1700 }] }), { methodsById: usdMethods, now });
+  assert.deepEqual(fx, { rate: 1700, source: 'manual', date: '2026-12-18' });
 });
 
 test('priceOrder: Efectivo USD con 25 % da el mismo total que efectivo', () => {
