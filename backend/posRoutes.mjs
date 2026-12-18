@@ -28,6 +28,7 @@ import { fetchProductImage } from './odoo.mjs';
 import { getDb } from './firestore.mjs';
 import { ensureDailyRate } from './posFx.mjs';
 import { statusOf, handle, httpError, validId } from './posHttp.mjs';
+import { exportCashSession } from './posCashExport.mjs';
 import { createWebReturnsRouter } from './posWebReturnsRoutes.mjs';
 import { listMpIssues, assignMpPayment, resolveMpPayment, listMpSurplus, listPendingTransfers, listMpDay } from './posMpAdmin.mjs';
 import { mpVerifyEnabled } from './posMpService.mjs';
@@ -405,6 +406,19 @@ router.post('/cash/movements', ...cajas, handle((req) => cash.addCashMovement(ca
 router.post('/cash/movements/:movementId/void', ...cajas, handle((req) => cash.voidOpenCashMovement(cashLocal(req), req.params.movementId, req.posUser.name)));
 router.patch('/cash/notes', ...cajas, handle((req) => cash.updateCashNotes(cashLocal(req), req.body?.notes)));
 router.get('/cash/sessions', ...cajas, handle((req) => cash.listCashSessions(scopeLocalId(req.posUser, req.query.localId))));
+// Detalle de la caja por operación (CSV para Excel): admin cualquier caja, caja las de su local.
+router.get('/cash/sessions/:id/export', ...cajas, async (req, res) => {
+  try {
+    const { filename, csv } = await exportCashSession(req.params.id, req.posUser);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(csv);
+  } catch (err) {
+    const status = statusOf(err);
+    if (status >= 500) console.error('[pos]', req.method, req.path, err.message);
+    res.status(status).json({ error: err.message });
+  }
+});
 // Cobros etapa 2: cualquier admin aprueba la caja cerrada y el cierre se manda a Odoo.
 router.post('/cash/sessions/:id/preview', ...admins, handle((req) => cashClose.previewCashClose(req.params.id, req.body?.decisions)));
 router.post('/cash/sessions/:id/approve', ...admins, handle((req) => cashClose.approveCashSession(req.params.id, req.body?.decisions, req.posUser.name)));
