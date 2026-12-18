@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planCashClose, runCashCloseEntries, approveCashSession } from '../posCashClose.mjs';
+import { planCashClose, runCashCloseEntries, approveCashSession, approveCashSessionMp, isSessionMpApproved } from '../posCashClose.mjs';
 import { createFakeFirestore } from './helpers/fakeFirestore.mjs';
 import { withSettingsDefaults } from '../posConfig.mjs';
 
@@ -337,4 +337,43 @@ test('approveCashSession: si otra aprobación tomó la caja, esta se frena y no 
   assert.equal(stored.status, 'aprobando');
   assert.equal(stored.by, 'Otro admin');
   assert.equal(odoo.created.length, 1);
+});
+
+test('isSessionMpApproved: OK de Mercado Pago, o caja aprobada antes de separar efectivo y MP', () => {
+  assert.equal(isSessionMpApproved({ mpApproval: { status: 'aprobada' } }), true);
+  assert.equal(isSessionMpApproved({ approval: { status: 'aprobada' } }), true);
+  assert.equal(isSessionMpApproved({ approval: { status: 'aprobada', scope: 'efectivo' } }), false);
+  assert.equal(isSessionMpApproved({ approval: { status: 'aprobando' } }), false);
+  assert.equal(isSessionMpApproved({}), false);
+  assert.equal(isSessionMpApproved(null), false);
+});
+
+test('approveCashSession: la aprobación de efectivo queda marcada como solo efectivo (no da el OK de MP)', async () => {
+  const db = createFakeFirestore();
+  await seed(db);
+  const res = await approveCashSession('S1', {}, 'Admin', { db, deps: fakeOdoo().deps, ...ctxFor() });
+  assert.equal(res.approval.scope, 'efectivo');
+  assert.equal(isSessionMpApproved((await db.collection('pos_cash_sessions').doc('S1').get()).data()), false);
+});
+
+test('approveCashSessionMp: deja el OK de Mercado Pago con quién y cuándo, sin tocar el efectivo; no dos veces', async () => {
+  const db = createFakeFirestore();
+  await seed(db);
+  const res = await approveCashSessionMp('S1', 'Meri', { db });
+  assert.equal(res.mpApproval.status, 'aprobada');
+  assert.equal(res.mpApproval.approvedBy, 'Meri');
+  const stored = (await db.collection('pos_cash_sessions').doc('S1').get()).data();
+  assert.equal(stored.mpApproval.status, 'aprobada');
+  assert.ok(stored.mpApproval.approvedAt);
+  assert.equal(stored.approval, undefined);
+  assert.equal(isSessionMpApproved(stored), true);
+  await assert.rejects(approveCashSessionMp('S1', 'Meri', { db }), /ya está aprobado/);
+});
+
+test('approveCashSessionMp: caja abierta o inexistente → no aprueba', async () => {
+  const db = createFakeFirestore();
+  await seed(db, { status: 'abierta' });
+  await assert.rejects(approveCashSessionMp('S1', 'Meri', { db }), /cerrada/);
+  await assert.rejects(approveCashSessionMp('NO', 'Meri', { db }), /No se encontró la caja/);
+  assert.equal((await db.collection('pos_cash_sessions').doc('S1').get()).data().mpApproval, undefined);
 });

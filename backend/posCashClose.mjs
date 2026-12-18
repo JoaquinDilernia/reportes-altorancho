@@ -255,12 +255,36 @@ export async function approveCashSession(sessionId, rawDecisions, user, opts = {
     throw err;
   }
   const approval = {
-    status: 'aprobada', approvedAt: new Date(), approvedBy: user, decisions, steps,
+    status: 'aprobada', scope: 'efectivo', approvedAt: new Date(), approvedBy: user, decisions, steps,
     difference: plan.summary.difference ?? 0, surplus: plan.surplus, manual: plan.manual,
     entries: plan.entries.map((e) => ({ key: e.key, label: e.label, amount: e.amount, journalId: e.journalId, moveId: steps[e.key]?.moveId ?? null, name: steps[e.key]?.name ?? null })),
   };
   await writeIfMine(approval);
   return { ...session, approval };
+}
+
+// La caja tiene el OK de administración para conciliar sus cobros de Mercado
+// Pago (decisión 18/12/2026: efectivo y Mercado Pago se aprueban por separado).
+// Las cajas aprobadas antes de separarlos (approval sin `scope`) cubrían todo.
+export function isSessionMpApproved(session) {
+  if (session?.mpApproval?.status === 'aprobada') return true;
+  return session?.approval?.status === 'aprobada' && session.approval.scope !== 'efectivo';
+}
+
+// OK de Mercado Pago de una caja cerrada: no escribe en Odoo; la tarea de
+// Mercado Pago concilia después los cobros de sus ventas (MP_RECONCILE=1).
+export async function approveCashSessionMp(sessionId, user, { db = defaultDb() } = {}) {
+  const ref = db.collection(SESSIONS).doc(sessionId);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw Object.assign(new Error('No se encontró la caja'), { status: 404 });
+    const session = { id: snap.id, ...snap.data() };
+    if (session.status !== 'cerrada') throw new Error('La caja tiene que estar cerrada para aprobarla');
+    if (isSessionMpApproved(session)) throw new Error('Mercado Pago de esta caja ya está aprobado');
+    const mpApproval = { status: 'aprobada', approvedAt: new Date(), approvedBy: user };
+    tx.update(ref, { mpApproval });
+    return { ...session, mpApproval };
+  });
 }
 
 function withDefaults({ db, deps, loadContext } = {}) {

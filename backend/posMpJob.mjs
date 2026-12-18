@@ -10,6 +10,7 @@ import { getLocale, getPaymentMethodsById } from './posConfig.mjs';
 import { setPickingWarning } from './posOdoo.mjs';
 import { odooPaymentOf } from './posConfirm.mjs';
 import { reconcileStep, defaultReconcileDeps } from './posMpOdoo.mjs';
+import { isSessionMpApproved } from './posCashClose.mjs';
 import {
   checkOrderMp, loadUsedMpIds, defaultMpClient, isTransferKey, hasUnverifiedTransfer,
   computeMpOpen, verifiedSinceMs, MP_LINKS, MP_UNAVAILABLE,
@@ -21,6 +22,7 @@ import {
 } from './posRefundAdmin.mjs';
 
 const ORDERS = 'pos_orders';
+const CASH_SESSIONS = 'pos_cash_sessions';
 const cents = (n) => Math.round(Number(n) * 100);
 const toDate = (v) => (v?.toDate ? v.toDate() : new Date(v));
 // Día calendario de Argentina (UTC-3, sin horario de verano) como 'AAAA-MM-DD'.
@@ -119,6 +121,16 @@ async function reconcileOrder(order, mp, deps, now, res) {
         }
         throw new Error(MISSING_ODOO_PAYMENT);
       }
+      // Orden: el recibo (cancelado = venta anulada, sale del cruce), la línea
+      // del extracto (sin importar: se espera sin consultar Mercado Pago) y
+      // recién ahí Mercado Pago (pago devuelto: no se concilia).
+      const odooPayment = await deps.reconcile.readOdooPayment(odooPaymentId);
+      if (odooPayment?.cancelled || odooPayment?.state === 'cancel') {
+        changes[key] = { ...entry, status: 'resuelto', resolvedBy: null, resolvedReason: 'Venta anulada', resolvedAt: at };
+        continue;
+      }
+      const line = await deps.reconcile.findStatementLine(entry.paymentId);
+      if (!line) continue;
       if (!deps.mp) throw new Error(MP_UNAVAILABLE);
       const payment = await deps.mp.getPayment(entry.paymentId);
       if (!payment) throw new Error(`El pago ${entry.paymentId} no aparece en Mercado Pago`);
@@ -126,8 +138,7 @@ async function reconcileOrder(order, mp, deps, now, res) {
         changes[key] = { ...entry, status: 'devuelto', mpStatus: payment.status, checkedAt: at };
         continue;
       }
-      const odooPayment = await deps.reconcile.readOdooPayment(odooPaymentId);
-      const out = await reconcileStep(entry, odooPayment, deps.reconcile);
+      const out = await reconcileStep(entry, odooPayment, { ...deps.reconcile, findStatementLine: async () => line });
       if (out === 'conciliado') {
         changes[key] = { ...entry, status: 'conciliado', reconciledAt: at };
         reconciled += 1;
@@ -268,11 +279,18 @@ export async function runMpCycle(deps, now = new Date()) {
   const orders = await deps.listOpenOrders();
   let methods = null;
   const locales = new Map();
+  const sessions = new Map();
   const ctx = {
     methodsById: async () => (methods ??= await deps.getPaymentMethodsById()),
     locale: async (id) => {
       if (!locales.has(id)) locales.set(id, await deps.getLocale(id));
       return locales.get(id);
+    },
+    // OK de Mercado Pago de cada caja, leído una vez por vuelta. Sin caja: no.
+    sessionMpApproved: async (sessionId) => {
+      if (!sessionId || !deps.reconcile?.isSessionMpApproved) return false;
+      if (!sessions.has(sessionId)) sessions.set(sessionId, Boolean(await deps.reconcile.isSessionMpApproved(sessionId)));
+      return sessions.get(sessionId);
     },
   };
   for (const order of orders) {
@@ -294,7 +312,8 @@ export async function runMpCycle(deps, now = new Date()) {
         res.expired += out.expired;
         mp = after?.mp ?? { ...order.mp, ...out.changes };
       }
-      if (deps.reconcile) {
+      // Solo se concilia con el OK de Mercado Pago de la caja de la venta (decisión 18/12/2026).
+      if (deps.reconcile && await ctx.sessionMpApproved(order.cashSessionId)) {
         const rec = await reconcileOrder(order, mp, deps, now, res);
         if (rec) {
           saved = true;
@@ -399,9 +418,16 @@ export function saveOrderMpChanges(db, orderId, { mp: changes = null, from = 'pe
   });
 }
 
+// ¿La caja tiene el OK de Mercado Pago de administración? (sin caja o inexistente: no)
+export async function loadSessionMpApproved(db, sessionId) {
+  if (!sessionId) return false;
+  const snap = await db.collection(CASH_SESSIONS).doc(sessionId).get();
+  return snap.exists ? isSessionMpApproved(snap.data()) : false;
+}
+
 // `reconcile`: arma la conciliación en Odoo (index.mjs la prende con MP_RECONCILE=1).
 export function defaultMpDeps(db = getDb(), { reconcile = false } = {}) {
-  const odooReconcile = reconcile ? defaultReconcileDeps() : null;
+  const odooReconcile = reconcile ? { ...defaultReconcileDeps(), isSessionMpApproved: (id) => loadSessionMpApproved(db, id) } : null;
   return {
     reconcile: odooReconcile,
     loadPurchaseRefunds: (purchaseId) => loadPurchaseRefunds(db, purchaseId),

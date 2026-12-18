@@ -315,11 +315,13 @@ test('runMpCycle: transferencia resuelta por administración → la venta sigue 
 
 // ---- Conciliación (Task 7): Odoo falso, nunca se toca producción ----
 // Recibos de Odoo de la venta (odooPayments) y la conciliación inyectada.
-function fakeReconcile({ lines = {}, payments = {}, failWrite = null } = {}) {
+function fakeReconcile({ lines = {}, payments = {}, failWrite = null, approvedSessions = null } = {}) {
   const calls = [];
   return {
     calls,
     reconcile: {
+      // Cajas con el OK de Mercado Pago (null: todas).
+      isSessionMpApproved: async (sessionId) => { calls.push(['isSessionMpApproved', sessionId]); return approvedSessions ? approvedSessions.includes(sessionId) : true; },
       findStatementLine: async (mpId) => { calls.push(['findStatementLine', mpId]); return lines[mpId] ?? null; },
       readOdooPayment: async (id) => { calls.push(['readOdooPayment', id]); return payments[id] ?? null; },
       reconcileStatementLine: async (args) => {
@@ -330,7 +332,7 @@ function fakeReconcile({ lines = {}, payments = {}, failWrite = null } = {}) {
   };
 }
 const verifiedOrder = (extra = {}) => transferOrder({
-  pickingWarningCleared: true,
+  pickingWarningCleared: true, cashSessionId: 'S1',
   mp: { 'transferencia:#1': { status: 'verificado', paymentId: '900', amount: 10000, checkedAt: '2026-12-15T17:30:00.000Z', deadline } },
   odooPayments: { 'transferencia:#1': { journalId: 35, amount: 10000, paymentId: 77 } },
   ...extra,
@@ -458,6 +460,57 @@ test('defaultMpDeps: la conciliación solo se arma con { reconcile: true } (MP_R
   assert.equal(typeof on.findStatementLine, 'function');
   assert.equal(typeof on.readOdooPayment, 'function');
   assert.equal(typeof on.reconcileStatementLine, 'function');
+  assert.equal(typeof on.isSessionMpApproved, 'function');
+});
+
+// Mercado Pago falso que anota qué pagos se consultan.
+function countingMp(payments) {
+  const ids = [];
+  const mp = fakeMp(payments);
+  return { ids, mp: { ...mp, getPayment: async (id) => { ids.push(id); return mp.getPayment(id); } } };
+}
+
+test('runMpCycle: conciliar — solo ventas de cajas con el OK de Mercado Pago; sin OK ni se consulta Mercado Pago', async (t) => {
+  reconcileOn(t);
+  const { ids, mp } = countingMp([mpPay('900')]);
+  const fake = fakeReconcile({
+    lines: { 900: { id: 5, amount: 10000, isReconciled: false } },
+    payments: { 77: { id: 77, state: 'posted', amount: 10000 } },
+    approvedSessions: ['S2'],
+  });
+  const { deps, saved, calls } = fakeDeps([
+    verifiedOrder(), // caja S1 sin OK
+    verifiedOrder({ id: 'o2', number: 'BL-0002', cashSessionId: undefined }), // sin caja
+    verifiedOrder({ id: 'o3', number: 'BL-0003', cashSessionId: 'S2' }), // caja S2 con OK
+    verifiedOrder({ id: 'o4', number: 'BL-0004' }), // otra de la caja S1
+  ], { mp });
+  deps.reconcile = fake.reconcile;
+  const res = await runMpCycle(deps, new Date('2026-12-16T10:00:00-03:00'));
+  assert.deepEqual(res, { checked: 0, verified: 0, expired: 0, reconciled: 1, errors: [] });
+  assert.deepEqual(named(calls, 'saveOrderMp').map((c) => c[1]), ['o3']);
+  assert.equal(saved.get('o3').mp['transferencia:#1'].status, 'conciliado');
+  assert.deepEqual(ids, ['900'], 'solo la venta de la caja aprobada consulta Mercado Pago');
+  // Cada caja se lee una vez por vuelta.
+  assert.deepEqual(fake.calls.filter((c) => c[0] === 'isSessionMpApproved').map((c) => c[1]), ['S1', 'S2']);
+});
+
+test('runMpCycle: conciliar — sin la línea en el extracto no se consulta Mercado Pago; con ella, la línea se busca una vez', async (t) => {
+  reconcileOn(t);
+  const payments = { 77: { id: 77, state: 'posted', amount: 10000 } };
+  const waitingMp = countingMp([mpPay('900')]);
+  const a = fakeDeps([verifiedOrder()], { mp: waitingMp.mp });
+  a.deps.reconcile = fakeReconcile({ payments }).reconcile;
+  await runMpCycle(a.deps, new Date('2026-12-16T10:00:00-03:00'));
+  assert.deepEqual(waitingMp.ids, []);
+
+  const readyMp = countingMp([mpPay('900')]);
+  const ready = fakeReconcile({ lines: { 900: { id: 5, amount: 10000, isReconciled: false } }, payments });
+  const b = fakeDeps([verifiedOrder()], { mp: readyMp.mp });
+  b.deps.reconcile = ready.reconcile;
+  const res = await runMpCycle(b.deps, new Date('2026-12-16T10:00:00-03:00'));
+  assert.equal(res.reconciled, 1);
+  assert.deepEqual(readyMp.ids, ['900']);
+  assert.equal(ready.calls.filter((c) => c[0] === 'findStatementLine').length, 1);
 });
 
 test('saveOrderMpChanges: con from verificado solo pisa el cobro si sigue verificado con el mismo pago', async () => {

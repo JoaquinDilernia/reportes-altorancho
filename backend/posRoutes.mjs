@@ -407,6 +407,7 @@ router.get('/cash/sessions', ...cajas, handle((req) => cash.listCashSessions(sco
 // Cobros etapa 2: cualquier admin aprueba la caja cerrada y el cierre se manda a Odoo.
 router.post('/cash/sessions/:id/preview', ...admins, handle((req) => cashClose.previewCashClose(req.params.id, req.body?.decisions)));
 router.post('/cash/sessions/:id/approve', ...admins, handle((req) => cashClose.approveCashSession(req.params.id, req.body?.decisions, req.posUser.name)));
+router.post('/cash/sessions/:id/approve-mp', ...admins, handle((req) => cashClose.approveCashSessionMp(req.params.id, req.posUser.name)));
 
 // ---- Admin ----
 const LOCALE_ID = /^[A-Z]{2,4}$/;
