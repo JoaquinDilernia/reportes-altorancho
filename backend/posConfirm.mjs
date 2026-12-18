@@ -494,11 +494,14 @@ export function planInvoicePayments(order, methodsById, locale, settings) {
   const plan = numbered.filter((p) => p.methodId !== 'saldo' && p.amount > 0).map(({ n, ...p }) => {
     const method = methodsById.get(p.methodId);
     if (isUsdMethod(method) || p.methodId === USD_METHOD_ID) {
+      // En pesos (decisión 18/12/2026): lo que entregó el cliente convertido
+      // (lo aplicado a la factura + el vuelto), al diario de dólares del modo.
       const raw = (order.payments ?? []).find((x) => x.methodId === p.methodId) ?? {};
+      const change = raw.change ?? 0;
       return {
         key: `${p.methodId}:`, label: method?.label ?? p.methodId,
-        journalId: settings?.usdJournals ? usdJournalId(order, settings) : null, currencyId: odoo.USD_CURRENCY_ID,
-        amount: round2(raw.usd ?? 0), pesos: round2(p.amount), change: raw.change ?? 0,
+        journalId: settings?.usdJournals ? usdJournalId(order, settings) : null, currencyId: odoo.ARS_CURRENCY_ID, usdPayment: true,
+        amount: round2(p.amount + change), pesos: round2(p.amount), change, usd: round2(raw.usd ?? 0), rate: raw.rate ?? order.fx?.rate ?? null,
       };
     }
     const label = method?.label ?? p.methodId;
@@ -536,40 +539,20 @@ async function directLineFor(p, locale, deps, warnings) {
 }
 
 // ---- Cobro en dólares ----
-const usdDateText = (date) => (/^\d{4}-\d{2}-\d{2}$/.test(date ?? '') ? date.split('-').reverse().join('/') : String(date));
-const usdManualWarning = (p, fx) => `${p.label}: la cotización de Odoo del ${usdDateText(fx?.date)} no es la de la venta (${fx?.rate}): registrá el cobro en dólares a mano${p.change > 0 ? ` y el vuelto de ${pesosText(p.change)}` : ''}`;
+// Memo del cobro USD: los dólares y la cotización, para que administración pase
+// el cobro (en pesos, en Recibos pendientes) a la caja en dólares.
+const usdMemo = (order, p) => `${order.number} · ${p.label} · USD ${String(p.usd).replace('.', ',')} a ${pesosText(p.rate)}`;
 
-// ¿Odoo tiene para el día de la venta la misma cotización? Si no tiene ninguna,
-// la escribe. Nunca tira.
-async function odooRateMatches(fx, deps) {
-  if (!fx?.date || !fx?.rate) return false;
-  try {
-    let rate = await deps.readOdooUsdRate(fx.date);
-    if (rate == null) {
-      await deps.writeOdooUsdRate(fx.date, fx.rate);
-      rate = fx.rate;
-    }
-    return Math.abs(Number(rate) - fx.rate) < 0.005;
-  } catch {
-    return false;
-  }
-}
-
-// Cuenta de Diferencias de cambio (Ajustes) → id en Odoo, o null.
-async function fxWriteoffAccountId(ctx, deps) {
-  const code = ctx.settings?.fxWriteoffAccountCode;
-  if (!code || !deps.findAccountIdsByCode) return null;
-  return (await deps.findAccountIdsByCode([code]))[code] ?? null;
-}
-
-// Cobro USD en el diario de dólares (fecha y cotización de la venta) y, si hubo,
-// el vuelto en pesos desde la caja de pesos del modo. `state` = { residual, done }
-// (lo abierto en pesos y lo ya registrado —un reintento no repite nada—). Va
-// último: los cobros en pesos ya están registrados.
+// Cobro USD en el diario de dólares del modo, EN PESOS (decisión 18/12/2026:
+// convertido con la cotización que cargó la caja; Odoo no necesita cotización).
+// Va con el método por defecto (Manual → Recibos pendientes): las cuentas de
+// los diarios de dólares solo aceptan dólares, el cobro directo no sirve.
+// Registra lo entregado (aplicado + vuelto) y, si hubo, el vuelto en pesos
+// desde la caja de pesos del modo. `state` = { residual, done } (lo abierto y
+// lo ya registrado —un reintento no repite nada—). Va último.
 async function payUsdStep(order, invoiceId, p, state, ctx, deps, warnings) {
-  const fx = order.fx;
-  const date = fx?.date ?? todayArg();
-  if (!state.done[p.key] && p.amount < 0.01) return;
+  const date = order.fx?.date ?? todayArg();
+  if (!state.done[p.key] && p.pesos < 0.01) return;
   // Factura ya cerrada sin el cobro USD guardado (llegó a Odoo y se cortó antes
   // de guardarlo): no se repite, pero el vuelto sigue (se busca antes de crearlo).
   if (!state.done[p.key] && state.residual < 0.01 && !(p.change > 0)) return;
@@ -578,26 +561,15 @@ async function payUsdStep(order, invoiceId, p, state, ctx, deps, warnings) {
       warnings.push(`${p.label} no tiene diario de cobro en Ajustes → diarios de dólares: registrá el cobro en Odoo`);
       return;
     }
-    if (!(await odooRateMatches(fx, deps))) {
-      warnings.push(usdManualWarning(p, fx));
-      return;
-    }
-    // Lo que queda en pesos después del cobro (negativo: sobra).
-    const left = round2(state.residual - p.amount * fx.rate);
-    let writeoff = null;
-    // La diferencia de cambio cierra la factura (los cobros en pesos ya se registraron).
-    if (!(p.change > 0) && Math.abs(left) >= 0.01 && Math.abs(left) <= round2(fx.rate * 0.01)) {
-      const accountId = await fxWriteoffAccountId(ctx, deps);
-      if (accountId) writeoff = { accountId, label: 'Diferencia de cambio USD' };
-      else warnings.push(`${p.label}: no se encontró en Odoo la cuenta de diferencias de cambio (${ctx.settings?.fxWriteoffAccountCode}): la diferencia de ${pesosText(Math.abs(left))} quedó abierta en la factura`);
-    }
-    const paymentMethodLineId = await directLineFor(p, ctx.locale, deps, warnings);
+    // Lo aplicado a la factura: lo abierto si la diferencia es de centavos (hasta $ 1), si no lo que cubre.
+    const applied = Math.abs(state.residual - p.pesos) <= 1 ? state.residual : Math.min(p.pesos, state.residual);
+    const amount = round2(applied + (p.change > 0 ? p.change : 0));
     const paymentId = await deps.registerInvoicePayment(invoiceId, {
-      journalId: p.journalId, currencyId: p.currencyId, amount: p.amount, date, memo: paymentMemo(order, p), paymentMethodLineId, writeoff,
+      journalId: p.journalId, currencyId: p.currencyId, amount, date, memo: usdMemo(order, p), paymentMethodLineId: null, writeoff: null,
     });
-    state.done[p.key] = { journalId: p.journalId, currencyId: p.currencyId, amount: p.amount, pesos: p.pesos, paymentId: paymentId ?? null };
+    state.done[p.key] = { journalId: p.journalId, currencyId: p.currencyId, amount, pesos: p.pesos, usd: p.usd, rate: p.rate, paymentId: paymentId ?? null };
     await deps.saveOdooPayments(order.id, state.done);
-    state.residual = writeoff ? 0 : Math.max(0, left);
+    state.residual = round2(Math.max(0, state.residual - applied));
   }
   if (!(p.change > 0) || state.done.vuelto) return;
   const box = isInternal(order) ? 'internal' : 'fiscal';

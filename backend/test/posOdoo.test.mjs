@@ -473,7 +473,7 @@ test('registerChangePayment: pago saliente al cliente en pesos, publicado y conc
   const usdRead = calls.find((c) => c[0] === 'read' && c[1] === 'account.move.line' && !c[2].some((d) => d[0] === 'payment_id'));
   assert.deepEqual(usdRead[2], [
     ['matched_debit_ids.debit_move_id.move_id', '=', 400], ['account_id.account_type', '=', 'asset_receivable'],
-    ['reconciled', '=', false], ['parent_state', '=', 'posted'], ['currency_id', '=', 2],
+    ['reconciled', '=', false], ['parent_state', '=', 'posted'], ['currency_id', '=', 20],
   ]);
   const paymentRead = calls.find((c) => c[0] === 'read' && c[1] === 'account.payment');
   assert.deepEqual(paymentRead[2], [

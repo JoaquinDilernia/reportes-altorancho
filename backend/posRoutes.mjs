@@ -121,7 +121,8 @@ export function publicLocale(locale, settings) {
 }
 
 // Cotización del dólar del día (la crea si todavía no está); 503 si dolarapi no responde.
-router.get('/fx/today', ...cajas, handle(async () => ensureDailyRate()));
+// Blue del día, solo como referencia para la caja (la cotización de la venta la carga la caja; no se escribe en Odoo).
+router.get('/fx/today', ...cajas, handle(async () => ensureDailyRate({ writeOdooRate: null })));
 
 router.get('/config', ...auth, handle(async () => {
   const [locales, paymentMethods, promotions, settings] = await Promise.all([

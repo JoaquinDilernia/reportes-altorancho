@@ -453,7 +453,7 @@ export async function registerChangePayment({ partnerId = null, journalId, amoun
     if (usdLine) return usdLine;
     [usdLine] = await odoo.read('account.move.line', 'search_read', [[
       ['matched_debit_ids.debit_move_id.move_id', '=', invoiceId], ['account_id.account_type', '=', 'asset_receivable'],
-      ['reconciled', '=', false], ['parent_state', '=', 'posted'], ['currency_id', '=', USD_CURRENCY_ID],
+      ['reconciled', '=', false], ['parent_state', '=', 'posted'], ['currency_id', '=', ARS_CURRENCY_ID],
     ]], { fields: ['id', 'partner_id'], limit: 1 });
     if (!usdLine) throw new Error('no se encontró el cobro en dólares abierto de la factura');
     return usdLine;
@@ -565,6 +565,8 @@ export async function findGiftCardProducts() {
 
 // ---- Cotización del dólar en Odoo ----
 export const USD_CURRENCY_ID = 2;
+// Pesos (moneda de la compañía): el cobro en Efectivo USD va en pesos a los diarios de dólares.
+export const ARS_CURRENCY_ID = 20;
 const FX_COMPANY_ID = 1;
 
 const usdRateDomain = (date) => [['currency_id', '=', USD_CURRENCY_ID], ['name', '=', date], ['company_id', '=', FX_COMPANY_ID]];
