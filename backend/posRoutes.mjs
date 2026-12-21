@@ -17,6 +17,7 @@ import { searchCatalog, fetchFreeStock, groupStock, stockLocationIds } from './p
 import { readReservationsFor, appReservedFor } from './posStock.mjs';
 import * as orders from './posOrders.mjs';
 import { addGiftCard, removeGiftCard, annulOrderReleasingGifts } from './posGiftCardsService.mjs';
+import * as giftRegistry from './posGiftRegistryService.mjs';
 import { claimAndConfirmPos, annulPosOrder, invoicePosOrder, invoicingEnabledFor, payInvoiceAfterRetry, isInternal } from './posConfirm.mjs';
 import { findPartnerForLookup, listOdooOptions, listArStates, matchArStateId } from './posOdoo.mjs';
 import { lookupArca } from './posArca.mjs';
@@ -474,6 +475,15 @@ router.get('/admin/stats', ...admins, handle(async (req) => {
   const all = await orders.listOrdersByMonth(localIds, monthsBetween(from, to));
   return computePosStats(all, { from: from.getTime(), to: to.getTime() });
 }));
+
+// ---- Gift cards físicas (tarjetas impresas → cupón de Tiendanube) ----
+router.get('/gift-registry', ...cajas, handle((req) => giftRegistry.listCards({
+  state: req.query.state ? String(req.query.state) : null, q: req.query.q ? String(req.query.q) : '',
+})));
+router.get('/gift-registry/:number', ...cajas, handle((req) => giftRegistry.getCard(req.params.number)));
+router.post('/gift-registry/:number/activate', ...cajas, handle((req) => giftRegistry.activateCard(req.params.number, req.body ?? {}, req.posUser)));
+router.post('/gift-registry/:number/redeem', ...cajas, handle((req) => giftRegistry.redeemCard(req.params.number, req.body ?? {}, req.posUser)));
+router.patch('/gift-registry/:number', ...admins, handle((req) => giftRegistry.updateCard(req.params.number, req.body ?? {}, req.posUser)));
 
 // ---- Cambios y devoluciones web (panel y bot) ----
 router.use(createWebReturnsRouter({ admins }));

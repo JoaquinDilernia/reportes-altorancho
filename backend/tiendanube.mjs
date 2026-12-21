@@ -147,3 +147,33 @@ export async function findCouponByCode(code, req = request) {
 export async function setCouponValid(couponId, valid, write = writeRequest) {
   await write(`${BASE_URL}/${STORE_ID}/coupons/${encodeURIComponent(couponId)}`, 'PUT', { valid: Boolean(valid) });
 }
+
+// Crea un cupón y devuelve el cupón creado (con su id).
+export async function createCoupon(body, write = writeRequest) {
+  const { data } = await write(`${BASE_URL}/${STORE_ID}/coupons`, 'POST', body);
+  return data;
+}
+
+// Cambia campos de un cupón (valor, vigencia…).
+export async function updateCoupon(couponId, patch, write = writeRequest) {
+  const { data } = await write(`${BASE_URL}/${STORE_ID}/coupons/${encodeURIComponent(couponId)}`, 'PUT', patch);
+  return data;
+}
+
+// Todos los cupones cuyo código contiene `q` (todas las páginas).
+export async function findCouponsByQuery(q, req = request) {
+  let url = `${BASE_URL}/${STORE_ID}/coupons?q=${encodeURIComponent(q)}&per_page=200`;
+  const out = [];
+  while (url) {
+    let res;
+    try {
+      res = await req(url);
+    } catch (e) {
+      if (/error 404/.test(e?.message ?? '')) break;
+      throw e;
+    }
+    out.push(...(Array.isArray(res.data) ? res.data : []));
+    url = res.next ?? null;
+  }
+  return out;
+}
