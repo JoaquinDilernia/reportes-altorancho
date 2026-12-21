@@ -144,7 +144,8 @@ export async function activateCard(rawNumber, input, user, deps = {}) {
 export async function redeemCard(rawNumber, input, user, deps = {}) {
   const { db, findCouponByCode, setCouponValid, now } = { ...defaultDeps(), ...deps };
   const number = cardNumberOf(rawNumber);
-  const usedRef = cleanText(input?.usedRef, 40) || null;
+  const usedRef = cleanText(input?.usedRef, 40);
+  if (usedRef.length < 3) throw new Error('Falta el número de venta de Odoo del canje');
   const localId = localOf(user, input?.localId);
 
   let card = await readCard(db, number);

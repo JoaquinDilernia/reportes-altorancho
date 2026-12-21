@@ -123,14 +123,14 @@ test('redeemCard: canje en el local desactiva el cupón', async () => {
   assert.equal(card.usedLocalId, 'BL');
   assert.equal(card.usedRef, 'S0999');
   assert.deepEqual(calls.setValid, [[tn.get(N).id, false]]);
-  await assert.rejects(redeemCard(N, {}, caja, deps), /ya se usó en el local BL/);
+  await assert.rejects(redeemCard(N, { usedRef: 'S0999' }, caja, deps), /ya se usó en el local BL/);
 });
 
 test('redeemCard: si ya se usó en la web, la marca y rechaza', async () => {
   const { db, tn, deps, calls } = await setup();
   await activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
   tn.get(N).used = 1;
-  await assert.rejects(redeemCard(N, {}, caja, deps), /ya se usó en la tienda online/);
+  await assert.rejects(redeemCard(N, { usedRef: 'S0999' }, caja, deps), /ya se usó en la tienda online/);
   const s = await stored(db);
   assert.equal(s.state, 'usada');
   assert.equal(s.usedChannel, 'web');
@@ -141,13 +141,13 @@ test('redeemCard: si no se puede desactivar el cupón, sigue activa', async () =
   const { db, deps } = await setup();
   await activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
   deps.setCouponValid = async () => { throw new Error('timeout'); };
-  await assert.rejects(redeemCard(N, {}, caja, deps), /sigue activa/);
+  await assert.rejects(redeemCard(N, { usedRef: 'S0999' }, caja, deps), /sigue activa/);
   assert.equal((await stored(db)).state, 'activa');
 });
 
 test('redeemCard: tarjeta sin activar', async () => {
   const { deps } = await setup();
-  await assert.rejects(redeemCard(N, {}, caja, deps), /todavía no fue activada/);
+  await assert.rejects(redeemCard(N, { usedRef: 'S0999' }, caja, deps), /todavía no fue activada/);
 });
 
 test('getCard y listCards se sincronizan con Tiendanube', async () => {
@@ -213,4 +213,13 @@ test('activateCard: el número de venta de Odoo es obligatorio', async () => {
   await assert.rejects(activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: '  ' }, caja, deps), /Falta el número de venta de Odoo/);
   assert.equal((await stored(db)).state, 'disponible');
   assert.equal(calls.create, 0);
+});
+
+test('redeemCard: el número de venta de Odoo del canje es obligatorio', async () => {
+  const { db, deps, calls } = await setup();
+  await activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
+  await assert.rejects(redeemCard(N, {}, caja, deps), /Falta el número de venta de Odoo del canje/);
+  await assert.rejects(redeemCard(N, { usedRef: ' ' }, caja, deps), /Falta el número de venta de Odoo del canje/);
+  assert.equal((await stored(db)).state, 'activa');
+  assert.deepEqual(calls.setValid, []);
 });
