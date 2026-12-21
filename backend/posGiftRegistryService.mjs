@@ -86,7 +86,8 @@ export async function activateCard(rawNumber, input, user, deps = {}) {
   const number = cardNumberOf(rawNumber);
   const amount = parseAmount(input?.amount);
   const email = parseEmail(input?.email);
-  const odooRef = cleanText(input?.odooRef, 40) || null;
+  const odooRef = cleanText(input?.odooRef, 40);
+  if (odooRef.length < 3) throw new Error('Falta el número de venta de Odoo');
   const localId = localOf(user, input?.localId);
 
   // El monto tiene que ser el de un SKU de gift en Odoo. Si Odoo no responde,
@@ -182,7 +183,10 @@ export async function updateCard(rawNumber, input, user, deps = {}) {
   if (card.state !== 'activa') throw Object.assign(new Error('Solo se puede corregir una tarjeta activa'), { status: 409 });
   const patch = {};
   if (input?.email !== undefined) patch.email = parseEmail(input.email);
-  if (input?.odooRef !== undefined) patch.odooRef = cleanText(input.odooRef, 40) || null;
+  if (input?.odooRef !== undefined) {
+    patch.odooRef = cleanText(input.odooRef, 40);
+    if (patch.odooRef.length < 3) throw new Error('Falta el número de venta de Odoo');
+  }
   if (input?.amount !== undefined) {
     const amount = parseAmount(input.amount);
     if (amount !== card.amount) {

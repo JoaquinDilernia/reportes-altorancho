@@ -83,39 +83,39 @@ test('activateCard: crea el cupón y deja la tarjeta activa', async () => {
 
 test('activateCard: no activa dos veces ni números fuera del registro', async () => {
   const { deps, calls } = await setup();
-  await activateCard(N, { amount: 1000, email: 'a@b.com' }, caja, deps);
-  await assert.rejects(activateCard(N, { amount: 1000, email: 'a@b.com' }, caja, deps), /ya está activada por/);
-  await assert.rejects(activateCard('1111222233334444', { amount: 1000, email: 'a@b.com' }, caja, deps), /no está en el registro/);
-  await assert.rejects(activateCard('123', { amount: 1000, email: 'a@b.com' }, caja, deps), /16 dígitos/);
+  await activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
+  await assert.rejects(activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps), /ya está activada por/);
+  await assert.rejects(activateCard('1111222233334444', { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps), /no está en el registro/);
+  await assert.rejects(activateCard('123', { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps), /16 dígitos/);
   assert.equal(calls.create, 1);
 });
 
 test('activateCard: si Tiendanube falla, la tarjeta vuelve a disponible', async () => {
   const { db, deps } = await setup();
   deps.createCoupon = async () => { throw new Error('Tiendanube API error 500'); };
-  await assert.rejects(activateCard(N, { amount: 1000, email: 'a@b.com' }, caja, deps), /No se pudo crear el cupón/);
+  await assert.rejects(activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps), /No se pudo crear el cupón/);
   assert.equal((await stored(db)).state, 'disponible');
 });
 
 test('activateCard: adopta un cupón previo igual, rechaza uno distinto', async () => {
   const { tn, deps, calls } = await setup();
   tn.set(N, { id: 9, code: N, type: 'absolute', value: '1000.00', valid: true, used: 0, max_uses: 1 });
-  const card = await activateCard(N, { amount: 1000, email: 'a@b.com' }, caja, deps);
+  const card = await activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
   assert.equal(card.couponId, 9);
   assert.equal(calls.create, 0);
   tn.set(N2, { id: 10, code: N2, type: 'absolute', value: '5000.00', valid: true, used: 0, max_uses: 1 });
-  await assert.rejects(activateCard(N2, { amount: 1000, email: 'a@b.com' }, caja, deps), /no coincide/);
+  await assert.rejects(activateCard(N2, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps), /no coincide/);
 });
 
 test('activateCard: el admin elige el local', async () => {
   const { deps } = await setup();
-  const card = await activateCard(N, { amount: 1000, email: 'a@b.com', localId: 'BL' }, admin, deps);
+  const card = await activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001', localId: 'BL' }, admin, deps);
   assert.equal(card.activatedLocalId, 'BL');
 });
 
 test('redeemCard: canje en el local desactiva el cupón', async () => {
   const { tn, deps, calls } = await setup();
-  await activateCard(N, { amount: 1000, email: 'a@b.com' }, caja, deps);
+  await activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
   const card = await redeemCard(N, { usedRef: 'S0999' }, { ...caja, name: 'Caro', localId: 'BL' }, deps);
   assert.equal(card.state, 'usada');
   assert.equal(card.usedChannel, 'local');
@@ -128,7 +128,7 @@ test('redeemCard: canje en el local desactiva el cupón', async () => {
 
 test('redeemCard: si ya se usó en la web, la marca y rechaza', async () => {
   const { db, tn, deps, calls } = await setup();
-  await activateCard(N, { amount: 1000, email: 'a@b.com' }, caja, deps);
+  await activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
   tn.get(N).used = 1;
   await assert.rejects(redeemCard(N, {}, caja, deps), /ya se usó en la tienda online/);
   const s = await stored(db);
@@ -139,7 +139,7 @@ test('redeemCard: si ya se usó en la web, la marca y rechaza', async () => {
 
 test('redeemCard: si no se puede desactivar el cupón, sigue activa', async () => {
   const { db, deps } = await setup();
-  await activateCard(N, { amount: 1000, email: 'a@b.com' }, caja, deps);
+  await activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
   deps.setCouponValid = async () => { throw new Error('timeout'); };
   await assert.rejects(redeemCard(N, {}, caja, deps), /sigue activa/);
   assert.equal((await stored(db)).state, 'activa');
@@ -152,8 +152,8 @@ test('redeemCard: tarjeta sin activar', async () => {
 
 test('getCard y listCards se sincronizan con Tiendanube', async () => {
   const { tn, deps } = await setup();
-  await activateCard(N, { amount: 1000, email: 'a@b.com' }, caja, deps);
-  await activateCard(N2, { amount: 2000, email: 'c@d.com' }, caja, deps);
+  await activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
+  await activateCard(N2, { amount: 2000, email: 'c@d.com', odooRef: 'S0001' }, caja, deps);
   assert.equal((await getCard(N, deps)).state, 'activa');
   tn.get(N).used = 1;
   const list = await listCards({}, deps);
@@ -167,7 +167,7 @@ test('getCard y listCards se sincronizan con Tiendanube', async () => {
 
 test('listCards: si Tiendanube falla devuelve la lista con aviso', async () => {
   const { deps } = await setup();
-  await activateCard(N, { amount: 1000, email: 'a@b.com' }, caja, deps);
+  await activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
   deps.findCouponsByQuery = async () => { throw new Error('caído'); };
   const list = await listCards({}, deps);
   assert.equal(list.cards.length, 1);
@@ -176,8 +176,8 @@ test('listCards: si Tiendanube falla devuelve la lista con aviso', async () => {
 
 test('updateCard: corrige monto en Tiendanube y mail', async () => {
   const { tn, deps, calls } = await setup();
-  await activateCard(N, { amount: 1000, email: 'a@b.com' }, caja, deps);
-  const card = await updateCard(N, { amount: 1500, email: 'x@y.com' }, admin, deps);
+  await activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
+  const card = await updateCard(N, { amount: 1500, email: 'x@y.com', odooRef: 'S0001' }, admin, deps);
   assert.equal(card.amount, 1500);
   assert.equal(card.sku, 'GFT002');
   assert.equal(card.email, 'x@y.com');
@@ -192,9 +192,9 @@ test('listGiftSkus: SKUs ordenados por monto', async () => {
 
 test('activateCard: guarda el SKU y rechaza montos sin SKU', async () => {
   const { db, deps, calls } = await setup();
-  const card = await activateCard(N, { amount: 2000, email: 'a@b.com' }, caja, deps);
+  const card = await activateCard(N, { amount: 2000, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
   assert.equal(card.sku, 'GFT003');
-  await assert.rejects(activateCard(N2, { amount: 1234, email: 'a@b.com' }, caja, deps), /No hay SKU de gift card en Odoo/);
+  await assert.rejects(activateCard(N2, { amount: 1234, email: 'a@b.com', odooRef: 'S0001' }, caja, deps), /No hay SKU de gift card en Odoo/);
   assert.equal((await stored(db, N2)).state, 'disponible');
   assert.equal(calls.create, 1);
 });
@@ -202,7 +202,15 @@ test('activateCard: guarda el SKU y rechaza montos sin SKU', async () => {
 test('activateCard: si Odoo no responde, activa igual sin SKU', async () => {
   const { deps } = await setup();
   deps.findGiftCardProducts = async () => { throw new Error('odoo caído'); };
-  const card = await activateCard(N, { amount: 1234, email: 'a@b.com' }, caja, deps);
+  const card = await activateCard(N, { amount: 1234, email: 'a@b.com', odooRef: 'S0001' }, caja, deps);
   assert.equal(card.state, 'activa');
   assert.equal(card.sku, null);
+});
+
+test('activateCard: el número de venta de Odoo es obligatorio', async () => {
+  const { db, deps, calls } = await setup();
+  await assert.rejects(activateCard(N, { amount: 1000, email: 'a@b.com' }, caja, deps), /Falta el número de venta de Odoo/);
+  await assert.rejects(activateCard(N, { amount: 1000, email: 'a@b.com', odooRef: '  ' }, caja, deps), /Falta el número de venta de Odoo/);
+  assert.equal((await stored(db)).state, 'disponible');
+  assert.equal(calls.create, 0);
 });
