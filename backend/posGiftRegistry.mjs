@@ -76,6 +76,7 @@ export function publicCard(number, d) {
     batch: d.batch ?? null,
     state: d.state,
     amount: d.amount ?? null,
+    sku: d.sku ?? null,
     email: d.email ?? null,
     odooRef: d.odooRef ?? null,
     couponId: d.couponId ?? null,

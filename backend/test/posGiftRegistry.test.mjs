@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFakeFirestore } from './helpers/fakeFirestore.mjs';
 import { parseAmount, parseEmail, parseRegistryCsv, reconcilePatch, couponBody, normalizeCardNumber } from '../posGiftRegistry.mjs';
-import { activateCard, redeemCard, getCard, listCards, updateCard, importRegistry } from '../posGiftRegistryService.mjs';
+import { activateCard, redeemCard, getCard, listCards, updateCard, importRegistry, listGiftSkus } from '../posGiftRegistryService.mjs';
+const PRODUCTS = [1000, 1500, 2000, 50000].map((v, i) => ({ id: i + 1, default_code: 'GFT00' + (i + 1), lst_price: v })).reverse();
 
 const N = '4538208656905757';
 const N2 = '4538208602035291';
@@ -23,6 +24,7 @@ function setup() {
     setCouponValid: async (id, valid) => { calls.setValid.push([id, valid]); for (const c of tn.values()) if (c.id === id) c.valid = valid; },
     updateCoupon: async (id, patch) => { calls.update.push([id, patch]); for (const c of tn.values()) if (c.id === id) Object.assign(c, patch); },
     findCouponsByQuery: async (q) => [...tn.values()].filter((c) => c.code.includes(q)),
+    findGiftCardProducts: async () => PRODUCTS,
   };
   return importRegistry([{ number: N, batch: 'Plancha_1' }, { number: N2, batch: 'Plancha_1' }], deps).then(() => ({ db, tn, deps, calls }));
 }
@@ -177,6 +179,30 @@ test('updateCard: corrige monto en Tiendanube y mail', async () => {
   await activateCard(N, { amount: 1000, email: 'a@b.com' }, caja, deps);
   const card = await updateCard(N, { amount: 1500, email: 'x@y.com' }, admin, deps);
   assert.equal(card.amount, 1500);
+  assert.equal(card.sku, 'GFT002');
   assert.equal(card.email, 'x@y.com');
   assert.deepEqual(calls.update, [[tn.get(N).id, { value: '1500.00' }]]);
+});
+
+test('listGiftSkus: SKUs ordenados por monto', async () => {
+  const skus = await listGiftSkus({ findGiftCardProducts: async () => PRODUCTS });
+  assert.deepEqual(skus.map((x) => x.amount), [1000, 1500, 2000, 50000]);
+  assert.equal(skus[0].sku, 'GFT001');
+});
+
+test('activateCard: guarda el SKU y rechaza montos sin SKU', async () => {
+  const { db, deps, calls } = await setup();
+  const card = await activateCard(N, { amount: 2000, email: 'a@b.com' }, caja, deps);
+  assert.equal(card.sku, 'GFT003');
+  await assert.rejects(activateCard(N2, { amount: 1234, email: 'a@b.com' }, caja, deps), /No hay SKU de gift card en Odoo/);
+  assert.equal((await stored(db, N2)).state, 'disponible');
+  assert.equal(calls.create, 1);
+});
+
+test('activateCard: si Odoo no responde, activa igual sin SKU', async () => {
+  const { deps } = await setup();
+  deps.findGiftCardProducts = async () => { throw new Error('odoo caído'); };
+  const card = await activateCard(N, { amount: 1234, email: 'a@b.com' }, caja, deps);
+  assert.equal(card.state, 'activa');
+  assert.equal(card.sku, null);
 });
