@@ -480,6 +480,7 @@ router.get('/admin/stats', ...admins, handle(async (req) => {
 router.get('/gift-registry', ...cajas, handle((req) => giftRegistry.listCards({
   state: req.query.state ? String(req.query.state) : null, q: req.query.q ? String(req.query.q) : '',
 })));
+router.get('/gift-registry/skus', ...cajas, handle(() => giftRegistry.listGiftSkus()));
 router.get('/gift-registry/:number', ...cajas, handle((req) => giftRegistry.getCard(req.params.number)));
 router.post('/gift-registry/:number/activate', ...cajas, handle((req) => giftRegistry.activateCard(req.params.number, req.body ?? {}, req.posUser)));
 router.post('/gift-registry/:number/redeem', ...cajas, handle((req) => giftRegistry.redeemCard(req.params.number, req.body ?? {}, req.posUser)));

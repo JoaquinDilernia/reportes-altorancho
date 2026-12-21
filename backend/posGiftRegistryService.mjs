@@ -8,6 +8,8 @@ import {
 } from './tiendanube.mjs';
 import { pesos } from './posFormat.mjs';
 import { isAdminRole } from './posAuth.mjs';
+import { findGiftCardProducts as odooFindGiftCardProducts } from './posOdoo.mjs';
+import { pickGiftProduct } from './posGiftCards.mjs';
 import {
   REGISTRY_COLLECTION, SOLD_STATES, STALE_ACTIVATION_MS, normalizeCardNumber, isCardNumber, parseAmount,
   parseEmail, cleanText, couponBody, couponAdoptable, reconcilePatch, publicCard, couponPrefixes,
@@ -20,8 +22,18 @@ const defaultDeps = () => ({
   updateCoupon: tnUpdateCoupon,
   setCouponValid: tnSetCouponValid,
   findCouponsByQuery: tnFindCouponsByQuery,
+  findGiftCardProducts: odooFindGiftCardProducts,
   now: () => new Date(),
 });
+
+// SKUs de gift card en Odoo (GFT…), de menor a mayor monto: [{ sku, amount }].
+export async function listGiftSkus(deps = {}) {
+  const { findGiftCardProducts } = { ...defaultDeps(), ...deps };
+  return (await findGiftCardProducts())
+    .filter((p) => String(p.default_code || '').startsWith('GFT') && Number(p.lst_price) > 0)
+    .map((p) => ({ sku: p.default_code, amount: Math.round(Number(p.lst_price)) }))
+    .sort((a, b) => a.amount - b.amount);
+}
 
 const toMs = (v) => (v?.toDate ? v.toDate().getTime() : v ? new Date(v).getTime() : 0);
 const fmtDate = (v) => (v ? new Intl.DateTimeFormat('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', dateStyle: 'short' }).format(new Date(toMs(v))) : '');
@@ -70,12 +82,23 @@ export async function getCard(rawNumber, deps = {}) {
 }
 
 export async function activateCard(rawNumber, input, user, deps = {}) {
-  const { db, findCouponByCode, createCoupon, now } = { ...defaultDeps(), ...deps };
+  const { db, findCouponByCode, createCoupon, findGiftCardProducts, now } = { ...defaultDeps(), ...deps };
   const number = cardNumberOf(rawNumber);
   const amount = parseAmount(input?.amount);
   const email = parseEmail(input?.email);
   const odooRef = cleanText(input?.odooRef, 40) || null;
   const localId = localOf(user, input?.localId);
+
+  // El monto tiene que ser el de un SKU de gift en Odoo. Si Odoo no responde,
+  // no se frena la venta: se activa sin SKU registrado.
+  let sku = null;
+  let products = null;
+  try { products = await findGiftCardProducts(); } catch { products = null; }
+  if (products) {
+    const product = pickGiftProduct(products, amount);
+    if (!product) throw new Error(`No hay SKU de gift card en Odoo por ${pesos(amount)}: elegí un monto de la lista`);
+    sku = product.sku;
+  }
 
   const cardRef = ref(db, number);
   await db.runTransaction(async (tx) => {
@@ -109,7 +132,7 @@ export async function activateCard(rawNumber, input, user, deps = {}) {
   }
 
   const patch = {
-    state: 'activa', amount, email, odooRef, couponId: coupon.id,
+    state: 'activa', amount, sku, email, odooRef, couponId: coupon.id,
     activatedAt: now(), activatedBy: user.name ?? null, activatedLocalId: localId,
     activatingAt: null, activatingBy: null, warning: null,
   };
@@ -153,7 +176,7 @@ export async function redeemCard(rawNumber, input, user, deps = {}) {
 
 // Admin: corregir monto o mail de una tarjeta activa (el monto también en Tiendanube).
 export async function updateCard(rawNumber, input, user, deps = {}) {
-  const { db, findCouponByCode, updateCoupon, now } = { ...defaultDeps(), ...deps };
+  const { db, findCouponByCode, updateCoupon, findGiftCardProducts, now } = { ...defaultDeps(), ...deps };
   const number = cardNumberOf(rawNumber);
   let card = await readCard(db, number);
   if (card.state !== 'activa') throw Object.assign(new Error('Solo se puede corregir una tarjeta activa'), { status: 409 });
@@ -163,6 +186,9 @@ export async function updateCard(rawNumber, input, user, deps = {}) {
   if (input?.amount !== undefined) {
     const amount = parseAmount(input.amount);
     if (amount !== card.amount) {
+      const product = pickGiftProduct(await findGiftCardProducts(), amount);
+      if (!product) throw new Error(`No hay SKU de gift card en Odoo por ${pesos(amount)}`);
+      patch.sku = product.sku;
       const coupon = await findCouponByCode(number);
       card = await applyCoupon(db, number, card, coupon, now());
       if (card.state !== 'activa') throw Object.assign(new Error(notActiveError(card)), { status: 409 });
