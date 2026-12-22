@@ -47,13 +47,22 @@ describe('período de Meta', () => {
       ...BLACK, level: 'ad', totalSpend: 10000, omitted: 0,
       rows: [{ id: '1001', name: 'ad 1001', family: 'sales', metrics: { spend: 10000, purchases: 2, purchaseValue: 50000, roas: 5, cpa: 5000 } }],
     });
-    expect(meta.calls).toEqual([['ad', BLACK.since, BLACK.until]]);
+    expect(meta.calls).toHaveLength(2);
+    expect(meta.calls).toEqual(expect.arrayContaining([['ad', BLACK.since, BLACK.until], ['account', BLACK.since, BLACK.until]]));
   });
   it('con 60 anuncios manda los 50 de mayor gasto y el gasto total de todos', async () => {
     const res = await metaPeriod({ meta: metaWith(Array.from({ length: 60 }, (_, i) => row(i, i + 1))) }, { ...BLACK, level: 'ad' }, TODAY);
     expect(res.rows).toHaveLength(50);
     expect(res.rows[0].metrics.spend).toBe(60);
     expect(res).toMatchObject({ omitted: 10, totalSpend: 1830 });
+  });
+  it('el total es el de la cuenta, y avisa si el detalle no llega a cubrirlo', async () => {
+    const meta = metaWith([row(1, 100)]);
+    const { getInsights } = meta;
+    meta.getInsights = async (level, ...r) => (level === 'account' ? [{ spend: '1000' }] : getInsights(level, ...r));
+    const res = await metaPeriod({ meta }, { ...BLACK, level: 'ad' }, TODAY);
+    expect(res.totalSpend).toBe(1000);
+    expect(res.note).toMatch(/900/);
   });
   it('un objeto borrado en Meta aparece igual, sin nombre', async () => {
     const res = await metaPeriod({ meta: metaWith([row(1, 100)], { getByIds: async () => [] }) }, { ...BLACK, level: 'ad' }, TODAY);

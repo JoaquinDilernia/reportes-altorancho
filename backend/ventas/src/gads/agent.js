@@ -179,11 +179,16 @@ const decisionInput = (input) => {
 const images = (c) => ['landscape', 'square', 'portrait'].filter((slot) => c[slot]);
 const list = (v) => (Array.isArray(v) ? v : []);
 
-export async function buildGoogleContext({ gads, repo, settings, now = new Date() }) {
+export async function loadGoogleSnapshot({ gads, settings, now = new Date() }) {
+  const purchaseAction = await resolvePurchaseAction(gads, settings);
+  return { purchaseAction, snapshot: await buildGoogleSnapshot({ gads, purchaseAction, now }) };
+}
+
+// El chat pasa su propio loadSnapshot (con caché); lo del panel se lee siempre en el momento
+export async function buildGoogleContext({ gads, repo, settings, now = new Date(), loadSnapshot = (s) => loadGoogleSnapshot({ gads, settings: s, now }) }) {
   const s = settings ?? await repo.getSettings();
-  const purchaseAction = await resolvePurchaseAction(gads, s);
-  const [snapshot, unusedCreatives, openRequests, learnings, pending, recent, toEvaluate, openQuestions, answeredQuestions, teamChat] = await Promise.all([
-    buildGoogleSnapshot({ gads, purchaseAction, now }),
+  const [{ purchaseAction, snapshot }, unusedCreatives, openRequests, learnings, pending, recent, toEvaluate, openQuestions, answeredQuestions, teamChat] = await Promise.all([
+    loadSnapshot(s),
     repo.listCreatives({ status: 'unused' }),
     repo.listRequests({ status: 'open' }),
     repo.listLearnings({ activeOnly: true }),

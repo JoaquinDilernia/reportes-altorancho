@@ -49,7 +49,12 @@ function Composer({ text, setText, onSend, disabled, placeholder }) {
 const Thinking = () => <p className="muted" role="status">El agente está mirando la cuenta. Puede tardar un minuto…</p>;
 
 function ChatList({ api, base, label, canAsk, examples, onOpen, onChange }) {
-  const chats = usePolling(() => api.get(`${base}/chats`).then((r) => r.chats), [api, base], 60_000);
+  // Si hay una contestándose (por ejemplo, se recargó la página), la lista se vuelve a pedir cada 3 s
+  const [fast, setFast] = useState(false);
+  const chats = usePolling(() => api.get(`${base}/chats`).then((r) => {
+    setFast(r.chats.some((c) => c.answering));
+    return r.chats;
+  }), [api, base], fast ? 3000 : 60_000);
   const { busy, error, run } = useAction();
   const [text, setText] = useState('');
   const [asking, setAsking] = useState('');
@@ -97,7 +102,7 @@ function ChatList({ api, base, label, canAsk, examples, onOpen, onChange }) {
       {list.map((c) => (
         <button key={c.id} type="button" className="chat-row" onClick={() => onOpen(c.id)}>
           <span>{c.title || 'Consulta'}</span>
-          <span className="note">{fmtRelative(c.updated_at)} · {c.message_count === 1 ? '1 mensaje' : `${c.message_count} mensajes`}</span>
+          <span className="note">{c.answering ? 'El agente está contestando…' : `${fmtRelative(c.updated_at)} · ${c.message_count === 1 ? '1 mensaje' : `${c.message_count} mensajes`}`}</span>
         </button>
       ))}
     </>

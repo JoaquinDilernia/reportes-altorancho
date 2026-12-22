@@ -3,11 +3,14 @@ import { artDate } from '../engine/dates.js';
 import { META_PERIOD_TOOL, PERIOD_TOOL, metaPeriod } from './period.js';
 import { TOOL_DEFINITIONS } from './tools.js';
 import { AGENT_KNOWLEDGE } from './systemPrompt.js';
-import { buildContext, createDispatcher, DEFAULT_MODEL } from './agent.js';
+import { buildSnapshot } from './snapshot.js';
+import { buildContext, createDispatcher, DEFAULT_MODEL, igPostsForContext } from './agent.js';
 
 const MAX_TURNS = 8;
 const HISTORY = 20;
-const CONTEXT_TTL_MS = 10 * 60_000;
+const SNAPSHOT_TTL_MS = 10 * 60_000;
+const CUT_NOTE = '(La respuesta se cortó por larga: pedime que siga.)';
+const PARTIAL = 'Dejé hecho lo que ves acá abajo, pero se cortó antes de que terminara de contestarte. Volvé a preguntarme si te falta algo.';
 // En el chat no se le pregunta al equipo (ya está hablando con él) ni se evalúan decisiones: eso es de la corrida diaria
 const NOT_IN_CHAT = new Set(['ask_team', 'record_outcome']);
 export const chatTools = (tools) => tools.filter((t) => !NOT_IN_CHAT.has(t.name));
@@ -40,28 +43,36 @@ export const withPeriod = (period, dispatch) => async (name, input, opts) => {
   }
 };
 
+// Lo que se lee de la plataforma se reusa 10 minutos entre todas las charlas (cuida su límite de llamadas). Un error no se guarda.
+export function cached(load) {
+  let hit = null;
+  return (...args) => {
+    if (hit && Date.now() - hit.at < SNAPSHOT_TTL_MS) return hit.value;
+    const entry = { at: Date.now(), value: load(...args) };
+    entry.value.catch(() => { if (hit === entry) hit = null; });
+    hit = entry;
+    return entry.value;
+  };
+}
+
+// El contexto se parte en dos: la cuenta (pesado, cambia cada 10 minutos) y lo del panel (piezas, aprendizajes,
+// recomendaciones), que cambia seguido. Así un cambio en el panel no invalida la caché de prompts de lo pesado.
+function contextBlocks(text) {
+  const cut = text.indexOf('\n\n## unusedCreatives');
+  const parts = cut < 0 ? [text] : [text.slice(0, cut), text.slice(cut + 2)];
+  return parts.map((t, i) => ({ type: 'text', text: i ? t : `Datos actuales de la cuenta:\n\n${t}`, cache_control: { type: 'ephemeral' } }));
+}
+
 // Chat con un agente de pauta: contesta la última consulta del equipo con los datos de la cuenta.
-// loadContext() → texto; dispatch(name, input, { chatId }) → resultado de la herramienta
+// loadContext() → texto (se pide en cada consulta); dispatch(name, input, { chatId }) → resultado de la herramienta
 export function createChatReplier({ anthropic, repo, model = DEFAULT_MODEL, system, tools, loadContext, dispatch }) {
   const busy = new Set();
-  let context = null;
 
-  // Los datos de la cuenta se arman una vez cada 10 minutos para todas las charlas: cuidan el límite de llamadas
-  // de la plataforma y las repreguntas usan la caché de prompts
-  function currentContext() {
-    if (context && Date.now() - context.at < CONTEXT_TTL_MS) return context.text;
-    const entry = { at: Date.now(), text: loadContext() };
-    entry.text.catch(() => { if (context === entry) context = null; });
-    context = entry;
-    return entry.text;
-  }
-
-  async function answer(chatId, history) {
+  // Va sumando en `actions` lo que deja hecho y devuelve el texto final
+  async function answer(chatId, history, actions) {
     const messages = history.map((m) => ({ role: m.role, content: m.content }));
     while (messages[0]?.role === 'assistant') messages.shift();
-    const data = await currentContext();
-    const actions = [];
-    let text = '';
+    const data = contextBlocks(await loadContext());
     for (let turn = 0; turn < MAX_TURNS; turn++) {
       const resp = await anthropic.beta.messages.stream({
         model,
@@ -70,18 +81,19 @@ export function createChatReplier({ anthropic, repo, model = DEFAULT_MODEL, syst
         output_config: { effort: 'medium' },
         betas: ['server-side-fallback-2026-07-01'],
         fallbacks: 'default',
-        system: [
-          { type: 'text', text: system },
-          { type: 'text', text: `Datos actuales de la cuenta:\n\n${data}`, cache_control: { type: 'ephemeral' } },
-        ],
+        system: [{ type: 'text', text: system }, ...data],
         tools,
+        // En el último turno ya no puede seguir midiendo: contesta con lo que tiene
+        ...(turn === MAX_TURNS - 1 ? { tool_choice: { type: 'none' } } : {}),
         messages,
       }).finalMessage();
       if (resp.stop_reason === 'refusal') throw new Error('el modelo no pudo contestar esta consulta.');
       messages.push({ role: 'assistant', content: resp.content });
-      const said = resp.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
-      if (said) text = said;
-      if (resp.stop_reason !== 'tool_use') break;
+      if (resp.stop_reason !== 'tool_use') {
+        const text = resp.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
+        if (!text) break;
+        return resp.stop_reason === 'max_tokens' ? `${text}\n\n${CUT_NOTE}` : text;
+      }
       const results = [];
       for (const block of resp.content.filter((b) => b.type === 'tool_use')) {
         const input = block.input ?? {};
@@ -95,8 +107,7 @@ export function createChatReplier({ anthropic, repo, model = DEFAULT_MODEL, syst
       }
       messages.push({ role: 'user', content: results });
     }
-    if (!text) throw new Error('no devolvió una respuesta.');
-    return repo.addChatMessage({ chatId, role: 'assistant', content: text, actions });
+    throw new Error('no devolvió una respuesta.');
   }
 
   // Contesta el último mensaje del equipo y guarda la respuesta con lo que hizo el agente.
@@ -108,11 +119,15 @@ export function createChatReplier({ anthropic, repo, model = DEFAULT_MODEL, syst
       if (message) await repo.addChatMessage({ chatId, role: 'user', content: message });
       const history = (await repo.listChatMessages(chatId)).slice(-HISTORY);
       if (history.at(-1)?.role !== 'user') throw httpError(409, 'No hay ninguna consulta para contestar.');
+      const actions = [];
+      const save = (content) => repo.addChatMessage({ chatId, role: 'assistant', content, actions });
       try {
-        return await answer(chatId, history);
+        return await save(await answer(chatId, history, actions));
       } catch (err) {
         // El status de Claude o de la plataforma no sale tal cual: un 401 de ellos deslogearía el panel
         console.error('[consultas]', err);
+        // Lo que ya dejó en el panel se cuenta: reintentar desde cero lo duplicaría
+        if (actions.length) return await save(PARTIAL);
         throw httpError(502, `El agente no pudo contestar: ${String(err.message || err)}`);
       }
     } finally {
@@ -126,9 +141,11 @@ export function createChatReplier({ anthropic, repo, model = DEFAULT_MODEL, syst
 export function createAdsChat({ anthropic, meta, reports, repo, identity, model }) {
   // Sin execute y con autonomous en false siempre: desde el chat nada se ejecuta solo
   const dispatch = createDispatcher({ meta, repo, execute: null });
+  const loadSnapshot = cached(() => buildSnapshot({ meta, reports }));
+  const loadIgPosts = cached(() => igPostsForContext({ meta, repo, identity }));
   return createChatReplier({
     anthropic, repo, model, system: CHAT_SYSTEM, tools: [...chatTools(TOOL_DEFINITIONS), META_PERIOD_TOOL],
-    loadContext: () => buildContext({ meta, reports, repo, identity }),
+    loadContext: () => buildContext({ meta, reports, repo, identity, loadSnapshot, loadIgPosts }),
     dispatch: withPeriod(
       (input, today) => metaPeriod({ meta }, input, today),
       (name, input, { chatId }) => dispatch(name, input, { runId: null, chatId, settings: { autonomous: false } }),

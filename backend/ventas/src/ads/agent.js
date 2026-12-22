@@ -210,7 +210,7 @@ export function createDispatcher({ meta, repo, execute }) {
   };
 }
 
-async function igPostsForContext({ meta, repo, identity }) {
+export async function igPostsForContext({ meta, repo, identity }) {
   try {
     const { igUserId } = await identity();
     if (!igUserId) return { error: 'La cuenta publicitaria no tiene una cuenta de Instagram vinculada.' };
@@ -251,9 +251,13 @@ export function trimForAgent(snapshot) {
   return { campaigns, adsets, ads, omitted };
 }
 
-export async function buildContext({ meta, reports, repo, identity }) {
+// El chat pasa sus propios loadSnapshot/loadIgPosts (con caché); lo del panel se lee siempre en el momento
+export async function buildContext({
+  meta, reports, repo, identity,
+  loadSnapshot = () => buildSnapshot({ meta, reports }), loadIgPosts: loadPosts = () => igPostsForContext({ meta, repo, identity }),
+}) {
   const [snapshot, settings, unusedCreatives, openRequests, learnings, pending, recent, toEvaluate, openQuestions, answeredQuestions, teamChat, igPosts] = await Promise.all([
-    buildSnapshot({ meta, reports }),
+    loadSnapshot(),
     repo.getSettings(),
     repo.listCreatives({ status: 'unused' }),
     repo.listRequests({ status: 'open' }),
@@ -264,7 +268,7 @@ export async function buildContext({ meta, reports, repo, identity }) {
     repo.listQuestions({ status: 'open', limit: 30 }),
     repo.answeredSinceLastRun(),
     repo.chatSinceLastRun(),
-    igPostsForContext({ meta, repo, identity }),
+    loadPosts(),
   ]);
   const structure = trimForAgent(snapshot);
   const sections = {

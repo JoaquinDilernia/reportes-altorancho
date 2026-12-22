@@ -13,7 +13,10 @@ export function mountChatRoutes(r, { base, repo, chatReply, missing }) {
     answering: chatReply?.isBusy(id) ?? false,
   });
 
-  r.get(`${base}/chats`, wrap(async (_req, res) => res.json({ chats: await repo.listChats() })));
+  r.get(`${base}/chats`, wrap(async (_req, res) => {
+    const chats = await repo.listChats();
+    res.json({ chats: chats.map((c) => ({ ...c, answering: chatReply?.isBusy(c.id) ?? false })) });
+  }));
   r.get(`${base}/chats/:id`, wrap(async (req, res) => res.json(await thread(uuidParam(req.params.id)))));
 
   r.post(`${base}/chats`, needChat, wrap(async (req, res) => {

@@ -121,6 +121,57 @@ describe('consultas al agente', () => {
     await expect(reply(id)).rejects.toMatchObject({ status: 409 }); // ya está contestada
   });
 
+  it('si se corta después de dejar algo, no se pierde ni se repite al volver a preguntar', async () => {
+    const id = await ask(repo, '¿Pausamos AD1 ya?');
+    const pending = await repo.countPending();
+    anthropic.queue.push(toolTurn(['pause_ad', { ad_id: '902', ...why }]), new Error('sobrecargado'));
+    const msg = await reply(id);
+    expect(msg.content).toMatch(/se cortó/);
+    expect(msg.actions).toEqual([{ type: 'recommendation', id: expect.any(String), title: 'Pausar' }]);
+    expect(await repo.countPending()).toBe(pending + 1);
+    await expect(reply(id)).rejects.toMatchObject({ status: 409 }); // no queda nada para reintentar
+  });
+
+  it('cada consulta ve lo último del panel sin volver a pedirle los datos a la plataforma', async () => {
+    const sections = (i) => anthropic.calls[i].system.map((b) => b.text).join('\n\n');
+    let insights = 0;
+    const { getInsights } = meta;
+    meta.getInsights = (...a) => { insights += 1; return getInsights(...a); };
+    const id = await ask(repo, 'Hola');
+    await reply(id);
+    const before = insights;
+    const d = await repo.addDecision({ tool: 'pause_ad', input: {}, title: 'Recién propuesta', status: 'pending' });
+    await repo.updateSettings({ business_notes: 'Empujar sillones' });
+    await repo.addChatMessage({ chatId: id, role: 'user', content: '¿Y ahora?' });
+    await reply(id);
+    expect(contextSection(sections(1), 'pendingRecommendations').map((x) => x.id)).toContain(d.id);
+    expect(contextSection(sections(1), 'settings').business_notes).toBe('Empujar sillones');
+    expect(insights).toBe(before);
+    // Lo pesado de la cuenta va en su propio bloque: que cambie una recomendación no obliga a pagarlo de nuevo
+    expect(anthropic.calls[0].system[1].text).not.toContain('## pendingRecommendations');
+    expect(anthropic.calls[0].system[1].cache_control).toEqual({ type: 'ephemeral' });
+  });
+
+  it('si usa todos los turnos en herramientas, el último lo obliga a contestar', async () => {
+    const id = await ask(repo, 'Compará los 12 meses');
+    const medir = { ...toolTurn(['search_interest', { query: 'deco' }]) };
+    medir.content = [{ type: 'text', text: 'Dejame medir…' }, ...medir.content];
+    for (let i = 0; i < 7; i++) anthropic.queue.push(medir);
+    anthropic.queue.push(say('Con lo que llegué a medir: marzo.'));
+    expect((await reply(id)).content).toBe('Con lo que llegué a medir: marzo.');
+    expect(anthropic.calls).toHaveLength(8);
+    expect(anthropic.calls[6].tool_choice).toBeUndefined();
+    expect(anthropic.calls[7].tool_choice).toEqual({ type: 'none' });
+  });
+
+  it('no guarda como respuesta un texto intermedio, y avisa si la respuesta se cortó por larga', async () => {
+    const id = await ask(repo, 'Hola');
+    anthropic.queue.push({ stop_reason: 'tool_use', content: [{ type: 'text', text: 'Dejame ver…' }, { type: 'tool_use', id: 't0', name: 'search_interest', input: { query: 'x' } }] }, { stop_reason: 'end_turn', content: [] });
+    await expect(reply(id)).rejects.toMatchObject({ status: 502 });
+    anthropic.queue.push({ stop_reason: 'max_tokens', content: [{ type: 'text', text: 'Enero anduvo bi' }] });
+    expect((await reply(id)).content).toMatch(/^Enero anduvo bi[\s\S]*se cortó/);
+  });
+
   it('el análisis diario recibe lo que se habló en Consultas', async () => {
     await ask(repo, 'Esta semana no hay stock de sillas');
     await ask(gRepo, 'Empujar mantas');

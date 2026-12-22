@@ -1,5 +1,5 @@
 import { addDays, isYmd } from '../engine/dates.js';
-import { summarizeMetaRow } from './metrics.js';
+import { metaTotals, summarizeMetaRow } from './metrics.js';
 import { metaFamily, familyMetrics } from './families.js';
 
 export const PERIOD_TOOL = 'get_period_metrics';
@@ -34,9 +34,13 @@ export async function metaPeriod({ meta }, input, today) {
   const { since, until, level } = input;
   const invalid = checkRange(input, today) ?? (LEVELS.includes(level) ? null : 'level tiene que ser campaign, adset o ad.');
   if (invalid) return { error: invalid };
-  const all = (await meta.getInsights(level, since, until))
+  // El total sale de la cuenta: el detalle por objeto puede no traer lo archivado o borrado
+  const [detail, account] = await Promise.all([meta.getInsights(level, since, until), meta.getInsights('account', since, until)]);
+  const totalSpend = metaTotals(account).spend;
+  const all = detail
     .map((r) => ({ id: r[`${level}_id`], campaignId: r.campaign_id, m: summarizeMetaRow(r) }))
     .sort((a, b) => b.m.spend - a.m.spend);
+  const missing = totalSpend - all.reduce((s, r) => s + r.m.spend, 0);
   const top = all.slice(0, MAX_ROWS);
   const byIds = async (l, ids) => new Map((ids.length ? await meta.getByIds(l, ids) : []).map((o) => [o.id, o]));
   const [objects, campaigns] = await Promise.all([
@@ -44,8 +48,7 @@ export async function metaPeriod({ meta }, input, today) {
     byIds('campaign', [...new Set(top.map((r) => r.campaignId).filter(Boolean))]),
   ]);
   return {
-    since, until, level,
-    totalSpend: all.reduce((s, r) => s + r.m.spend, 0),
+    since, until, level, totalSpend,
     rows: top.map(({ id, campaignId, m }) => {
       const family = metaFamily(campaigns.get(campaignId)?.objective);
       return {
@@ -54,5 +57,7 @@ export async function metaPeriod({ meta }, input, today) {
       };
     }),
     omitted: all.length - top.length,
+    // Hasta 1% es redondeo
+    ...(missing > totalSpend * 0.01 ? { note: `El detalle no incluye $${missing} del gasto total (objetos archivados o borrados): aclaralo, sus compras tampoco están.` } : {}),
   };
 }

@@ -72,6 +72,8 @@ describe('API de consultas', () => {
     });
     const slow = ads('post', `${url}/messages`).send({ message: 'Una' }).then((r) => r);
     await started;
+    const listed = (await ads('get', '/api/ads/chats')).body.chats;
+    expect(listed.filter((c) => c.answering).map((c) => c.id)).toEqual([body.chat.id]);
     const during = await ads('get', url);
     expect(during.body.answering).toBe(true);
     expect((await ads('post', `${url}/messages`).send({ message: 'Dos' })).status).toBe(409);
