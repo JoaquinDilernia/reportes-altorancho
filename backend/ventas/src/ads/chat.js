@@ -1,4 +1,6 @@
 import { httpError } from '../repo/ads.js';
+import { artDate } from '../engine/dates.js';
+import { META_PERIOD_TOOL, PERIOD_TOOL, metaPeriod } from './period.js';
 import { TOOL_DEFINITIONS } from './tools.js';
 import { AGENT_KNOWLEDGE } from './systemPrompt.js';
 import { buildContext, createDispatcher, DEFAULT_MODEL } from './agent.js';
@@ -13,6 +15,7 @@ export const chatTools = (tools) => tools.filter((t) => !NOT_IN_CHAT.has(t.name)
 // Reglas de la charla, iguales para las dos plataformas
 export const chatRules = (platform) => `# Cómo contestar
 - Contestá lo que te preguntan, en español rioplatense, corto y con los números de los datos que tenés abajo. Si el dato no está, decilo; no lo inventes.
+- Los datos de abajo son sobre todo de los últimos 7 días contra los 7 anteriores. Si preguntan por otras fechas (un mes, una semana puntual, Black, Cyber), medilas con ${PERIOD_TOOL} antes de contestar y aclará qué fechas miraste. Si no sabés las fechas exactas de un evento, preguntalas o aclará cuáles usaste.
 - Con pocos datos (menos de ~5 compras o menos de 3 días), avisá que todavía no alcanza para concluir.
 - No ejecutás nada en ${platform}, ni siquiera con la pausa automática prendida. Si de la charla sale un cambio que conviene hacer, proponelo con la herramienta que corresponde (con title simple, reason con números y expected_impact): queda en la sección Recomendaciones para que alguien lo apruebe. Mencioná en la respuesta qué dejaste ahí. No repitas algo que ya está en pendingRecommendations.
 - Si solo te preguntan una opinión o un dato, contestá: no dejes recomendaciones que nadie pidió.
@@ -26,6 +29,16 @@ export const CHAT_SYSTEM = `Sos el agente de pauta de Altorancho y su asesor de 
 ${AGENT_KNOWLEDGE}
 
 ${chatRules('Meta')}`;
+
+// Suma la consulta por fechas a las herramientas del agente: si la plataforma falla, el agente se entera y lo dice
+export const withPeriod = (period, dispatch) => async (name, input, opts) => {
+  if (name !== PERIOD_TOOL) return dispatch(name, input, opts);
+  try {
+    return await period(input, artDate());
+  } catch (err) {
+    return { error: String(err.message || err) };
+  }
+};
 
 // Chat con un agente de pauta: contesta la última consulta del equipo con los datos de la cuenta.
 // loadContext() → texto; dispatch(name, input, { chatId }) → resultado de la herramienta
@@ -114,8 +127,11 @@ export function createAdsChat({ anthropic, meta, reports, repo, identity, model 
   // Sin execute y con autonomous en false siempre: desde el chat nada se ejecuta solo
   const dispatch = createDispatcher({ meta, repo, execute: null });
   return createChatReplier({
-    anthropic, repo, model, system: CHAT_SYSTEM, tools: chatTools(TOOL_DEFINITIONS),
+    anthropic, repo, model, system: CHAT_SYSTEM, tools: [...chatTools(TOOL_DEFINITIONS), META_PERIOD_TOOL],
     loadContext: () => buildContext({ meta, reports, repo, identity }),
-    dispatch: (name, input, { chatId }) => dispatch(name, input, { runId: null, chatId, settings: { autonomous: false } }),
+    dispatch: withPeriod(
+      (input, today) => metaPeriod({ meta }, input, today),
+      (name, input, { chatId }) => dispatch(name, input, { runId: null, chatId, settings: { autonomous: false } }),
+    ),
   });
 }
