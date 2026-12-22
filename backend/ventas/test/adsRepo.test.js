@@ -31,4 +31,41 @@ describe('repo del agente por plataforma', () => {
     expect(await createAdsRepo(db).lastBaseline()).toBeUndefined();
     expect((await g.lastBaseline()).data).toEqual({ roas: 4 });
   });
+  it('las conversaciones van separadas por plataforma', async () => {
+    const meta = createAdsRepo(db), google = createAdsRepo(db, { platform: 'google' });
+    const chat = await google.createChat('¿Qué búsquedas venden?');
+    await expect(meta.getChat(chat.id)).rejects.toMatchObject({ status: 404 });
+    await expect(meta.deleteChat(chat.id)).rejects.toMatchObject({ status: 404 });
+    expect(await meta.listChats()).toEqual([]);
+    expect((await google.listChats()).map((c) => c.title)).toEqual(['¿Qué búsquedas venden?']);
+  });
+  it('guarda mensajes en orden con sus acciones', async () => {
+    const meta = createAdsRepo(db);
+    const chat = await meta.createChat('Hola');
+    await meta.addChatMessage({ chatId: chat.id, role: 'user', content: 'Hola' });
+    await meta.addChatMessage({ chatId: chat.id, role: 'assistant', content: 'Buenas', actions: [{ type: 'learning', title: 'x' }] });
+    const messages = await meta.listChatMessages(chat.id);
+    expect(messages.map((m) => m.role)).toEqual(['user', 'assistant']);
+    expect(messages.map((m) => m.actions)).toEqual([[], [{ type: 'learning', title: 'x' }]]);
+    expect((await meta.listChats())[0]).toMatchObject({ id: chat.id, message_count: 2 });
+  });
+  it('borrar la conversación no borra la recomendación', async () => {
+    const meta = createAdsRepo(db);
+    const chat = await meta.createChat('¿Pausamos?');
+    const d = await meta.addDecision({ chatId: chat.id, tool: 'pause_ad', input: {}, status: 'pending' });
+    expect(d.chat_id).toBe(chat.id);
+    await meta.deleteChat(chat.id);
+    expect((await meta.getDecision(d.id)).chat_id).toBeNull();
+  });
+  it('chatSinceLastRun trae solo lo escrito después de la última corrida terminada', async () => {
+    const google = createAdsRepo(db, { platform: 'google' });
+    const chat = await google.createChat('Stock');
+    await google.addChatMessage({ chatId: chat.id, role: 'user', content: 'antes' });
+    const run = await google.startRun('daily');
+    await google.finishRun(run.id, { status: 'done' });
+    await google.addChatMessage({ chatId: chat.id, role: 'user', content: 'después' });
+    await google.addChatMessage({ chatId: chat.id, role: 'assistant', content: 'anotado' });
+    expect(await google.chatSinceLastRun()).toEqual([{ content: 'después', created_at: expect.any(Date), chat: 'Stock' }]);
+    expect((await createAdsRepo(db).chatSinceLastRun()).map((m) => m.content)).toEqual(['Hola']);
+  });
 });

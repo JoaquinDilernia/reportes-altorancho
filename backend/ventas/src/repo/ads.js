@@ -70,9 +70,9 @@ export function createAdsRepo(db, { platform = 'meta' } = {}) {
     },
 
     addDecision: (d) => one(
-      `INSERT INTO ad_decisions (run_id, tool, input, title, reason, expected_impact, status, result, error, platform)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
-      [d.runId ?? null, d.tool, d.input ?? {}, d.title ?? '', d.reason ?? '', d.expectedImpact ?? '', d.status, d.result ?? null, d.error ?? null, platform],
+      `INSERT INTO ad_decisions (run_id, tool, input, title, reason, expected_impact, status, result, error, platform, chat_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+      [d.runId ?? null, d.tool, d.input ?? {}, d.title ?? '', d.reason ?? '', d.expectedImpact ?? '', d.status, d.result ?? null, d.error ?? null, platform, d.chatId ?? null],
     ),
     getDecision: (id) => one('SELECT * FROM ad_decisions WHERE id = $1 AND platform = $2', [id, platform], 'No existe esa recomendación.'),
     async listDecisions({ status, limit = 50 } = {}) {
@@ -251,6 +251,44 @@ export function createAdsRepo(db, { platform = 'meta' } = {}) {
         [platform],
       );
       return rows;
+    },
+
+    // Consultas del equipo al agente
+    createChat: (title) => one('INSERT INTO ad_chats (title, platform) VALUES ($1, $2) RETURNING *', [title, platform]),
+    getChat: (id) => one('SELECT * FROM ad_chats WHERE id = $1 AND platform = $2', [id, platform], 'No existe esa conversación.'),
+    async listChats(limit = 30) {
+      const { rows } = await db.query(
+        `SELECT c.*, (SELECT count(*)::int FROM ad_chat_messages m WHERE m.chat_id = c.id) AS message_count
+         FROM ad_chats c WHERE c.platform = $2 ORDER BY c.updated_at DESC LIMIT $1`,
+        [limit, platform],
+      );
+      return rows;
+    },
+    deleteChat: (id) => one('DELETE FROM ad_chats WHERE id = $1 AND platform = $2 RETURNING id', [id, platform], 'No existe esa conversación.'),
+    // actions es jsonb: el array va serializado
+    async addChatMessage({ chatId, role, content, actions = [] }) {
+      const msg = await one(
+        'INSERT INTO ad_chat_messages (chat_id, role, content, actions) VALUES ($1, $2, $3, $4) RETURNING *',
+        [chatId, role, content, JSON.stringify(actions)],
+      );
+      await db.query('UPDATE ad_chats SET updated_at = now() WHERE id = $1', [chatId]);
+      return msg;
+    },
+    async listChatMessages(chatId) {
+      const { rows } = await db.query('SELECT * FROM ad_chat_messages WHERE chat_id = $1 ORDER BY id', [chatId]);
+      return rows;
+    },
+    // Lo que el equipo escribió desde que ARRANCÓ la última corrida terminada (igual que las respuestas)
+    async chatSinceLastRun() {
+      const { rows } = await db.query(
+        `SELECT m.content, m.created_at, c.title AS chat
+         FROM ad_chat_messages m JOIN ad_chats c ON c.id = m.chat_id
+         WHERE m.role = 'user' AND c.platform = $1
+           AND m.created_at > coalesce((SELECT max(started_at) FROM ad_runs WHERE status = 'done' AND platform = $1), '-infinity'::timestamptz)
+         ORDER BY m.id DESC LIMIT 40`,
+        [platform],
+      );
+      return rows.reverse();
     },
 
     // Reserva antes de llamar a Meta: si el post ya está (o se está promocionando) en ese conjunto, 409
