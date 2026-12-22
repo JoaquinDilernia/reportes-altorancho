@@ -196,3 +196,18 @@
 .gz .shell.desktop .panel { background: var(--bg); border: 1px solid var(--line); box-shadow: var(--shadow-1); }
 .gz .shell.desktop .pieces { grid-template-columns: repeat(3, 1fr); }
 .gz .shell.desktop .input, .gz .shell.desktop .search, .gz .shell.desktop .chip:not(.active) { background: var(--bg); }
+/* Consultas al agente */
+.gz .chat-composer { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.gz .chat-composer .btn { align-self: flex-end; }
+.gz .chat-composer textarea { resize: vertical; }
+.gz .chat-row { display: flex; flex-direction: column; width: 100%; text-align: left; padding: 12px 14px; margin-bottom: 8px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg); font-size: 14px; overflow-wrap: anywhere; }
+.gz .chat-row:hover { background: var(--soft); }
+.gz .chat-row .note { margin-top: 2px; }
+.gz .chat-thread { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.gz .chat-bubble { align-self: flex-start; max-width: min(100%, 680px); padding: 10px 14px; border-radius: var(--r-lg); background: var(--soft); font-size: 14px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.gz .chat-bubble .report { margin-top: 0; }
+.gz .chat-bubble .note { display: block; margin-top: 4px; white-space: normal; }
+.gz .chat-bubble.mine { align-self: flex-end; background: var(--text); color: #fff; }
+.gz .chat-bubble.mine .note { color: rgb(255 255 255 / .7); }
+.gz .chat-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.gz .chat-actions .badge { white-space: normal; background: var(--bg); }

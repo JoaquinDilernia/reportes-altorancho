@@ -54,7 +54,7 @@ export default function Recomendaciones({ api, base, platformLabel, onChange }) 
           <article key={d.id} className="rec">
             <div className="rec-head">
               <span className="tag" style={{ '--tag': '#353434' }}>{TOOL_LABEL[d.tool] ?? d.tool}</span>
-              <span className="note" style={{ margin: 0 }}>{fmtRelative(d.created_at)}</span>
+              <span className="note" style={{ margin: 0 }}>{d.chat_id ? 'Desde Consultas · ' : ''}{fmtRelative(d.created_at)}</span>
             </div>
             <div className="rec-title">{d.title || TOOL_LABEL[d.tool]}</div>
             <Detail d={d} />

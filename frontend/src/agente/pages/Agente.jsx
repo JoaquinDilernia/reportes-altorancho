@@ -5,6 +5,7 @@ import { fmtMoney, fmtNumber } from '../lib/format.js';
 import { LastReport, StatusBadge, StatusToggle, SummaryCards, familyLine, useAction, useRefresh } from './agente/shared.jsx';
 import Preguntas from './agente/Preguntas.jsx';
 import Recomendaciones from './agente/Recomendaciones.jsx';
+import Consultas from './agente/Consultas.jsx';
 import Piezas from './agente/Piezas.jsx';
 import PiezasGoogle from './agente/PiezasGoogle.jsx';
 import ResumenGoogle from './agente/ResumenGoogle.jsx';
@@ -52,6 +53,7 @@ export default function Agente({ api, platform = 'meta' }) {
   const tabs = [
     { id: 'resumen', label: `Resumen${data?.openQuestions ? ` (${data.openQuestions})` : ''}` },
     { id: 'recomendaciones', label: `Recomendaciones${data?.pendingCount ? ` (${data.pendingCount})` : ''}` },
+    { id: 'consultas', label: 'Consultas' },
     { id: 'piezas', label: 'Piezas' },
     { id: 'ajustes', label: 'Ajustes' },
   ];
@@ -84,6 +86,10 @@ export default function Agente({ api, platform = 'meta' }) {
         ? <ResumenGoogle api={api} data={data} reload={overview.reload} />
         : <Resumen api={api} data={data} reload={overview.reload} />)}
       {data && tab === 'recomendaciones' && <Recomendaciones api={api} base={base} platformLabel={p.label} onChange={overview.reload} />}
+      {data && tab === 'consultas' && (
+        <Consultas api={api} base={base} platform={platform} label={p.label} canAsk={Boolean(connected && data.configured.agent)}
+          onGoToRecommendations={() => setTab('recomendaciones')} onChange={overview.reload} />
+      )}
       {data && tab === 'piezas' && (platform === 'google'
         ? <PiezasGoogle api={api} snapshot={data.snapshot} storeUrl={data.storeUrl} />
         : <Piezas api={api} snapshot={data.snapshot} storeUrl={data.storeUrl} />)}
