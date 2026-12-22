@@ -20,7 +20,7 @@
 - Migración solo aditiva. Nada local contra la base de producción: tests y demo con PGlite.
 - Sin dependencias nuevas. Textos en español rioplatense.
 - Sin push ni merge a `main` sin OK de Joaquín (el push despliega).
-- Comandos desde `backend/`. Durante las tareas, solo los archivos de test tocados; suite completa al final con `--maxWorkers=4`.
+- Comandos desde `backend/`. Durante las tareas, solo los archivos de test tocados; suite completa al final con `--minWorkers=1 --maxWorkers=4`.
 
 ## Review Focus
 
@@ -132,7 +132,7 @@ Pestaña entre Recomendaciones y Piezas. Lista con ejemplos y conversaciones; hi
 
 ### Task 6: Verificación completa
 
-- [ ] **Step 1:** `npx vitest run --root ventas --maxWorkers=4`. Antes del cambio: 267 de 271, con 4 timeouts de 30 s. Un test que falle se corre solo y se informa.
+- [ ] **Step 1:** `npx vitest run --root ventas --minWorkers=1 --maxWorkers=4`. Antes del cambio: 267 de 271, con 4 timeouts de 30 s. Un test que falle se corre solo y se informa.
 - [ ] **Step 2:** `npm test` en `backend/` y en `frontend/` → PASS
 - [ ] **Step 3:** Demo local con PGlite y plataformas falsas (script en el scratchpad): preguntar, repreguntar, recargar durante la respuesta, reintentar, borrar y ver la recomendación, en escritorio y celular. Avisar a Joaquín antes de usar su Chrome.
 - [ ] **Step 4:** Revisión final de la rama. Pedir OK para merge y push; después, build del frontend apuntando a Railway para que Joaquín lo suba.
