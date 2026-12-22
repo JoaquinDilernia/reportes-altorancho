@@ -182,8 +182,8 @@ export function createDispatcher({ meta, repo, execute }) {
     }
   }
 
-  return async function dispatch(name, input, { runId, settings }) {
-    const base = { runId, tool: name, input, title: input.title ?? '', reason: input.reason ?? '', expectedImpact: input.expected_impact ?? '' };
+  return async function dispatch(name, input, { runId, chatId, settings }) {
+    const base = { runId, chatId, tool: name, input, title: input.title ?? '', reason: input.reason ?? '', expectedImpact: input.expected_impact ?? '' };
     try {
       if (name === 'search_interest') return { results: await meta.searchInterests(input.query) };
       const team = await handleTeamTool(name, input, { repo, runId });
@@ -252,7 +252,7 @@ export function trimForAgent(snapshot) {
 }
 
 export async function buildContext({ meta, reports, repo, identity }) {
-  const [snapshot, settings, unusedCreatives, openRequests, learnings, pending, recent, toEvaluate, openQuestions, answeredQuestions, igPosts] = await Promise.all([
+  const [snapshot, settings, unusedCreatives, openRequests, learnings, pending, recent, toEvaluate, openQuestions, answeredQuestions, teamChat, igPosts] = await Promise.all([
     buildSnapshot({ meta, reports }),
     repo.getSettings(),
     repo.listCreatives({ status: 'unused' }),
@@ -263,6 +263,7 @@ export async function buildContext({ meta, reports, repo, identity }) {
     repo.executedWithoutOutcome(48),
     repo.listQuestions({ status: 'open', limit: 30 }),
     repo.answeredSinceLastRun(),
+    repo.chatSinceLastRun(),
     igPostsForContext({ meta, repo, identity }),
   ]);
   const structure = trimForAgent(snapshot);
@@ -291,6 +292,8 @@ export async function buildContext({ meta, reports, repo, identity }) {
     decisionsToEvaluate: toEvaluate,
     openQuestions: openQuestions.map((q) => ({ id: q.id, question: q.question, created_at: q.created_at })),
     answeredQuestions: answeredQuestions.map((q) => ({ question: q.question, answer: q.answer, answered_at: q.answered_at })),
+    // Lo que el equipo escribió en Consultas desde la última corrida
+    teamChat: teamChat.map((m) => ({ said: m.content, chat: m.chat, at: m.created_at })),
   };
   const text = Object.entries(sections).map(([k, v]) => `## ${k}\n${JSON.stringify(v)}`).join('\n\n');
   if (text.length > MAX_CONTEXT_CHARS) {

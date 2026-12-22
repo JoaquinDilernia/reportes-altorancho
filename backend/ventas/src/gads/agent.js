@@ -90,8 +90,8 @@ WHERE ${where} AND ${range} AND segments.conversion_action = ${lit(pa.resourceNa
     }
   }
 
-  return async function dispatch(name, input, { runId, settings }) {
-    const base = { runId, tool: name, input, title: input.title ?? '', reason: input.reason ?? '', expectedImpact: input.expected_impact ?? '' };
+  return async function dispatch(name, input, { runId, chatId, settings }) {
+    const base = { runId, chatId, tool: name, input, title: input.title ?? '', reason: input.reason ?? '', expectedImpact: input.expected_impact ?? '' };
     try {
       const team = await handleTeamTool(name, input, { repo, runId });
       if (team !== undefined) return team;
@@ -182,7 +182,7 @@ const list = (v) => (Array.isArray(v) ? v : []);
 export async function buildGoogleContext({ gads, repo, settings, now = new Date() }) {
   const s = settings ?? await repo.getSettings();
   const purchaseAction = await resolvePurchaseAction(gads, s);
-  const [snapshot, unusedCreatives, openRequests, learnings, pending, recent, toEvaluate, openQuestions, answeredQuestions] = await Promise.all([
+  const [snapshot, unusedCreatives, openRequests, learnings, pending, recent, toEvaluate, openQuestions, answeredQuestions, teamChat] = await Promise.all([
     buildGoogleSnapshot({ gads, purchaseAction, now }),
     repo.listCreatives({ status: 'unused' }),
     repo.listRequests({ status: 'open' }),
@@ -192,6 +192,7 @@ export async function buildGoogleContext({ gads, repo, settings, now = new Date(
     repo.executedWithoutOutcome(48),
     repo.listQuestions({ status: 'open', limit: 30 }),
     repo.answeredSinceLastRun(),
+    repo.chatSinceLastRun(),
   ]);
   const structure = trimGoogleForAgent(snapshot);
   const sections = {
@@ -223,6 +224,8 @@ export async function buildGoogleContext({ gads, repo, settings, now = new Date(
     decisionsToEvaluate: toEvaluate,
     openQuestions: openQuestions.map((q) => ({ id: q.id, question: q.question, created_at: q.created_at })),
     answeredQuestions: answeredQuestions.map((q) => ({ question: q.question, answer: q.answer, answered_at: q.answered_at })),
+    // Lo que el equipo escribió en Consultas desde la última corrida
+    teamChat: teamChat.map((m) => ({ said: m.content, chat: m.chat, at: m.created_at })),
   };
   const text = Object.entries(sections).map(([k, v]) => `## ${k}\n${JSON.stringify(v)}`).join('\n\n');
   if (text.length > MAX_CONTEXT_CHARS) {

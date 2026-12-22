@@ -120,3 +120,27 @@ export async function waitRun(call, id, base = '/api/ads') {
   }
   throw new Error('la corrida no terminó');
 }
+
+// Claude falso para el chat: contesta lo que haya en la cola (un Error se tira; una función se espera) o "listo"
+export function queueAnthropic() {
+  const queue = [];
+  const calls = [];
+  return {
+    queue,
+    calls,
+    beta: {
+      messages: {
+        stream: (params) => ({
+          finalMessage: async () => {
+            calls.push(structuredClone(params));
+            let next = queue.shift() ?? say('listo');
+            if (typeof next === 'function') next = await next();
+            if (next instanceof Error) throw next;
+            return next;
+          },
+        }),
+      },
+    },
+  };
+}
+export const say = (text) => ({ stop_reason: 'end_turn', content: [{ type: 'text', text }] });
