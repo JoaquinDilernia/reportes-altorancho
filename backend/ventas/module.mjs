@@ -29,11 +29,13 @@ import { createJobCatalog } from './src/jobsCatalog.js';
 import { artDate, addDays } from './src/engine/dates.js';
 import { createAdsRepo } from './src/repo/ads.js';
 import { adsConfigFromEnv, createMetaAgentRunner, createExecutor, createIdentity } from './src/ads/agent.js';
+import { createAdsChat } from './src/ads/chat.js';
 import { createMetaBaselineTaker } from './src/ads/baseline.js';
 import { createAdsRouter } from './src/routes/ads.js';
 import { createGoogleAdsClient } from './src/services/googleAds.js';
 import { createGoogleExecutor } from './src/gads/executor.js';
 import { createGoogleAgentRunner } from './src/gads/agent.js';
+import { createGoogleChat } from './src/gads/chat.js';
 import { createGoogleBaselineTaker } from './src/gads/baseline.js';
 import { createGadsRouter } from './src/routes/gads.js';
 import { createGoogleRepo } from './src/repo/google.js';
@@ -103,6 +105,7 @@ export async function startVentas(source = process.env, { log = console, db: inj
   const execute = createExecutor({ meta, repo: adsRepo, config: e.adsConfig, identity });
   const anthropic = new Anthropic({ apiKey: need(e.anthropicKey, 'ANTHROPIC_API_KEY') });
   const startAdsRun = createMetaAgentRunner({ anthropic, meta, reports, repo: adsRepo, execute, identity, model: e.agentModel });
+  const adsChat = createAdsChat({ anthropic, meta, reports, repo: adsRepo, identity, model: e.agentModel });
   const takeMetaBaseline = createMetaBaselineTaker({ meta, repo: adsRepo });
 
   const gads = e.gadsServiceAccount && e.gadsCustomerId
@@ -111,6 +114,7 @@ export async function startVentas(source = process.env, { log = console, db: inj
   const gadsRepo = createAdsRepo(db, { platform: 'google' });
   const gadsExecute = gads ? createGoogleExecutor({ gads, repo: gadsRepo }) : null;
   const startGadsRun = gads ? createGoogleAgentRunner({ anthropic, gads, repo: gadsRepo, execute: gadsExecute, model: e.agentModel }) : null;
+  const gadsChat = gads ? createGoogleChat({ anthropic, gads, repo: gadsRepo, model: e.agentModel }) : null;
   const takeGoogleBaseline = gads ? createGoogleBaselineTaker({ gads, repo: gadsRepo }) : undefined;
 
   async function onOrderEvent(event) {
@@ -129,8 +133,8 @@ export async function startVentas(source = process.env, { log = console, db: inj
   const trackRouter = createTrackRouter({ repo: trackingRepo, log });
   const apiRouters = [
     createTrackApiRouter({ repo: trackingRepo }),
-    createAdsRouter({ repo: adsRepo, meta, reports, startRun: startAdsRun, execute, identity, config: e.adsConfig, takeBaseline: takeMetaBaseline }),
-    createGadsRouter({ repo: gadsRepo, gads, startRun: startGadsRun, execute: gadsExecute, config: e.adsConfig, takeBaseline: takeGoogleBaseline }),
+    createAdsRouter({ repo: adsRepo, meta, reports, startRun: startAdsRun, execute, identity, config: e.adsConfig, takeBaseline: takeMetaBaseline, chatReply: adsChat }),
+    createGadsRouter({ repo: gadsRepo, gads, startRun: startGadsRun, execute: gadsExecute, config: e.adsConfig, takeBaseline: takeGoogleBaseline, chatReply: gadsChat }),
     createApiRouter({ reports, syncRuns, metaRepo, urlTagger, jobs, jobCatalog }),
   ];
   const webhookRouter = createWebhookRouter({ secret: e.tnWebhookSecret, onOrderEvent });

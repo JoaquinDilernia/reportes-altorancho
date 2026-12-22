@@ -20,11 +20,13 @@ import { artDate, addDays } from './engine/dates.js';
 import Anthropic from '@anthropic-ai/sdk';
 import { createAdsRepo } from './repo/ads.js';
 import { adsConfigFromEnv, createMetaAgentRunner, createExecutor, createIdentity } from './ads/agent.js';
+import { createAdsChat } from './ads/chat.js';
 import { createMetaBaselineTaker } from './ads/baseline.js';
 import { createAdsRouter } from './routes/ads.js';
 import { createGoogleAdsClient } from './services/googleAds.js';
 import { createGoogleExecutor } from './gads/executor.js';
 import { createGoogleAgentRunner } from './gads/agent.js';
+import { createGoogleChat } from './gads/chat.js';
 import { createGoogleBaselineTaker } from './gads/baseline.js';
 import { createGadsRouter } from './routes/gads.js';
 import { createGoogleRepo } from './repo/google.js';
@@ -77,6 +79,7 @@ const agentModel = process.env.ADS_AGENT_MODEL || undefined;
 const startAdsRun = createMetaAgentRunner({
   anthropic, meta, reports, repo: adsRepo, execute, identity, model: agentModel,
 });
+const adsChat = createAdsChat({ anthropic, meta, reports, repo: adsRepo, identity, model: agentModel });
 const takeMetaBaseline = createMetaBaselineTaker({ meta, repo: adsRepo });
 
 // Agente de Google: opcional, sin la cuenta de servicio no hay cliente, ni corridas, ni cron (el panel avisa con 503)
@@ -87,6 +90,7 @@ const gadsRepo = createAdsRepo(db, { platform: 'google' });
 await gadsRepo.markStaleRuns();
 const gadsExecute = gads ? createGoogleExecutor({ gads, repo: gadsRepo }) : null;
 const startGadsRun = gads ? createGoogleAgentRunner({ anthropic, gads, repo: gadsRepo, execute: gadsExecute, model: agentModel }) : null;
+const gadsChat = gads ? createGoogleChat({ anthropic, gads, repo: gadsRepo, model: agentModel }) : null;
 const takeGoogleBaseline = gads ? createGoogleBaselineTaker({ gads, repo: gadsRepo }) : undefined;
 
 // Agente ya prendido sin foto del antes (cuentas que lo tenían activo antes de esta versión): se toma ahora, sin frenar el arranque
@@ -120,8 +124,8 @@ const app = createApp({
   apiRouter: [
     createAuthMiddleware({ password: env('DASHBOARD_PASSWORD') }),
     // El del agente va primero: sus rutas fijas (/ads/overview, /ads/creatives…) si no las agarra GET /ads/:id
-    createAdsRouter({ repo: adsRepo, meta, reports, startRun: startAdsRun, execute, identity, config: adsConfig, takeBaseline: takeMetaBaseline }),
-    createGadsRouter({ repo: gadsRepo, gads, startRun: startGadsRun, execute: gadsExecute, config: adsConfig, takeBaseline: takeGoogleBaseline }),
+    createAdsRouter({ repo: adsRepo, meta, reports, startRun: startAdsRun, execute, identity, config: adsConfig, takeBaseline: takeMetaBaseline, chatReply: adsChat }),
+    createGadsRouter({ repo: gadsRepo, gads, startRun: startGadsRun, execute: gadsExecute, config: adsConfig, takeBaseline: takeGoogleBaseline, chatReply: gadsChat }),
     createApiRouter({ reports, syncRuns, metaRepo, urlTagger, jobs, jobCatalog }),
   ],
   staticDir: fs.existsSync(path.join(distDir, 'index.html')) ? distDir : undefined,

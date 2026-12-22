@@ -8,6 +8,7 @@ import { createGadsRouter } from '../../src/routes/gads.js';
 import { createExecutor, createIdentity } from '../../src/ads/agent.js';
 import { createGoogleExecutor } from '../../src/gads/executor.js';
 import { createGoogleAgentRunner } from '../../src/gads/agent.js';
+import { createGoogleChat } from '../../src/gads/chat.js';
 import { createGoogleBaselineTaker } from '../../src/gads/baseline.js';
 import { fakeMeta, fakeReports, config } from './adsFakes.js';
 
@@ -199,12 +200,13 @@ export function buildGadsApp({ db, gads = fakeGoogleAds(), anthropic = null, met
   const repo = createAdsRepo(db, { platform: 'google' });
   const execute = gads ? createGoogleExecutor({ gads, repo }) : null;
   const startRun = gads && anthropic ? createGoogleAgentRunner({ anthropic, gads, repo, execute, log: { error: () => {} } }) : null;
+  const chatReply = gads && anthropic ? createGoogleChat({ anthropic, gads, repo }) : null;
   const takeBaseline = gads ? createGoogleBaselineTaker({ gads, repo }) : undefined;
   const app = createApp({
     apiRouter: [
       createAuthMiddleware({ password: 'pw' }),
       createAdsRouter({ repo: metaRepo, meta, reports, startRun: null, execute: metaExecute, identity, config }),
-      createGadsRouter({ repo, gads, startRun, execute, config, takeBaseline }),
+      createGadsRouter({ repo, gads, startRun, execute, config, takeBaseline, chatReply }),
     ],
   });
   const call = (method, url) => request(app)[method](url).set('authorization', 'Bearer pw');

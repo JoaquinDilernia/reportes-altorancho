@@ -4,6 +4,7 @@ import { listConversionActions, resolvePurchaseAction } from '../gads/purchaseAc
 import { KEYWORD_ID, NUMERIC_ID } from '../gads/executor.js';
 import { isStoreLink } from '../ads/agent.js';
 import { httpError } from '../repo/ads.js';
+import { mountChatRoutes } from './chats.js';
 import {
   mountAgentRoutes, wrap, bad, uuidParam, text, isJpgOrPng, readBuffer, createSnapshotCache, agentErrorHandler,
 } from './agentRoutes.js';
@@ -74,7 +75,7 @@ const FIELDS = {
 };
 
 // gads/startRun/execute pueden faltar: el panel avisa qué falta configurar
-export function createGadsRouter({ repo, gads, startRun, execute, config, takeBaseline }) {
+export function createGadsRouter({ repo, gads, startRun, execute, config, takeBaseline, chatReply }) {
   const r = express.Router();
   const needGoogle = (_req, _res, next) => next(gads && execute
     ? undefined
@@ -205,6 +206,8 @@ export function createGadsRouter({ repo, gads, startRun, execute, config, takeBa
   mountAgentRoutes(r, {
     base: '/gads', repo, startRun, execute, need: needGoogle, invalidate, takeBaseline, allowPurchaseAction: true,
   });
+
+  mountChatRoutes(r, { base: '/gads', repo, chatReply, missing: 'Falta conectar Google Ads y la clave de Claude en el servidor.' });
 
   r.use(agentErrorHandler('api pauta google'));
 

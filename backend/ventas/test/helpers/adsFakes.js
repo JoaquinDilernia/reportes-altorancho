@@ -4,6 +4,7 @@ import { createAuthMiddleware } from '../../src/routes/authMiddleware.js';
 import { createAdsRepo } from '../../src/repo/ads.js';
 import { createAdsRouter } from '../../src/routes/ads.js';
 import { createMetaAgentRunner, createExecutor, createIdentity } from '../../src/ads/agent.js';
+import { createAdsChat } from '../../src/ads/chat.js';
 import { createMetaBaselineTaker } from '../../src/ads/baseline.js';
 
 export const config = { pageId: '111', igUserId: '222', pixelId: null, storeUrl: 'https://altorancho.com' };
@@ -103,9 +104,10 @@ export function buildAdsApp({ db, meta = fakeMeta(), anthropic = null, reports =
   const identity = createIdentity({ meta, config: cfg });
   const execute = meta ? createExecutor({ meta, repo, config: cfg, identity }) : null;
   const startRun = meta && anthropic ? createMetaAgentRunner({ anthropic, meta, reports, repo, execute, identity, log: { error: () => {} } }) : null;
+  const chatReply = meta && anthropic ? createAdsChat({ anthropic, meta, reports, repo, identity }) : null;
   const takeBaseline = meta ? createMetaBaselineTaker({ meta, repo }) : undefined;
   const app = createApp({
-    apiRouter: [createAuthMiddleware({ password: 'pw' }), createAdsRouter({ repo, meta, reports, startRun, execute, identity, config: cfg, takeBaseline })],
+    apiRouter: [createAuthMiddleware({ password: 'pw' }), createAdsRouter({ repo, meta, reports, startRun, execute, identity, config: cfg, takeBaseline, chatReply })],
   });
   const call = (method, url) => request(app)[method](url).set('authorization', 'Bearer pw');
   return { repo, meta, call, startRun };

@@ -86,11 +86,13 @@ export function createChatReplier({ anthropic, repo, model = DEFAULT_MODEL, syst
     return repo.addChatMessage({ chatId, role: 'assistant', content: text, actions });
   }
 
-  // Contesta el último mensaje del equipo y guarda la respuesta con lo que hizo el agente
-  async function reply(chatId) {
+  // Contesta el último mensaje del equipo y guarda la respuesta con lo que hizo el agente.
+  // Con `message`, primero lo guarda: ya con la conversación tomada, así dos envíos a la vez no guardan dos consultas.
+  async function reply(chatId, message) {
     if (busy.has(chatId)) throw httpError(409, 'El agente todavía está contestando en esta conversación.');
     busy.add(chatId);
     try {
+      if (message) await repo.addChatMessage({ chatId, role: 'user', content: message });
       const history = (await repo.listChatMessages(chatId)).slice(-HISTORY);
       if (history.at(-1)?.role !== 'user') throw httpError(409, 'No hay ninguna consulta para contestar.');
       try {

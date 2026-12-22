@@ -8,6 +8,7 @@ import { buildSnapshot } from '../ads/snapshot.js';
 import { loadIgPosts } from '../ads/igPosts.js';
 import { isStoreLink } from '../ads/agent.js';
 import { httpError } from '../repo/ads.js';
+import { mountChatRoutes } from './chats.js';
 import {
   mountAgentRoutes, wrap, bad, uuidParam, text, isJpgOrPng, sizeLimit, readBuffer, createSnapshotCache, agentErrorHandler,
 } from './agentRoutes.js';
@@ -29,7 +30,7 @@ const LEVEL_LABEL = { campaign: 'la campaña', adset: 'el conjunto', ad: 'el anu
 const SNAPSHOT_TTL_MS = 5 * 60_000;
 
 // meta/startRun/execute pueden faltar: el panel avisa qué falta configurar
-export function createAdsRouter({ repo, meta, reports, startRun, execute, identity, config, takeBaseline }) {
+export function createAdsRouter({ repo, meta, reports, startRun, execute, identity, config, takeBaseline, chatReply }) {
   const r = express.Router();
   const needMeta = (_req, _res, next) => next(meta && execute ? undefined : httpError(503, 'Falta conectar Meta (META_ACCESS_TOKEN) en el servidor.'));
 
@@ -219,6 +220,8 @@ export function createAdsRouter({ repo, meta, reports, startRun, execute, identi
   mountAgentRoutes(r, {
     base: '/ads', repo, startRun, execute, need: needMeta, invalidate, takeBaseline,
   });
+
+  mountChatRoutes(r, { base: '/ads', repo, chatReply, missing: 'Falta conectar Meta y la clave de Claude en el servidor.' });
 
   r.use(agentErrorHandler('api pauta'));
 
