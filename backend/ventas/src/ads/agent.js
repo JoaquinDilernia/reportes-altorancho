@@ -287,6 +287,7 @@ export async function buildContext({
     },
     spendThisMonth: snapshot.month.spend,
     account: { spendToday: snapshot.spendToday, month: snapshot.month, store7d: snapshot.last7d },
+    mayorista: snapshot.mayorista ?? null,
     // Pausados sin gasto ni ventas en 14 días: no se mandan, solo se cuentan
     omittedPausedWithoutActivity: structure.omitted,
     campaigns: structure.campaigns,

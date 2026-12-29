@@ -12,6 +12,24 @@ function effective(o, campaign, adset) {
   return 'ACTIVE';
 }
 
+// El bloque Mayorista repite estado y presupuesto de sus campañas, y solo avisa del link en anuncios activos
+function withMayorista(s) {
+  if (!s.mayorista) return s;
+  const campaigns = new Map(s.campaigns.map((c) => [c.id, c]));
+  const active = new Set(s.ads.filter((a) => a.effectiveStatus === 'ACTIVE').map((a) => a.id));
+  return {
+    ...s,
+    mayorista: {
+      ...s.mayorista,
+      campaigns: s.mayorista.campaigns.map((c) => {
+        const { effectiveStatus, dailyBudgetArs } = campaigns.get(c.id) ?? c;
+        return { ...c, effectiveStatus, dailyBudgetArs };
+      }),
+      wrongLinkAds: s.mayorista.wrongLinkAds.filter((a) => active.has(a.id)),
+    },
+  };
+}
+
 export function patchSnapshot(snapshot, tool, input) {
   const change = {
     pause_ad: () => ['ad', input.ad_id, { status: 'PAUSED' }],
@@ -23,13 +41,14 @@ export function patchSnapshot(snapshot, tool, input) {
   const key = LEVEL_KEY[level];
   if (!key) return snapshot;
   const next = { ...snapshot, [key]: snapshot[key].map((o) => (o.id === String(id) ? { ...o, ...fields } : o)) };
-  if (!fields.status) return next;
+  if (!fields.status) return withMayorista(next);
   const campaigns = new Map(next.campaigns.map((c) => [c.id, c]));
   const adsets = new Map(next.adsets.map((a) => [a.id, a]));
-  return {
+  const patched = {
     ...next,
     campaigns: next.campaigns.map((c) => ({ ...c, effectiveStatus: effective(c) })),
     adsets: next.adsets.map((a) => ({ ...a, effectiveStatus: effective(a, campaigns.get(a.campaignId)) })),
     ads: next.ads.map((a) => ({ ...a, effectiveStatus: effective(a, campaigns.get(a.campaignId), adsets.get(a.adsetId)) })),
   };
+  return withMayorista(patched);
 }

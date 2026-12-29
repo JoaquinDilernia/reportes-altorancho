@@ -1,6 +1,7 @@
 import { artDate, addDays } from '../engine/dates.js';
 import { centsToArs, metaTotals, realMetrics, summarizeMetaRow } from './metrics.js';
 import { metaFamily, familyMetrics } from './families.js';
+import { adLink, mayoristaSummary } from './mayorista.js';
 
 const r1 = (v) => (v == null ? null : Math.round(v * 10) / 10);
 const LEVELS = ['campaign', 'adset', 'ad'];
@@ -94,7 +95,7 @@ export async function buildSnapshot({ meta, reports, now = new Date() }) {
   const familyOf = (campaignId) => familyByCampaign.get(campaignId) ?? 'engagement';
 
   const live = (o) => !['DELETED', 'ARCHIVED'].includes(o.effective_status);
-  return {
+  const snapshot = {
     generatedAt: now.toISOString(),
     today,
     spendToday: metaTotals(todayRows).spend,
@@ -113,9 +114,10 @@ export async function buildSnapshot({ meta, reports, now = new Date() }) {
     })),
     ads: ads.filter(live).map((a) => ({
       id: a.id, name: a.name, adsetId: a.adset_id, campaignId: a.campaign_id, status: a.status, effectiveStatus: a.effective_status,
-      createdAt: a.created_time, copy: a.creative?.body ?? null, thumbnail: a.creative?.thumbnail_url ?? null,
+      createdAt: a.created_time, copy: a.creative?.body ?? null, link: adLink(a.creative), thumbnail: a.creative?.thumbnail_url ?? null,
       ...windows('ad', a.id, familyOf(a.campaign_id)),
       delivery7d: metaByAd.get(a.id) ?? summarizeMetaRow(),
     })),
   };
+  return { ...snapshot, mayorista: mayoristaSummary({ campaigns: snapshot.campaigns, ads: snapshot.ads, week: campaignWeek, prev: campaignPrev }) };
 }

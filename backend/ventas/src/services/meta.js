@@ -126,7 +126,7 @@ export function createMetaClient({
   const LIVE = {
     campaign: 'id,name,objective,status,effective_status,daily_budget,lifetime_budget,bid_strategy,created_time',
     adset: 'id,name,campaign_id,status,effective_status,daily_budget,lifetime_budget,optimization_goal,billing_event,destination_type,promoted_object,targeting,learning_stage_info,created_time',
-    ad: 'id,name,adset_id,campaign_id,status,effective_status,created_time,creative{id,body,title,thumbnail_url}',
+    ad: 'id,name,adset_id,campaign_id,status,effective_status,created_time,creative{id,body,title,thumbnail_url,object_story_spec{link_data{link},video_data{call_to_action}},asset_feed_spec{link_urls}}',
     igMedia: 'id,caption,media_type,media_product_type,thumbnail_url,media_url,permalink,timestamp,like_count,comments_count',
     insights: 'campaign_id,adset_id,ad_id,spend,impressions,reach,frequency,clicks,cpc,ctr,cpm,actions,action_values',
   };

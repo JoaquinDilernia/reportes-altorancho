@@ -4,6 +4,7 @@ import { usePolling } from '../hooks/usePolling.js';
 import { fmtMoney, fmtNumber } from '../lib/format.js';
 import { runLimitText } from '../lib/runLimit.js';
 import { LastReport, StatusBadge, StatusToggle, SummaryCards, familyLine, useAction, useRefresh } from './agente/shared.jsx';
+import Mayorista from './agente/Mayorista.jsx';
 import Preguntas from './agente/Preguntas.jsx';
 import Recomendaciones from './agente/Recomendaciones.jsx';
 import Consultas from './agente/Consultas.jsx';
@@ -109,6 +110,7 @@ function Resumen({ api, data, reload }) {
   return (
     <>
       {snap && <SummaryCards snap={snap} cap={data.settings.monthly_cap_ars} label="Meta" />}
+      {snap?.mayorista && <Mayorista m={snap.mayorista} />}
       <LastReport last={data.lastRun} schedule="8:00" />
       <Preguntas api={api} base="/ads" onChange={reload} limit={data.manualRuns} />
 
