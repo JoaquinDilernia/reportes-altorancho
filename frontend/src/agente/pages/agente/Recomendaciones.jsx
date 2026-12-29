@@ -24,10 +24,20 @@ function Detail({ d }) {
   if (d.tool === 'pause_ad') return <p className="note">Anuncio: {i.ad_name || i.ad_id}</p>;
   if (d.tool === 'create_ad' || d.tool === 'promote_ig_post') return <p className="note">En el conjunto {i.adset_name || i.adset_id}{i.link ? ` · lleva a ${i.link}` : ''}</p>;
   if (d.tool === 'propose_adset') return <p className="note">Conjunto {i.name} (se crea pausado)</p>;
+  if (d.tool === 'recommend_change') {
+    return (
+      <>
+        {i.object_name && <p className="note">En {LEVEL[i.level] ?? ''} {i.object_name}</p>}
+        {i.proposed_budget_ars > 0 && <p className="note">Presupuesto diario: {i.current_budget_ars > 0 ? `${fmtMoney(i.current_budget_ars)} → ` : ''}{fmtMoney(i.proposed_budget_ars)}</p>}
+        {i.steps && <p style={{ fontSize: 14, marginTop: 8, whiteSpace: 'pre-wrap' }}><strong>Qué hacer en Pinterest:</strong> {i.steps}</p>}
+      </>
+    );
+  }
   return null;
 }
 
-export default function Recomendaciones({ api, base, platformLabel, onChange }) {
+// manual: la plataforma es de solo lectura, la recomendación la hace una persona y acá la marca
+export default function Recomendaciones({ api, base, platformLabel, manual = false, onChange }) {
   const decisions = usePolling(() => api.get(`${base}/decisions`).then((r) => r.decisions), [api, base], 60_000);
   const requests = usePolling(() => api.get(`${base}/requests`).then((r) => r.requests), [api, base], 300_000);
   const learnings = usePolling(() => api.get(`${base}/learnings`).then((r) => r.learnings), [api, base], 300_000);
@@ -46,7 +56,7 @@ export default function Recomendaciones({ api, base, platformLabel, onChange }) 
   return (
     <>
       {error && <p className="error">{error}</p>}
-      <h2 className="section-title" style={{ marginTop: 0 }}>Para aprobar</h2>
+      <h2 className="section-title" style={{ marginTop: 0 }}>{manual ? `Para hacer en ${platformLabel}` : 'Para aprobar'}</h2>
       {decisions.data && pending.length === 0 && <p className="muted">No hay recomendaciones pendientes.</p>}
       {pending.map((d) => {
         const post = d.tool === 'promote_ig_post' ? igPosts.data?.find((p) => p.id === d.input.ig_media_id) : null;
@@ -62,9 +72,9 @@ export default function Recomendaciones({ api, base, platformLabel, onChange }) 
             {d.reason && <p style={{ fontSize: 14, marginTop: 8, whiteSpace: 'pre-wrap' }}>{d.reason}</p>}
             {d.expected_impact && <p className="note">Qué esperamos: {d.expected_impact}</p>}
             <div className="actions">
-              <ConfirmButton label="Aprobar" confirmLabel={`Aplicar en ${platformLabel}`} disabled={!!busy}
+              <ConfirmButton label={manual ? 'Ya lo hice' : 'Aprobar'} confirmLabel={manual ? 'Sí, está hecho' : `Aplicar en ${platformLabel}`} disabled={!!busy}
                 onConfirm={() => run(d.id, () => api.post(`${base}/decisions/${d.id}/approve`))} />
-              <button type="button" className="btn secondary" disabled={!!busy} onClick={() => run(d.id, () => api.post(`${base}/decisions/${d.id}/reject`))}>Rechazar</button>
+              <button type="button" className="btn secondary" disabled={!!busy} onClick={() => run(d.id, () => api.post(`${base}/decisions/${d.id}/reject`))}>{manual ? 'Descartar' : 'Rechazar'}</button>
             </div>
           </article>
         );

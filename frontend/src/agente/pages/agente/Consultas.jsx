@@ -7,6 +7,7 @@ import { ConfirmButton, Report, useAction } from './shared.jsx';
 const EXAMPLES = {
   meta: ['¿Qué campaña rindió mejor esta semana?', '¿En qué anuncios estamos gastando de más?', '¿Cómo nos fue en Black?', '¿Qué post de Instagram promocionarías?'],
   google: ['¿Qué campaña rindió mejor esta semana?', '¿En qué búsquedas estamos gastando de más?', '¿Cómo nos fue en Black?', '¿Cómo venimos con el tope del mes?'],
+  pinterest: ['¿Qué campaña rindió mejor esta semana?', '¿Por qué subió el gasto?', '¿Qué pin está gastando de más?', '¿Qué pines nuevos probarías?'],
 };
 const ACTION = { recommendation: 'Recomendación pendiente', learning: 'Aprendizaje anotado', request: 'Pieza pedida' };
 const GONE = /no existe esa conversación/i;

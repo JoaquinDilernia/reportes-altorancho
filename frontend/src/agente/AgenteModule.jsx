@@ -8,7 +8,7 @@ import './agente.css';
 
 const KEY = 'ar_panel_agente_platform';
 const load = () => {
-  try { return localStorage.getItem(KEY) === 'google' ? 'google' : 'meta'; } catch { return 'meta'; }
+  try { const p = localStorage.getItem(KEY); return ['google', 'pinterest'].includes(p) ? p : 'meta'; } catch { return 'meta'; }
 };
 
 export default function AgenteModule({ onLogout }) {
@@ -27,11 +27,13 @@ export default function AgenteModule({ onLogout }) {
     <div className="nv-agent">
       <div className="nv-agent-head">
         <div className="nv-seg" role="tablist" aria-label="Plataforma del agente">
-          {[['meta', 'Agente Meta'], ['google', 'Agente Google']].map(([id, label]) => (
+          {[['meta', 'Agente Meta'], ['google', 'Agente Google'], ['pinterest', 'Agente Pinterest']].map(([id, label]) => (
             <button key={id} type="button" role="tab" aria-selected={platform === id} className={platform === id ? 'on' : ''} onClick={() => setPlatform(id)}>{label}</button>
           ))}
         </div>
-        <span className="nv-mute">Recomienda qué pausar, escalar o crear. Nada se ejecuta sin tu aprobación (salvo la pausa automática, si la prendés).</span>
+        <span className="nv-mute">{platform === 'pinterest'
+          ? 'Recomienda qué pausar, escalar o crear. Los cambios los hacés vos en Pinterest: el acceso es de solo lectura.'
+          : 'Recomienda qué pausar, escalar o crear. Nada se ejecuta sin tu aprobación (salvo la pausa automática, si la prendés).'}</span>
       </div>
       <div className="gz">
         <Agente key={platform} api={api} reportesApi={reportesApi} platform={platform} />

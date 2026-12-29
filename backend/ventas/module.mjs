@@ -40,6 +40,10 @@ import { createGoogleAgentRunner } from './src/gads/agent.js';
 import { createGoogleChat } from './src/gads/chat.js';
 import { createGoogleBaselineTaker } from './src/gads/baseline.js';
 import { createGadsRouter } from './src/routes/gads.js';
+import { createPinterestClient } from './src/services/pinterest.js';
+import { createPinterestAgentRunner, createPinterestChat } from './src/pinads/agent.js';
+import { createPinterestBaselineTaker } from './src/pinads/snapshot.js';
+import { createPinadsRouter, createPinterestSnapshots } from './src/routes/pinads.js';
 import { createGoogleRepo } from './src/repo/google.js';
 import { createGa4Client } from './src/services/ga4.js';
 import { createGa4Repo } from './src/repo/ga4.js';
@@ -79,7 +83,8 @@ const need = (v, name) => {
 };
 
 // opts.db: una base ya abierta (tests con PGlite); si no, se conecta a DATABASE_URL.
-export async function startVentas(source = process.env, { log = console, db: injected } = {}) {
+// opts.pinterest: { get, accountId } para leer Pinterest (el token lo maneja Reportes); sin eso, su agente avisa que falta conectar.
+export async function startVentas(source = process.env, { log = console, db: injected, pinterest: pinterestAccess } = {}) {
   const e = ventasEnv(source);
   const db = injected || createPgDb(need(e.databaseUrl, 'DATABASE_URL'));
   const applied = await migrate(db);
@@ -129,6 +134,14 @@ export async function startVentas(source = process.env, { log = console, db: inj
   const gadsChat = gads ? createGoogleChat({ anthropic, gads, repo: gadsRepo, model: e.agentModel }) : null;
   const takeGoogleBaseline = gads ? createGoogleBaselineTaker({ gads, repo: gadsRepo }) : undefined;
 
+  // Pinterest: solo lectura, el agente recomienda y los cambios los hace una persona
+  const pinterest = pinterestAccess ? createPinterestClient(pinterestAccess) : null;
+  const pinRepo = createAdsRepo(db, { platform: 'pinterest' });
+  const pinSnapshots = pinterest ? createPinterestSnapshots({ pinterest }) : null;
+  const startPinRun = pinterest ? createPinterestAgentRunner({ anthropic, repo: pinRepo, snapshots: pinSnapshots, model: e.agentModel }) : null;
+  const pinChat = pinterest ? createPinterestChat({ anthropic, pinterest, repo: pinRepo, snapshots: pinSnapshots, model: e.agentModel }) : null;
+  const takePinterestBaseline = pinterest ? createPinterestBaselineTaker({ pinterest, repo: pinRepo }) : undefined;
+
   async function onOrderEvent(event) {
     try {
       await orderSync.syncOrder(event.id);
@@ -147,6 +160,7 @@ export async function startVentas(source = process.env, { log = console, db: inj
     createTrackApiRouter({ repo: trackingRepo }),
     createAdsRouter({ repo: adsRepo, meta, reports, startRun: startAdsRun, execute, identity, config: e.adsConfig, takeBaseline: takeMetaBaseline, chatReply: adsChat, snapshots }),
     createGadsRouter({ repo: gadsRepo, gads, startRun: startGadsRun, execute: gadsExecute, config: e.adsConfig, takeBaseline: takeGoogleBaseline, chatReply: gadsChat }),
+    createPinadsRouter({ repo: pinRepo, pinterest, snapshots: pinSnapshots, startRun: startPinRun, takeBaseline: takePinterestBaseline, chatReply: pinChat }),
     createApiRouter({ reports, syncRuns, metaRepo, urlTagger, jobs, jobCatalog }),
   ];
   const webhookRouter = createWebhookRouter({ secret: e.tnWebhookSecret, onOrderEvent });
@@ -159,6 +173,7 @@ export async function startVentas(source = process.env, { log = console, db: inj
     if (!ck.n) runJob('tn-checkouts-backfill').catch((err) => log.error('[ventas] checkouts:', err.message));
     await adsRepo.markStaleRuns();
     await gadsRepo.markStaleRuns();
+    await pinRepo.markStaleRuns();
     await adsRepo.releaseStuckCreatives();
     await gadsRepo.releaseStuckCreatives();
     for (const [repo, take, label] of [[adsRepo, takeMetaBaseline, 'ads'], [gadsRepo, takeGoogleBaseline, 'gads']]) {
@@ -202,6 +217,16 @@ export async function startVentas(source = process.env, { log = console, db: inj
           log.log(`[ventas gads] corrida diaria: ${(await done).status}`);
         } catch (err) {
           log.error('[ventas gads] corrida diaria no arrancó:', err.message);
+        }
+      }, TZ);
+    }
+    if (startPinRun) {
+      cron.schedule('30 8 * * *', async () => {
+        try {
+          const { done } = await startPinRun('daily');
+          log.log(`[ventas pinads] corrida diaria: ${(await done).status}`);
+        } catch (err) {
+          log.error('[ventas pinads] corrida diaria no arrancó:', err.message);
         }
       }, TZ);
     }

@@ -64,7 +64,14 @@ async function refreshToken(state) {
   return next.accessToken;
 }
 
-async function accessToken() {
+// Una sola a la vez: varias lecturas juntas no renuevan el token dos veces
+let tokenCall = null;
+function accessToken() {
+  tokenCall ??= readToken().finally(() => { tokenCall = null; });
+  return tokenCall;
+}
+
+async function readToken() {
   const snap = await (await stateRef()).get();
   const state = snap.exists ? snap.data() : {};
   if (state.accessToken && state.expiresAt > Date.now() + 2 * 86400e3) return state.accessToken;
@@ -73,11 +80,16 @@ async function accessToken() {
 }
 
 async function apiGet(path, token) {
-  const res = await fetch(`${API}${path}`, { headers: { Authorization: `Bearer ${token}` } });
+  const res = await fetch(`${API}${path}`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000) });
   const j = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`Pinterest ${res.status}: ${j.message || 'error'}`);
   return j;
 }
+
+// Lectura para el agente de Pinterest (null si no está configurado)
+export const pinterestAccess = () => (isPinterestConfigured()
+  ? { accountId: process.env.PINTEREST_AD_ACCOUNT_ID, get: async (path) => apiGet(path, await accessToken()) }
+  : null);
 
 export async function fetchDaily(start, end) {
   const token = await accessToken();

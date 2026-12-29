@@ -12,8 +12,9 @@ import Consultas from './agente/Consultas.jsx';
 import Piezas from './agente/Piezas.jsx';
 import PiezasGoogle from './agente/PiezasGoogle.jsx';
 import ResumenGoogle from './agente/ResumenGoogle.jsx';
+import ResumenPinterest from './agente/ResumenPinterest.jsx';
 
-// Lo que cambia entre el agente de Meta y el de Google
+// Lo que cambia entre los agentes
 const PLATFORMS = {
   meta: {
     base: '/ads', label: 'Meta', title: 'Agente Meta', subtitle: 'Meta Ads · datos de Meta por objetivo', schedule: '8:00', tabKey: 'ar_agente_tab',
@@ -22,6 +23,10 @@ const PLATFORMS = {
   google: {
     base: '/gads', label: 'Google', title: 'Agente Google', subtitle: 'Google Ads · datos de Google por objetivo', schedule: '8:15', tabKey: 'ar_agente_google_tab',
     missing: 'Falta conectar Google Ads en el servidor (GOOGLE_ADS_SERVICE_ACCOUNT y GOOGLE_ADS_CUSTOMER_ID).',
+  },
+  pinterest: {
+    base: '/pinads', label: 'Pinterest', title: 'Agente Pinterest', subtitle: 'Pinterest Ads · datos de Pinterest por objetivo', schedule: '8:30', tabKey: 'ar_agente_pinterest_tab',
+    missing: 'Falta conectar Pinterest en el servidor (PINTEREST_AD_ACCOUNT_ID y PINTEREST_ACCESS_TOKEN).',
   },
 };
 
@@ -51,15 +56,16 @@ export default function Agente({ api, reportesApi, platform = 'meta' }) {
   const running = data?.lastRun?.status === 'running';
   const { busy, error, run } = useAction(() => overview.reload());
   const limit = data?.manualRuns;
-  const connected = data && (platform === 'google' ? data.configured.google : data.configured.meta);
-  const platformError = data && (platform === 'google' ? data.googleError : data.metaError);
+  const connected = data && data.configured[platform];
+  const platformError = data && data[`${platform}Error`];
 
   const tabs = [
     { id: 'resumen', label: `Resumen${data?.openQuestions ? ` (${data.openQuestions})` : ''}` },
     { id: 'recomendaciones', label: `Recomendaciones${data?.pendingCount ? ` (${data.pendingCount})` : ''}` },
     { id: 'consumos', label: 'Consumos' },
     { id: 'consultas', label: 'Consultas' },
-    { id: 'piezas', label: 'Piezas' },
+    // En Pinterest no se puede publicar desde acá
+    ...(platform === 'pinterest' ? [] : [{ id: 'piezas', label: 'Piezas' }]),
     { id: 'ajustes', label: 'Ajustes' },
   ];
 
@@ -90,10 +96,10 @@ export default function Agente({ api, reportesApi, platform = 'meta' }) {
       {data && !connected && <p className="banner error">{p.missing}</p>}
       {connected && !data.configured.agent && <p className="banner error">Falta la clave de Claude (ANTHROPIC_API_KEY): el agente no puede analizar.</p>}
       {platformError && <p className="banner error">{p.label} no respondió: {platformError}</p>}
-      {data && tab === 'resumen' && (platform === 'google'
-        ? <ResumenGoogle api={api} data={data} reload={overview.reload} />
-        : <Resumen api={api} data={data} reload={overview.reload} />)}
-      {data && tab === 'recomendaciones' && <Recomendaciones api={api} base={base} platformLabel={p.label} onChange={overview.reload} />}
+      {data && tab === 'resumen' && platform === 'meta' && <Resumen api={api} data={data} reload={overview.reload} />}
+      {data && tab === 'resumen' && platform === 'google' && <ResumenGoogle api={api} data={data} reload={overview.reload} />}
+      {data && tab === 'resumen' && platform === 'pinterest' && <ResumenPinterest api={api} data={data} reload={overview.reload} />}
+      {data && tab === 'recomendaciones' && <Recomendaciones api={api} base={base} platformLabel={p.label} manual={platform === 'pinterest'} onChange={overview.reload} />}
       {tab === 'consumos' && <Consumos api={reportesApi} />}
       {data && tab === 'consultas' && (
         <Consultas api={api} base={base} platform={platform} label={p.label} canAsk={Boolean(connected && data.configured.agent)}
@@ -213,20 +219,24 @@ function Ajustes({ api, platform, data, onSaved }) {
         <input type="checkbox" checked={form.agent_enabled} onChange={(e) => set('agent_enabled')(e.target.checked)} />
         <span><strong>Agente prendido</strong><span className="note">Analiza la cuenta todos los días a las {p.schedule} y deja recomendaciones para aprobar.</span></span>
       </label>
-      <label className="check">
-        <input type="checkbox" checked={form.autonomous} onChange={(e) => set('autonomous')(e.target.checked)} />
-        <span><strong>Pausa automática</strong><span className="note">Pausa solo lo que gastó al menos el mínimo sin ninguna compra en el período. Solo campañas de ventas.</span></span>
-      </label>
-      {form.autonomous && !form.auto_pause_min_spend_ars && <p className="banner error">No va a pausar nada hasta que cargues un mínimo.</p>}
-      <label className="field">Gasto mínimo sin compras (pesos)
-        <input className="input" type="number" min={0} step={1000} value={form.auto_pause_min_spend_ars}
-          onChange={(e) => set('auto_pause_min_spend_ars')(int(e.target.value))} />
-      </label>
-      <label className="field">Período a mirar (días)
-        <input className="input" type="number" min={1} max={30} value={form.auto_pause_days}
-          onChange={(e) => set('auto_pause_days')(e.target.value === '' ? '' : int(e.target.value))} />
-        {!daysOk && <span className="error">Entre 1 y 30 días.</span>}
-      </label>
+      {platform !== 'pinterest' && (
+        <>
+          <label className="check">
+            <input type="checkbox" checked={form.autonomous} onChange={(e) => set('autonomous')(e.target.checked)} />
+            <span><strong>Pausa automática</strong><span className="note">Pausa solo lo que gastó al menos el mínimo sin ninguna compra en el período. Solo campañas de ventas.</span></span>
+          </label>
+          {form.autonomous && !form.auto_pause_min_spend_ars && <p className="banner error">No va a pausar nada hasta que cargues un mínimo.</p>}
+          <label className="field">Gasto mínimo sin compras (pesos)
+            <input className="input" type="number" min={0} step={1000} value={form.auto_pause_min_spend_ars}
+              onChange={(e) => set('auto_pause_min_spend_ars')(int(e.target.value))} />
+          </label>
+          <label className="field">Período a mirar (días)
+            <input className="input" type="number" min={1} max={30} value={form.auto_pause_days}
+              onChange={(e) => set('auto_pause_days')(e.target.value === '' ? '' : int(e.target.value))} />
+            {!daysOk && <span className="error">Entre 1 y 30 días.</span>}
+          </label>
+        </>
+      )}
       <label className="field">Tope mensual de inversión en {p.label} (pesos)
         <input className="input" type="number" min={0} step={10000} value={form.monthly_cap_ars}
           onChange={(e) => set('monthly_cap_ars')(int(e.target.value))} />

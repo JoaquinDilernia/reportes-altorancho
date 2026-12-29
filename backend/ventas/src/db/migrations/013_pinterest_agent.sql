@@ -1,0 +1,22 @@
+-- Pinterest se suma a las plataformas del agente de pauta (solo recomienda: el acceso es de lectura).
+ALTER TABLE ad_runs DROP CONSTRAINT ad_runs_platform_check;
+ALTER TABLE ad_runs ADD CONSTRAINT ad_runs_platform_check CHECK (platform IN ('meta','google','pinterest'));
+ALTER TABLE ad_decisions DROP CONSTRAINT ad_decisions_platform_check;
+ALTER TABLE ad_decisions ADD CONSTRAINT ad_decisions_platform_check CHECK (platform IN ('meta','google','pinterest'));
+ALTER TABLE ad_creatives DROP CONSTRAINT ad_creatives_platform_check;
+ALTER TABLE ad_creatives ADD CONSTRAINT ad_creatives_platform_check CHECK (platform IN ('meta','google','pinterest'));
+ALTER TABLE ad_creative_requests DROP CONSTRAINT ad_creative_requests_platform_check;
+ALTER TABLE ad_creative_requests ADD CONSTRAINT ad_creative_requests_platform_check CHECK (platform IN ('meta','google','pinterest'));
+ALTER TABLE ad_learnings DROP CONSTRAINT ad_learnings_platform_check;
+ALTER TABLE ad_learnings ADD CONSTRAINT ad_learnings_platform_check CHECK (platform IN ('meta','google','pinterest'));
+ALTER TABLE ad_questions DROP CONSTRAINT ad_questions_platform_check;
+ALTER TABLE ad_questions ADD CONSTRAINT ad_questions_platform_check CHECK (platform IN ('meta','google','pinterest'));
+ALTER TABLE ad_settings DROP CONSTRAINT ad_settings_platform_check;
+ALTER TABLE ad_settings ADD CONSTRAINT ad_settings_platform_check CHECK (platform IN ('meta','google','pinterest'));
+ALTER TABLE ad_settings_log DROP CONSTRAINT ad_settings_log_platform_check;
+ALTER TABLE ad_settings_log ADD CONSTRAINT ad_settings_log_platform_check CHECK (platform IN ('meta','google','pinterest'));
+ALTER TABLE ad_baselines DROP CONSTRAINT ad_baselines_platform_check;
+ALTER TABLE ad_baselines ADD CONSTRAINT ad_baselines_platform_check CHECK (platform IN ('meta','google','pinterest'));
+ALTER TABLE ad_chats DROP CONSTRAINT ad_chats_platform_check;
+ALTER TABLE ad_chats ADD CONSTRAINT ad_chats_platform_check CHECK (platform IN ('meta','google','pinterest'));
+INSERT INTO ad_settings (id, platform, agent_enabled) VALUES (3, 'pinterest', false);

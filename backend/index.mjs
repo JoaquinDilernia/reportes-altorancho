@@ -14,7 +14,7 @@ import { getLectores } from './lectoresReport.mjs';
 import { getPauta } from './pautaReport.mjs';
 import { getPautaReal, getPautaClientes, clearPautaRealCache } from './pautaRealReport.mjs';
 import { getMarketingCosts, setMarketingCost } from './marketingCosts.mjs';
-import { syncPinterestAds, getPinterestStatus, isPinterestConfigured } from './pinterestAds.mjs';
+import { syncPinterestAds, getPinterestStatus, isPinterestConfigured, pinterestAccess } from './pinterestAds.mjs';
 import ginezaProxy from './ginezaProxy.mjs';
 import { useLocalGineza, fetchTrackingChannels, fetchTrackingInsights, fetchTrackingAlerts } from './gineza.mjs';
 import { isPerfitConfigured, getPerfitSummary, snapshotAutomations } from './perfit.mjs';
@@ -663,7 +663,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   app.listen(PORT, () => console.log(`[server] listening on :${PORT} (clarity=${isClarityConfigured() ? "si" : "no"}, ga4=${isGa4Configured() ? "si" : "no"})`));
   // Ventas (ex gineza): si falla al arrancar, Reportes sigue andando y /api/gz cae al proxy.
   if (isVentasConfigured()) {
-    startVentas()
+    startVentas(process.env, { pinterest: pinterestAccess() })
       .then(async (v) => {
         await mountVentas(v, { selfUrl: `http://127.0.0.1:${PORT}` });
         console.log('[ventas] módulo montado en /api/gz, /webhooks e /ingest');

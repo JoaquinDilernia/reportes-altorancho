@@ -58,7 +58,7 @@ export function cached(load) {
 // El contexto se parte en dos: la cuenta (pesado, cambia cada 10 minutos) y lo del panel (piezas, aprendizajes,
 // recomendaciones), que cambia seguido. Así un cambio en el panel no invalida la caché de prompts de lo pesado.
 function contextBlocks(text) {
-  const cut = text.indexOf('\n\n## unusedCreatives');
+  const cut = text.search(/\n\n## (unusedCreatives|openCreativeRequests)\n/);
   const parts = cut < 0 ? [text] : [text.slice(0, cut), text.slice(cut + 2)];
   return parts.map((t, i) => ({ type: 'text', text: i ? t : `Datos actuales de la cuenta:\n\n${t}`, cache_control: { type: 'ephemeral' } }));
 }

@@ -18,6 +18,13 @@ const GOOGLE = {
 };
 export const googleFamily = ({ biddingStrategyType } = {}) => (Object.hasOwn(GOOGLE, biddingStrategyType) ? GOOGLE[biddingStrategyType] : 'engagement');
 
+const PINTEREST = {
+  SALES: 'sales', WEB_CONVERSION: 'sales', CATALOG_SALES: 'sales',
+  CONSIDERATION: 'traffic', WEB_SESSIONS: 'traffic',
+  AWARENESS: 'awareness',
+};
+export const pinterestFamily = (objective) => (Object.hasOwn(PINTEREST, objective) ? PINTEREST[objective] : 'engagement');
+
 const n = (v) => (v == null || v === '' ? 0 : Number(v));
 // a/b redondeado a `d` decimales; dividir por 0 → null
 const div = (a, b, d = 0, k = 1) => (b ? Math.round((a / b) * k * 10 ** d) / 10 ** d : null);

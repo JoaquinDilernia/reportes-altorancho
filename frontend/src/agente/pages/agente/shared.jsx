@@ -3,18 +3,19 @@ import { fmtDateTime, fmtMoney, fmtNumber, fmtRoas } from '../../lib/format.js';
 
 export const STATUS_LABEL = {
   ACTIVE: 'Activo', ENABLED: 'Activo', PAUSED: 'Pausado', CAMPAIGN_PAUSED: 'Campaña pausada', ADSET_PAUSED: 'Conjunto pausado',
+  RUNNING: 'Activo', APPROVED: 'Activo', NOT_STARTED: 'Programado', COMPLETED: 'Terminado', PENDING: 'En revisión', REJECTED: 'Rechazado', ADVERTISER_DISABLED: 'Cuenta deshabilitada', ARCHIVED: 'Archivado', DRAFT: 'Borrador',
   IN_PROCESS: 'En revisión', PENDING_REVIEW: 'En revisión', DISAPPROVED: 'Rechazado', WITH_ISSUES: 'Con problemas',
 };
 export const TOOL_LABEL = {
   pause_ad: 'Pausar anuncio', set_status: 'Activar / pausar', propose_budget_change: 'Presupuesto', propose_adset: 'Conjunto nuevo',
   create_ad: 'Publicar pieza', promote_ig_post: 'Promocionar post',
-  add_negative_keywords: 'Palabras negativas', propose_search_ad: 'Anuncio de búsqueda', set_target_roas: 'Objetivo de ROAS', add_assets: 'Publicar pieza',
+  add_negative_keywords: 'Palabras negativas', propose_search_ad: 'Anuncio de búsqueda', set_target_roas: 'Objetivo de ROAS', add_assets: 'Publicar pieza', recommend_change: 'Para hacer a mano',
 };
 export const DECISION_LABEL = { pending: 'Pendiente', executed: 'Hecho', rejected: 'Rechazado', failed: 'Falló' };
 
 export function StatusBadge({ status }) {
-  const warn = ['DISAPPROVED', 'WITH_ISSUES'].includes(status);
-  const active = status === 'ACTIVE' || status === 'ENABLED';
+  const warn = ['DISAPPROVED', 'WITH_ISSUES', 'REJECTED', 'ADVERTISER_DISABLED'].includes(status);
+  const active = ['ACTIVE', 'ENABLED', 'RUNNING', 'APPROVED'].includes(status);
   return <span className={warn ? 'badge warn' : active ? 'badge ok' : 'badge'}>{STATUS_LABEL[status] ?? status}</span>;
 }
 
