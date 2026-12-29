@@ -9,7 +9,7 @@ const weekday = (ymd) => WEEKDAYS[new Date(`${ymd}T12:00:00Z`).getUTCDay()];
 const shift = (m, n) => new Date(Date.UTC(Number(m.slice(0, 4)), Number(m.slice(5)) - 1 + n, 1)).toISOString().slice(0, 7);
 
 function versus(now, before) {
-  if (!before) return 'Sin mes anterior para comparar';
+  if (!before) return 'Sin mes anterior completo';
   const diff = Math.round(((now - before) * 100) / before);
   return `${diff > 0 ? '+' : ''}${diff}% vs. mes anterior`;
 }
@@ -61,7 +61,7 @@ export default function Consumos({ api }) {
           </tbody>
         </table>
       </div>
-      <p className="note">Un guion quiere decir que ese día todavía no se leyó. Se actualiza a las 8:00 (Meta) y 8:15 (Google), y después cada 4 horas.</p>
+      <p className="note">Un guion quiere decir que no hay lectura de ese día. Se actualiza a las 8:00 (Meta) y 8:15 (Google), y después cada 4 horas{ps.some((p) => p.id === 'pinterest') ? '; Pinterest, cada 6 horas' : ''}.</p>
     </>
   );
 }

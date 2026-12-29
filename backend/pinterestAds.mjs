@@ -93,9 +93,9 @@ export async function fetchDaily(start, end) {
 
 let running = null;
 
-// Últimos `days` días (Pinterest ajusta conversiones hacia atrás). Días sin
+// Últimos `days` días (casi todo lo que la API deja mirar para atrás; Pinterest ajusta conversiones hacia atrás). Días sin
 // fila en la API se guardan en 0 para que un día sin gasto no quede viejo.
-export function syncPinterestAds({ days = 35, today = new Date().toISOString().slice(0, 10) } = {}) {
+export function syncPinterestAds({ days = 85, today = new Date().toISOString().slice(0, 10) } = {}) {
   if (running) return running;
   running = (async () => {
     const ref = await stateRef();
@@ -127,8 +127,11 @@ export async function getPinterestStatus() {
   return { configured: isPinterestConfigured(), connected: Boolean(s.lastOkAt), lastRunAt: s.lastRunAt || null, lastOkAt: s.lastOkAt || null, lastError: s.lastError || null };
 }
 
-// Nunca leyó bien, o la última lectura falló
-export const needsRetryOnStart = (status) => !status.connected || Boolean(status.lastError);
+// Primer día guardado: antes de eso no se sabe cuánto se gastó
+export async function firstPinterestDate() {
+  const snap = await getDb().collection(PINTEREST_DAILY_COL).orderBy('date').limit(1).get();
+  return snap.empty ? null : snap.docs[0].data().date;
+}
 
 export async function queryPinterestDaily(start, end) {
   const snap = await getDb().collection(PINTEREST_DAILY_COL).where('date', '>=', start).where('date', '<=', end).get();

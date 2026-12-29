@@ -1,6 +1,6 @@
 // Consumos: gasto por día de Meta, Google y Pinterest, leído de Firestore (no llama a las plataformas).
 import { queryMetaAdsDailyByRange, queryGoogleAdsDailyByRange, getSyncMetadata } from './firestore.mjs';
-import { isPinterestConfigured, queryPinterestDaily, getPinterestStatus } from './pinterestAds.mjs';
+import { isPinterestConfigured, queryPinterestDaily, getPinterestStatus, firstPinterestDate } from './pinterestAds.mjs';
 import { argDay } from './events.mjs';
 
 const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
@@ -13,8 +13,8 @@ export const prevMonth = (month) => {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}`;
 };
 
-// sources: [{ id, label, updatedAt, docs, prevDocs }] con docs { date, spend }.
-// Un día sin dato vale 0 si la última lectura es de ese día o posterior; si no, null: todavía no se leyó.
+// sources: [{ id, label, updatedAt, since, docs, prevDocs }] con docs { date, spend }; since: primer día guardado (null: todos).
+// Un día sin dato vale 0 si está dentro de lo leído; si no, null: no se sabe.
 export function buildConsumos({ month, today, sources }) {
   const isCurrent = month === today.slice(0, 7);
   const count = isCurrent ? Number(today.slice(8)) : daysIn(month);
@@ -27,7 +27,7 @@ export function buildConsumos({ month, today, sources }) {
   const days = [];
   for (let i = 1; i <= count; i += 1) {
     const date = `${month}-${pad(i)}`;
-    const spend = Object.fromEntries(sources.map((s, k) => [s.id, spends[k].get(date) ?? (date <= readUntil[k] ? 0 : null)]));
+    const spend = Object.fromEntries(sources.map((s, k) => [s.id, spends[k].get(date) ?? (date <= readUntil[k] && date >= (s.since ?? '') ? 0 : null)]));
     const known = Object.values(spend).filter((v) => v !== null);
     const total = known.length ? known.reduce((a, b) => a + b, 0) : null;
     accumulated += total ?? 0;
@@ -38,14 +38,15 @@ export function buildConsumos({ month, today, sources }) {
   const platforms = sources.map((s) => ({
     id: s.id, label: s.label, updatedAt: s.updatedAt ?? null,
     total: days.reduce((a, d) => a + (d.spend[s.id] ?? 0), 0),
-    prevTotal: sum(s.prevDocs.filter((d) => d.date <= prevEnd)),
+    // Sin el mes anterior completo la comparación engaña
+    prevTotal: s.since && s.since > `${prev}-01` ? null : sum(s.prevDocs.filter((d) => d.date <= prevEnd)),
   }));
   const total = platforms.reduce((a, p) => a + p.total, 0);
   // El promedio no cuenta hoy, que está a medio gastar
   const closed = days.filter((d) => !d.partial && !d.incomplete);
   return {
     month, today, isCurrent, firstMonth: FIRST_MONTH, prevRange: { start: `${prev}-01`, end: prevEnd },
-    platforms, total, prevTotal: platforms.reduce((a, p) => a + p.prevTotal, 0),
+    platforms, total, prevTotal: platforms.some((p) => p.prevTotal === null) ? null : platforms.reduce((a, p) => a + p.prevTotal, 0),
     dailyAverage: closed.length ? closed.reduce((a, d) => a + d.total, 0) / closed.length : null,
     days,
   };
@@ -56,9 +57,9 @@ export async function getConsumos({ month, today = argDay(new Date().toISOString
   const m = month || current;
   if (!MONTH.test(m) || m > current || m < FIRST_MONTH) throw Object.assign(new Error('mes inválido (AAAA-MM)'), { status: 400 });
   const prev = prevMonth(m);
-  const read = async (id, label, query, updatedAt) => {
-    const [docs, prevDocs, at] = await Promise.all([query(`${m}-01`, `${m}-31`), query(`${prev}-01`, `${prev}-31`), updatedAt()]);
-    return { id, label, docs, prevDocs, updatedAt: at };
+  const read = async (id, label, query, updatedAt, first = () => null) => {
+    const [docs, prevDocs, at, since] = await Promise.all([query(`${m}-01`, `${m}-31`), query(`${prev}-01`, `${prev}-31`), updatedAt(), first()]);
+    return { id, label, docs, prevDocs, updatedAt: at, since };
   };
   const sources = [
     read('meta', 'Meta', queryMetaAdsDailyByRange, async () => (await getSyncMetadata('metaAds'))?.lastSyncedAt),
@@ -67,7 +68,7 @@ export async function getConsumos({ month, today = argDay(new Date().toISOString
   // Pinterest aparece recién cuando sincronizó bien alguna vez
   if (isPinterestConfigured()) {
     const status = await getPinterestStatus();
-    if (status.connected) sources.push(read('pinterest', 'Pinterest', queryPinterestDaily, async () => status.lastOkAt));
+    if (status.connected) sources.push(read('pinterest', 'Pinterest', queryPinterestDaily, async () => status.lastOkAt, firstPinterestDate));
   }
   return buildConsumos({ month: m, today, sources: await Promise.all(sources) });
 }

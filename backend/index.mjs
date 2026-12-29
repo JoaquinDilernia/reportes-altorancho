@@ -14,7 +14,7 @@ import { getLectores } from './lectoresReport.mjs';
 import { getPauta } from './pautaReport.mjs';
 import { getPautaReal, getPautaClientes, clearPautaRealCache } from './pautaRealReport.mjs';
 import { getMarketingCosts, setMarketingCost } from './marketingCosts.mjs';
-import { syncPinterestAds, getPinterestStatus, isPinterestConfigured, needsRetryOnStart } from './pinterestAds.mjs';
+import { syncPinterestAds, getPinterestStatus, isPinterestConfigured } from './pinterestAds.mjs';
 import ginezaProxy from './ginezaProxy.mjs';
 import { useLocalGineza, fetchTrackingChannels, fetchTrackingInsights, fetchTrackingAlerts } from './gineza.mjs';
 import { isPerfitConfigured, getPerfitSummary, snapshotAutomations } from './perfit.mjs';
@@ -237,7 +237,7 @@ app.get('/api/v3/pinterest/status', requireAuth, async (req, res) => {
 });
 app.post('/api/v3/pinterest/sync', requireAuth, async (req, res) => {
   if (!isPinterestConfigured()) return res.status(400).json({ ok: false, error: 'Pinterest no está configurado' });
-  const r = await syncPinterestAds({ days: Math.min(365, Number(req.body?.days) || 35) });
+  const r = await syncPinterestAds({ days: Math.min(365, Number(req.body?.days) || 85) });
   if (r.ok) clearPautaRealCache();
   res.status(r.ok ? 200 : 502).json(r);
 });
@@ -634,8 +634,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && reportesJobs) {
         if (r.ok) { clearPautaRealCache(); console.log(`[pinterest] sync ok: ${r.days} días`); } else console.error('[pinterest] sync:', r.error);
       }).catch((err) => console.error('[pinterest] sync:', err.message));
       cron.schedule('45 */6 * * *', syncPinterest);
-      // Cambiar el token reinicia el servidor: si la última lectura falló, se prueba enseguida
-      getPinterestStatus().then((s) => (needsRetryOnStart(s) ? syncPinterest() : null)).catch((err) => console.error('[pinterest] estado:', err.message));
+      syncPinterest(); // cambiar el token reinicia el servidor: así se sabe enseguida si sirve
     }
     // Perfit: foto diaria de las automatizaciones (sus totales son históricos; el período sale de restar fotos)
     if (isPerfitConfigured()) {

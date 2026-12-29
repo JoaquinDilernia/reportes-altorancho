@@ -50,3 +50,13 @@ test('rechaza meses inválidos o futuros y la ruta pide sesión', async () => {
   }
   assert.equal((await request(app).get('/api/consumos')).status, 401);
 });
+
+test('antes del primer día guardado no se inventa $0 ni se compara contra un mes incompleto', () => {
+  const r = buildConsumos({ month: '2026-12', today: '2026-12-03', sources: [
+    src('meta', [d('2026-12-01', 100)], { prevDocs: [d('2026-11-01', 50)] }),
+    src('pinterest', [d('2026-12-02', 9)], { since: '2026-12-02', prevDocs: [] }),
+  ] });
+  assert.deepEqual(r.days.map((x) => x.spend.pinterest), [null, 9, 0]);
+  assert.deepEqual(r.platforms.map((p) => p.prevTotal), [50, null]);
+  assert.equal(r.prevTotal, null);
+});
