@@ -69,9 +69,10 @@ describe('foto de Pinterest', () => {
     expect(snap.ads[0]).toMatchObject({ name: 'Pin 999', platform7d: { spend: 0, purchases: 0 } });
     const week = api.calls.find((u) => u.pathname.endsWith('/campaigns/analytics')).searchParams;
     expect([week.get('start_date'), week.get('end_date'), week.get('granularity')]).toEqual(['2026-12-23', '2026-12-29', 'TOTAL']);
-    expect(week.getAll('campaign_ids')).toEqual(['1', '2', '3']);
+    expect(week.getAll('campaign_ids')).toEqual(['1,2,3']); // repetido, Pinterest toma uno solo
+    expect(snap.last7d).toEqual({ spend: 67000, inCampaigns: 103000 });
     // El detalle no se pide para lo que está apagado y sin gasto
-    expect(api.calls.find((u) => u.pathname.endsWith('/ads')).searchParams.getAll('campaign_ids')).toEqual(['1', '2']);
+    expect(api.calls.find((u) => u.pathname.endsWith('/ads')).searchParams.getAll('campaign_ids')).toEqual(['1,2']);
   });
 
   it('una cuenta sin campañas no pide métricas sin ids', async () => {

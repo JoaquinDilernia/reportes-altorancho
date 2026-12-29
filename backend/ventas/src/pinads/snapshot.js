@@ -61,11 +61,14 @@ export async function buildPinterestSnapshot({ pinterest, now = new Date() }) {
     ...adMetrics(String(a.id), familyOf.get(String(a.campaign_id))),
   })).sort(bySpend);
 
+  const week = daily.filter((d) => d.date >= w7[0]);
   const month = daily.filter((d) => d.date >= monthFrom);
   return {
     today,
     spendToday: pesos(sum(daily.filter((d) => d.date === today), 'spend')),
     month: { spend: pesos(sum(month, 'spend')), purchases: sum(month, 'purchases'), purchaseValue: pesos(sum(month, 'purchaseValue')) },
+    // Lo que gastó la cuenta en 7 días y cuánto de eso explican las campañas leídas: si no coincide, faltan datos
+    last7d: { spend: pesos(sum(week, 'spend')), inCampaigns: campaigns.reduce((s, c) => s + c.platform7d.spend, 0) },
     daily: daily.filter((d) => d.date >= prev[0]).map((d) => ({ date: d.date, spend: pesos(d.spend), clicks: d.clicks, purchases: d.purchases, purchaseValue: pesos(d.purchaseValue) })),
     campaigns, adGroups, ads,
   };

@@ -18,6 +18,7 @@ export const toRaw = (r) => ({
 
 const groups = (ids) => Array.from({ length: Math.ceil(ids.length / IDS_PER_CALL) }, (_, i) => ids.slice(i * IDS_PER_CALL, (i + 1) * IDS_PER_CALL));
 
+// Las listas van separadas por coma: con el parámetro repetido, Pinterest toma uno solo y devuelve el resto vacío
 export function createPinterestClient({ get, accountId }) {
   const root = `/ad_accounts/${accountId}`;
 
@@ -34,19 +35,19 @@ export function createPinterestClient({ get, accountId }) {
     return items;
   }
   const byCampaign = async (path, campaignIds) => (await Promise.all(
-    groups(campaignIds).map((ids) => list(path, ids.map((id) => ['campaign_ids', id]))),
+    groups(campaignIds).map((ids) => list(path, [['campaign_ids', ids.join(',')]])),
   )).flat();
   const range = (from, to, granularity) => [['start_date', from], ['end_date', to], ['granularity', granularity], ['columns', COLUMNS.join(',')]];
 
   return {
-    listCampaigns: ({ archived = false } = {}) => list('campaigns', ['ACTIVE', 'PAUSED', ...(archived ? ['ARCHIVED'] : [])].map((s) => ['entity_statuses', s])),
+    listCampaigns: ({ archived = false } = {}) => list('campaigns', [['entity_statuses', ['ACTIVE', 'PAUSED', ...(archived ? ['ARCHIVED'] : [])].join(',')]]),
     listAdGroups: (campaignIds) => byCampaign('ad_groups', campaignIds),
     listAds: (campaignIds) => byCampaign('ads', campaignIds),
     // Total del período por objeto: Map(id → métricas). Lo que no tuvo movimiento puede no venir.
     async totals(level, ids, from, to) {
       const { path, param, id } = LEVELS[level];
       const rows = (await Promise.all(groups(ids).map((g) => get(
-        `${root}/${path}/analytics?${new URLSearchParams([...range(from, to, 'TOTAL'), ...g.map((v) => [param, v])])}`,
+        `${root}/${path}/analytics?${new URLSearchParams([...range(from, to, 'TOTAL'), [param, g.join(',')]])}`,
       )))).flat();
       return new Map(rows.filter((r) => r?.[id] != null).map((r) => [String(r[id]), toRaw(r)]));
     },

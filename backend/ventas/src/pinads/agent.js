@@ -55,7 +55,7 @@ export async function buildPinterestContext({ repo, loadSnapshot }) {
     today: snapshot.today,
     commercialCalendar: commercialCalendarFor(snapshot.today),
     settings: { monthly_cap_ars: s.monthly_cap_ars, business_notes: s.business_notes },
-    account: { spendToday: snapshot.spendToday, month: snapshot.month },
+    account: { spendToday: snapshot.spendToday, last7d: snapshot.last7d, month: snapshot.month },
     daily: snapshot.daily,
     omittedWithoutActivity: omitted,
     ...structure,

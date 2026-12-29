@@ -30,8 +30,10 @@ export default function Mayorista({ m }) {
       ))}
       {m.wrongLinkAds.length > 0 && (
         <div className="banner error" role="alert">
-          <strong>{m.wrongLinkAds.length === 1 ? '1 anuncio activo lleva' : `${m.wrongLinkAds.length} anuncios activos llevan`} a la tienda minorista</strong> en vez de a altomayorista.com:{' '}
-          {[...new Set(m.wrongLinkAds.map((a) => a.name))].join(', ')}.
+          <strong>Dentro de la campaña mayorista hay {m.wrongLinkAds.length === 1 ? '1 anuncio activo que lleva' : `${m.wrongLinkAds.length} anuncios activos que llevan`} a altorancho.com</strong> en vez de a altomayorista.com. Quien hace clic cae en la tienda minorista. Las demás campañas no se revisan por esto.
+          <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+            {m.wrongLinkAds.map((a) => <li key={a.id}>{a.name}: <a href={a.link} target="_blank" rel="noreferrer" style={{ overflowWrap: 'anywhere' }}>{a.link}</a></li>)}
+          </ul>
         </div>
       )}
       <div className="cards">

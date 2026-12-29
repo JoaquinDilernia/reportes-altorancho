@@ -11,6 +11,9 @@ export default function ResumenPinterest({ api, data, reload }) {
   return (
     <>
       {snap && <SummaryCards snap={snap} cap={data.settings.monthly_cap_ars} label="Pinterest" />}
+      {snap?.last7d && Math.abs(snap.last7d.spend - snap.last7d.inCampaigns) > snap.last7d.spend * 0.1 && (
+        <p className="banner error">La cuenta gastó {fmtMoney(snap.last7d.spend)} en 7 días, pero las campañas de abajo suman {fmtMoney(snap.last7d.inCampaigns)}: puede faltar algún dato.</p>
+      )}
       <LastReport last={data.lastRun} schedule="8:30" />
       {!data.settings.agent_enabled && <p className="note">El análisis diario está apagado: se prende en Ajustes.</p>}
       <Preguntas api={api} base="/pinads" onChange={reload} limit={data.manualRuns} />

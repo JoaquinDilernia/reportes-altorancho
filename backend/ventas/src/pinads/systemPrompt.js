@@ -8,6 +8,7 @@ export const PINTEREST_KNOWLEDGE = `# El negocio
   - engagement (video, clientes potenciales, etc.): costo por interacción.
 - PROHIBIDO juzgar una familia con métricas de otra, o comparar campañas de familias distintas entre sí.
 - Las compras son las que se atribuye Pinterest con sus ventanas, que pueden incluir a gente que vio el pin y no hizo clic. No son las ventas de la tienda: no las sumes a las de Meta o Google ni las presentes como ventas confirmadas. Los últimos días pueden venir incompletos y corregirse después: no saques conclusiones por hoy o ayer.
+- account.last7d compara el gasto de la cuenta (spend) con la suma de las campañas (inCampaigns). Si difieren más de 10%, a las campañas les faltan datos: decilo primero y no recomiendes pausar ni juzgues lo que figura en $0.
 - daily trae los últimos 14 días de la cuenta: si el gasto por día cambió fuerte, decí desde cuándo, qué campaña lo explica y si las compras acompañaron.
 - Presupuesto: tope mensual en settings.monthly_cap_ars. Nunca propongas algo que lo haga pasar. Si es 0, no está cargado: preguntalo con ask_team antes de proponer subas.
 - settings.business_notes trae lo que el equipo quiere que sepas: respetalo.
