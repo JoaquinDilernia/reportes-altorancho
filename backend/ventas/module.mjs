@@ -159,6 +159,8 @@ export async function startVentas(source = process.env, { log = console, db: inj
     if (!ck.n) runJob('tn-checkouts-backfill').catch((err) => log.error('[ventas] checkouts:', err.message));
     await adsRepo.markStaleRuns();
     await gadsRepo.markStaleRuns();
+    await adsRepo.releaseStuckCreatives();
+    await gadsRepo.releaseStuckCreatives();
     for (const [repo, take, label] of [[adsRepo, takeMetaBaseline, 'ads'], [gadsRepo, takeGoogleBaseline, 'gads']]) {
       if (!take) continue;
       try {

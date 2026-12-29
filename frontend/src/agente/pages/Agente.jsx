@@ -101,7 +101,10 @@ export default function Agente({ api, reportesApi, platform = 'meta' }) {
       )}
       {data && tab === 'piezas' && (platform === 'google'
         ? <PiezasGoogle api={api} snapshot={data.snapshot} storeUrl={data.storeUrl} />
-        : <Piezas api={api} snapshot={data.snapshot} storeUrl={data.storeUrl} />)}
+        : (
+          <Piezas api={api} snapshot={data.snapshot} storeUrl={data.storeUrl} limit={limit} running={running} canAnalyze={data.configured.agent}
+            onAnalyze={() => api.post(`${base}/runs`).then(overview.reload)} onGoToRecommendations={() => setTab('recomendaciones')} />
+        ))}
       {data && tab === 'ajustes' && <Ajustes api={api} platform={platform} data={data} onSaved={overview.reload} />}
     </>
   );

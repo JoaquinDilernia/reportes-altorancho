@@ -125,8 +125,8 @@ export function createAdsRouter({ repo, meta, reports, startRun, execute, identi
       if (b[k] !== undefined) patch[k] = text(b[k], { max, required: k === 'name' || k === 'copy', label: k });
     }
     if (b.link !== undefined) {
-      if (!isStoreLink(b.link)) throw bad('El link tiene que empezar con https://');
-      patch.link = b.link;
+      patch.link = text(b.link, { max: 1000, label: 'el link' }) || config.storeUrl;
+      if (!isStoreLink(patch.link)) throw bad('El link tiene que empezar con https://');
     }
     const current = await repo.getCreative(id);
     if (['used', 'publishing'].includes(current.status)) throw httpError(409, 'Esta pieza ya está publicada en Meta.');
@@ -168,6 +168,14 @@ export function createAdsRouter({ repo, meta, reports, startRun, execute, identi
     } finally {
       await fs.promises.rm(tmp, { force: true });
     }
+  }));
+
+  // La historia es opcional: se puede sacar. La de feed solo se cambia por otra
+  r.delete('/ads/creatives/:id/media/story', wrap(async (req, res) => {
+    const id = uuidParam(req.params.id);
+    if ((await repo.getCreative(id)).status !== 'unused') throw httpError(409, 'Esta pieza ya no se puede editar.');
+    await repo.removeMedia(id, 'story');
+    res.json({ creative: await repo.getCreative(id) });
   }));
 
   r.post('/ads/creatives/:id/publish', needMeta, wrap(async (req, res) => {

@@ -152,7 +152,7 @@ export function createAdsRepo(db, { platform = 'meta' } = {}) {
     // La pieza se reclama antes de tocar Meta: un segundo "Publicar" a la vez recibe 409
     async claimCreative(id) {
       const { rows } = await db.query(
-        "UPDATE ad_creatives SET status = 'publishing' WHERE id = $1 AND status = 'unused' AND platform = $2 RETURNING id", [id, platform],
+        "UPDATE ad_creatives SET status = 'publishing', publish_error = NULL WHERE id = $1 AND status = 'unused' AND platform = $2 RETURNING id", [id, platform],
       );
       if (rows[0]) return this.getCreative(id);
       const c = await this.getCreative(id);
@@ -160,7 +160,14 @@ export function createAdsRepo(db, { platform = 'meta' } = {}) {
       if (c.status === 'publishing') throw conflict(`La pieza "${c.name}" se está publicando. Esperá a que termine.`);
       throw conflict(`La pieza "${c.name}" está archivada.`);
     },
-    releaseCreative: (id) => db.query("UPDATE ad_creatives SET status = 'unused' WHERE id = $1 AND status = 'publishing' AND platform = $2", [id, platform]),
+    releaseCreative: (id, error = null) => db.query(
+      "UPDATE ad_creatives SET status = 'unused', publish_error = $3 WHERE id = $1 AND status = 'publishing' AND platform = $2", [id, platform, error],
+    ),
+    // Al arrancar: lo que quedó publicándose se cortó con el reinicio, y no se sabe si el anuncio llegó a crearse
+    releaseStuckCreatives: () => db.query(
+      "UPDATE ad_creatives SET status = 'unused', publish_error = $2 WHERE status = 'publishing' AND platform = $1",
+      [platform, 'El servidor se reinició mientras se publicaba. Antes de volver a publicarla, fijate en la plataforma si el anuncio quedó creado.'],
+    ),
     markCreativeUsed: (id, adId, adsetId) => one(
       "UPDATE ad_creatives SET status = 'used', meta_ad_id = $2, meta_adset_id = $3, used_at = now() WHERE id = $1 AND platform = $4 RETURNING *",
       [id, adId, adsetId, platform],
@@ -182,6 +189,7 @@ export function createAdsRepo(db, { platform = 'meta' } = {}) {
        RETURNING *`,
       [creativeId, slot, m.kind, m.imageHash ?? null, m.imageUrl ?? null, m.videoId ?? null, m.thumbnailUrl ?? null, m.originalName ?? '', m.assetName ?? null],
     ),
+    removeMedia: (creativeId, slot) => db.query('DELETE FROM ad_creative_media WHERE creative_id = $1 AND slot = $2', [creativeId, slot]),
     setThumbnail: (creativeId, slot, url) => db.query(
       'UPDATE ad_creative_media SET thumbnail_url = $3 WHERE creative_id = $1 AND slot = $2', [creativeId, slot, url],
     ),

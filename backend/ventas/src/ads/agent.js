@@ -51,7 +51,7 @@ export function createExecutor({ meta, repo, config, identity, onChange = () => 
     try {
       return await publishClaimed(creative, adsetId, adsetName);
     } catch (err) {
-      await repo.releaseCreative(creativeId);
+      await repo.releaseCreative(creativeId, String(err.message || err));
       throw err;
     }
   }
@@ -293,8 +293,10 @@ export async function buildContext({
     campaigns: structure.campaigns,
     adsets: structure.adsets,
     ads: structure.ads,
-    unusedCreatives: unusedCreatives.map((c) => ({
+    // Sin archivo de feed todavía no se puede publicar
+    unusedCreatives: unusedCreatives.filter((c) => c.feed).map((c) => ({
       id: c.id, name: c.name, copy: c.copy, headline: c.headline, link: c.link, notes: c.notes, feed: mediaKind(c.feed), story: mediaKind(c.story),
+      ...(c.publish_error ? { publishError: c.publish_error } : {}),
     })),
     igPosts,
     openCreativeRequests: openRequests.map((r) => ({ concept: r.concept, created_at: r.created_at })),
