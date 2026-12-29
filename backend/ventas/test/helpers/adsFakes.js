@@ -2,7 +2,8 @@ import request from 'supertest';
 import { createApp } from '../../src/app.js';
 import { createAuthMiddleware } from '../../src/routes/authMiddleware.js';
 import { createAdsRepo } from '../../src/repo/ads.js';
-import { createAdsRouter } from '../../src/routes/ads.js';
+import { patchSnapshot } from '../../src/ads/snapshotPatch.js';
+import { createAdsRouter, createMetaSnapshots } from '../../src/routes/ads.js';
 import { createMetaAgentRunner, createExecutor, createIdentity } from '../../src/ads/agent.js';
 import { createAdsChat } from '../../src/ads/chat.js';
 import { createMetaBaselineTaker } from '../../src/ads/baseline.js';
@@ -102,12 +103,14 @@ export function contextSection(text, name) {
 export function buildAdsApp({ db, meta = fakeMeta(), anthropic = null, reports = fakeReports(), cfg = config }) {
   const repo = createAdsRepo(db);
   const identity = createIdentity({ meta, config: cfg });
-  const execute = meta ? createExecutor({ meta, repo, config: cfg, identity }) : null;
-  const startRun = meta && anthropic ? createMetaAgentRunner({ anthropic, meta, reports, repo, execute, identity, log: { error: () => {} } }) : null;
-  const chatReply = meta && anthropic ? createAdsChat({ anthropic, meta, reports, repo, identity }) : null;
+  const snapshots = createMetaSnapshots({ meta, reports });
+  const onChange = (tool, input) => snapshots.patch((s) => patchSnapshot(s, tool, input));
+  const execute = meta ? createExecutor({ meta, repo, config: cfg, identity, onChange }) : null;
+  const startRun = meta && anthropic ? createMetaAgentRunner({ anthropic, meta, reports, repo, execute, identity, snapshots, log: { error: () => {} } }) : null;
+  const chatReply = meta && anthropic ? createAdsChat({ anthropic, meta, reports, repo, identity, snapshots }) : null;
   const takeBaseline = meta ? createMetaBaselineTaker({ meta, repo }) : undefined;
   const app = createApp({
-    apiRouter: [createAuthMiddleware({ password: 'pw' }), createAdsRouter({ repo, meta, reports, startRun, execute, identity, config: cfg, takeBaseline, chatReply })],
+    apiRouter: [createAuthMiddleware({ password: 'pw' }), createAdsRouter({ repo, meta, reports, startRun, execute, identity, config: cfg, takeBaseline, chatReply, snapshots })],
   });
   const call = (method, url) => request(app)[method](url).set('authorization', 'Bearer pw');
   return { repo, meta, call, startRun };

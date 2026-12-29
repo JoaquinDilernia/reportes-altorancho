@@ -59,6 +59,15 @@ export function createAdsRepo(db, { platform = 'meta' } = {}) {
       "SELECT * FROM ad_runs WHERE platform = $1 AND status = 'running' AND started_at > now() - interval '30 minutes' ORDER BY started_at DESC LIMIT 1",
       [platform],
     ),
+    // Para el cupo de Analizar: alcanza con el último día y las 2 horas entre corridas
+    async recentManualRuns() {
+      const { rows } = await db.query(
+        `SELECT status, input_tokens, started_at, finished_at FROM ad_runs
+          WHERE platform = $1 AND kind = 'manual' AND started_at > now() - interval '26 hours'`,
+        [platform],
+      );
+      return rows;
+    },
     // Corridas que quedaron 'running' por un reinicio del servidor
     markStaleRuns: () => db.query(
       "UPDATE ad_runs SET status = 'failed', error = 'El servidor se reinició durante el análisis.', finished_at = now() WHERE status = 'running' AND platform = $1",
@@ -106,6 +115,10 @@ export function createAdsRepo(db, { platform = 'meta' } = {}) {
     },
     setDecisionResult: (id, { status, result = null, error = null }) => one(
       'UPDATE ad_decisions SET status = $2, result = $3, error = $4 WHERE id = $1 AND platform = $5 RETURNING *', [id, status, result, error, platform],
+    ),
+    // La plataforma no la dejó ejecutar todavía (límite de llamadas): vuelve a esperar aprobación
+    releaseDecision: (id) => one(
+      "UPDATE ad_decisions SET status = 'pending', decided_at = NULL WHERE id = $1 AND platform = $2 RETURNING *", [id, platform],
     ),
     recordOutcome: (id, outcome) => one(
       'UPDATE ad_decisions SET outcome = $2 WHERE id = $1 AND platform = $3 RETURNING id', [id, outcome, platform], 'No existe esa decisión.',

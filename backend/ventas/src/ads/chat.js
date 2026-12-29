@@ -138,10 +138,16 @@ export function createChatReplier({ anthropic, repo, model = DEFAULT_MODEL, syst
   return reply;
 }
 
-export function createAdsChat({ anthropic, meta, reports, repo, identity, model }) {
+// snapshots: la foto compartida con el panel. Una persona está esperando: si Meta tarda, se usa la última que hubo
+export function createAdsChat({ anthropic, meta, reports, repo, identity, snapshots, model }) {
   // Sin execute y con autonomous en false siempre: desde el chat nada se ejecuta solo
   const dispatch = createDispatcher({ meta, repo, execute: null });
-  const loadSnapshot = cached(() => buildSnapshot({ meta, reports }));
+  const shared = async () => {
+    const { data, error } = await snapshots.forPanel(false);
+    if (!data) throw new Error(error);
+    return data;
+  };
+  const loadSnapshot = snapshots ? shared : cached(() => buildSnapshot({ meta, reports }));
   const loadIgPosts = cached(() => igPostsForContext({ meta, repo, identity }));
   return createChatReplier({
     anthropic, repo, model, system: CHAT_SYSTEM, tools: [...chatTools(TOOL_DEFINITIONS), META_PERIOD_TOOL],

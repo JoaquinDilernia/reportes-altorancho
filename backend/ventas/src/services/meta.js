@@ -1,17 +1,39 @@
 import fs from 'node:fs';
 import { CREATIVE_READ_FIELDS } from '../engine/urlTags.js';
+import { createMetaGate } from './metaGate.js';
 
 const V = 'v23.0';
-const RETRYABLE = new Set([4, 17, 32, 613, 80004]); // rate limits de Graph API / Marketing API
+const RATE_LIMIT = new Set([4, 17, 32, 613, 80000, 80003, 80004]); // rate limits de Graph API / Marketing API
+const BLOCK_MS = 310_000; // Meta bloquea la cuenta 300 s: insistir antes no sirve
+const REGAIN_MARGIN_MS = 10_000;
 const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const INSIGHT_FIELDS = 'ad_id,adset_id,campaign_id,spend,impressions,clicks,actions,action_values,date_start';
 
-export function createMetaClient({ accessToken, accountId, fetchFn = fetch, sleep = defaultSleep, maxRetries = 4, pollMs = 3000 }) {
+// Uso que informa Meta en los encabezados: nivel de acceso de la app y minutos hasta recuperar el cupo
+function usageOf(res) {
+  try {
+    const rows = Object.values(JSON.parse(res.headers?.get('x-business-use-case-usage') || '{}')).flat();
+    return {
+      tier: rows.find((r) => r.ads_api_access_tier)?.ads_api_access_tier ?? null,
+      regainMs: Math.max(0, ...rows.map((r) => Number(r.estimated_time_to_regain_access) || 0)) * 60_000,
+    };
+  } catch {
+    return { tier: null, regainMs: 0 };
+  }
+}
+
+// gate: control de llamadas compartido entre clientes. waitOnLimit: las tareas de fondo se dosifican y esperan el
+// bloqueo; lo que pide una persona (false) falla enseguida con el tiempo que falta.
+export function createMetaClient({
+  accessToken, accountId, fetchFn = fetch, sleep = defaultSleep, maxRetries = 2, pollMs = 3000, gate = createMetaGate(), waitOnLimit = true,
+}) {
   const BASE = `https://graph.facebook.com/${V}`;
   // Los archivos de video se suben a este host: graph.facebook.com corta el upload y responde vacío
   const VIDEO_BASE = `https://graph-video.facebook.com/${V}`;
 
   async function reqOnce(path, { method = 'GET', params = {}, body, form, base = BASE } = {}) {
+    const pause = gate.reserve(method === 'GET' ? 1 : 3, { paced: waitOnLimit });
+    if (pause > 0) await sleep(pause);
     const url = new URL(`${base}/${path}`);
     url.searchParams.set('access_token', accessToken);
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, typeof v === 'string' ? v : JSON.stringify(v));
@@ -19,6 +41,8 @@ export function createMetaClient({ accessToken, accountId, fetchFn = fetch, slee
       method,
       ...(form ? { body: form } : body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
     });
+    const usage = usageOf(res);
+    if (usage.tier) gate.setTier(usage.tier);
     const json = await res.json().catch(() => {
       throw new Error(`Meta respondió HTTP ${res.status} sin datos válidos`);
     });
@@ -27,18 +51,30 @@ export function createMetaClient({ accessToken, accountId, fetchFn = fetch, slee
       const err = new Error(`Meta ${json.error.code}: ${json.error.message}${detail ? ` (${detail})` : ''}`);
       err.code = json.error.code;
       err.subcode = json.error.error_subcode;
+      if (RATE_LIMIT.has(err.code)) gate.block(usage.regainMs ? Math.max(BLOCK_MS, usage.regainMs + REGAIN_MARGIN_MS) : BLOCK_MS);
       throw err;
     }
     return json;
   }
 
+  function limitError(code) {
+    const minutes = Math.max(1, Math.ceil(gate.blockedFor() / 60_000));
+    const err = new Error(`Meta pidió una pausa por el límite de llamadas. Probá de nuevo en ${minutes} ${minutes === 1 ? 'minuto' : 'minutos'}.`);
+    return Object.assign(err, { code, rateLimited: true });
+  }
+
   async function req(path, opts) {
     for (let attempt = 0; ; attempt += 1) {
+      const blocked = gate.blockedFor();
+      if (blocked > 0) {
+        if (!waitOnLimit) throw limitError(17);
+        await sleep(blocked);
+      }
       try {
         return await reqOnce(path, opts);
       } catch (err) {
-        if (!RETRYABLE.has(err.code) || attempt >= maxRetries) throw err;
-        await sleep(5000 * 2 ** attempt);
+        if (!RATE_LIMIT.has(err.code)) throw err;
+        if (!waitOnLimit || attempt >= maxRetries) throw limitError(err.code);
       }
     }
   }
@@ -134,7 +170,7 @@ export function createMetaClient({ accessToken, accountId, fetchFn = fetch, slee
     // running: solo lo que está entregando o por entregar (la cuenta tiene años de pausados: traerlos todos
     // eran decenas de páginas y agotaba el límite de llamadas)
     getCampaigns: ({ running } = {}) => getAll(`${accountId}/campaigns`, { fields: LIVE.campaign, limit: '200', ...(running ? runningFilter('campaign') : {}) }),
-    getAdsets: ({ running } = {}) => getAll(`${accountId}/adsets`, { fields: LIVE.adset, limit: '200', ...(running ? runningFilter('adset') : {}) }),
+    getAdsets: ({ running, campaignId } = {}) => getAll(`${campaignId ?? accountId}/adsets`, { fields: LIVE.adset, limit: '200', ...(running ? runningFilter('adset') : {}) }),
     getAds: ({ running } = {}) => getAll(`${accountId}/ads`, { fields: LIVE.ad, limit: '200', ...(running ? runningFilter('ad') : {}) }),
     // Objetos puntuales (los pausados con movimiento reciente), de a 50 ids por llamada
     // Los ids salen también de los UTMs de las ventas (anuncios borrados, de otra cuenta o mal cargados) y

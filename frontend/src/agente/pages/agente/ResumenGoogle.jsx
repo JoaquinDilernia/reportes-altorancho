@@ -25,7 +25,7 @@ export default function ResumenGoogle({ api, data, reload }) {
       {snap && <SummaryCards snap={snap} cap={data.settings.monthly_cap_ars} label="Google" />}
       {snap && <PurchaseActionNote pa={data.purchaseAction} />}
       <LastReport last={data.lastRun} schedule="8:15" />
-      <Preguntas api={api} base="/gads" onChange={reload} />
+      <Preguntas api={api} base="/gads" onChange={reload} limit={data.manualRuns} />
 
       {snap && (
         <>

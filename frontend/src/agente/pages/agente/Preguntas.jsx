@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import { usePolling } from '../../hooks/usePolling.js';
 import { fmtRelative } from '../../lib/format.js';
+import { runLimitText } from '../../lib/runLimit.js';
 import { useAction } from './shared.jsx';
 
 // Preguntas que el agente deja con ask_team: se contestan acá y las lee en la próxima corrida
-export default function Preguntas({ api, base, onChange }) {
+export default function Preguntas({ api, base, onChange, limit }) {
   const open = usePolling(() => api.get(`${base}/questions?status=open`).then((r) => r.questions), [api, base], 60_000);
   const answered = usePolling(() => api.get(`${base}/questions?status=answered`).then((r) => r.questions), [api, base], 300_000);
   const list = open.data || [];
@@ -20,7 +21,7 @@ export default function Preguntas({ api, base, onChange }) {
     <section>
       <h2 className="section-title">El agente pregunta {list.length > 0 && <span className="badge warn">{list.length} sin responder</span>}</h2>
       {list.length === 0 && <p className="muted">No hay preguntas pendientes.</p>}
-      {list.map((q) => <Pregunta key={q.id} q={q} api={api} base={base} onDone={reload} />)}
+      {list.map((q) => <Pregunta key={q.id} q={q} api={api} base={base} onDone={reload} limit={limit} />)}
       {done.length > 0 && (
         <details className="rec">
           <summary>Respondidas ({done.length})</summary>
@@ -40,7 +41,7 @@ export default function Preguntas({ api, base, onChange }) {
   );
 }
 
-function Pregunta({ q, api, base, onDone }) {
+function Pregunta({ q, api, base, onDone, limit }) {
   const [answer, setAnswer] = useState('');
   const [notice, setNotice] = useState(null);
   const { busy, error, run } = useAction();
@@ -76,7 +77,7 @@ function Pregunta({ q, api, base, onDone }) {
       {notice && <p className="note" role="status">{notice}</p>}
       <div className="actions">
         <button type="button" className="btn" disabled={empty || !!busy} onClick={() => send(false)}>Guardar</button>
-        <button type="button" className="btn secondary" disabled={empty || !!busy} onClick={() => send(true)}>Guardar y analizar ahora</button>
+        <button type="button" className="btn secondary" disabled={empty || !!busy || limit?.allowed === false} title={limit?.allowed === false ? runLimitText(limit) : undefined} onClick={() => send(true)}>Guardar y analizar ahora</button>
         <button type="button" className="chip" disabled={!!busy} onClick={discard}>Descartar</button>
       </div>
     </article>

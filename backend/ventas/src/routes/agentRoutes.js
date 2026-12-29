@@ -1,6 +1,7 @@
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { httpError } from '../repo/ads.js';
+import { manualRunLimit } from '../ads/runLimit.js';
 
 export const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
 export const bad = (msg) => httpError(400, msg);
@@ -43,23 +44,28 @@ const SNAPSHOT_WAIT_MS = 15_000; // el panel no espera más que esto: la consult
 // La foto de la plataforma se cachea unos minutos: cada carga del panel no le pega a la API.
 // Una sola consulta a la vez (si la plataforma limita, los reintentos tardan minutos y cada recarga sumaría llamadas)
 // y un error se recuerda un rato para no insistirle a una cuenta que ya está limitada.
-export function createSnapshotCache(build, { ttlMs }) {
+// minRefreshMs: "Actualizar" no vuelve a pedir una foto más nueva que esto
+export function createSnapshotCache(build, { ttlMs, minRefreshMs = 0 }) {
   let cache = null;
   let inflight = null;
   let failure = null;
+  let late = []; // cambios hechos mientras se armaba una foto: puede haberse leído antes del cambio
   async function get(force) {
-    if (!force && cache && Date.now() - cache.at < ttlMs) return cache.data;
+    if (cache && Date.now() - cache.at < (force ? minRefreshMs : ttlMs)) return cache.data;
     if (!force && failure && Date.now() - failure.at < SNAPSHOT_ERROR_TTL_MS) throw failure.err;
     inflight ??= build()
       .then((data) => {
-        cache = { at: Date.now(), data };
+        cache = { at: Date.now(), data: late.reduce((d, change) => change(d), data) };
         failure = null;
-        return data;
+        return cache.data;
       }, (err) => {
         failure = { at: Date.now(), err };
         throw err;
       })
-      .finally(() => { inflight = null; });
+      .finally(() => {
+        inflight = null;
+        late = [];
+      });
     return inflight;
   }
   return {
@@ -79,12 +85,20 @@ export function createSnapshotCache(build, { ttlMs }) {
       }
     },
     invalidate: () => { cache = null; },
+    // change(data) → data: refleja un cambio ya hecho sin volver a pedir la foto
+    patch(change) {
+      if (cache) cache = { ...cache, data: change(cache.data) };
+      if (inflight) late.push(change);
+    },
   };
 }
 
+const artTime = (iso) => new Date(iso).toLocaleTimeString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+
 // Errores esperables con su código; el resto, 500 sin detalles
 export const agentErrorHandler = (label) => (err, _req, res, _next) => { // eslint-disable-line no-unused-vars
-  if ([400, 404, 409, 413, 415, 502, 503].includes(err.status)) return res.status(err.status).json({ error: err.message });
+  if (err.rateLimited) return res.status(503).json({ error: err.message });
+  if ([400, 404, 409, 413, 415, 429, 502, 503].includes(err.status)) return res.status(err.status).json({ error: err.message });
   console.error(`[${label}]`, err);
   res.status(500).json({ error: 'error interno' });
 };
@@ -109,8 +123,11 @@ export function mountAgentRoutes(router, {
   const settingsRules = allowPurchaseAction ? { ...SETTINGS, purchase_action: PURCHASE_ACTION } : SETTINGS;
 
   async function runManual() {
+    if (await repo.runningRun()) throw httpError(409, 'Ya hay un análisis corriendo. Esperá unos minutos.');
+    const limit = manualRunLimit(await repo.recentManualRuns());
+    if (!limit.allowed) throw httpError(429, `${limit.reason} Disponible a las ${artTime(limit.availableAt)}.`);
     const { run, done } = await startRun('manual');
-    done.finally(invalidate);
+    done.finally(() => invalidate());
     return run;
   }
 
@@ -140,9 +157,13 @@ export function mountAgentRoutes(router, {
       const result = await execute(d.tool, d.input);
       await repo.setDecisionResult(id, { status: 'executed', result });
     } catch (err) {
+      if (err.rateLimited) {
+        await repo.releaseDecision(id);
+        throw err;
+      }
       await repo.setDecisionResult(id, { status: 'failed', error: String(err.message || err) });
     }
-    invalidate();
+    invalidate(d.tool);
     res.json({ decision: await repo.getDecision(id) });
   }));
 
@@ -180,8 +201,10 @@ export function mountAgentRoutes(router, {
         try {
           run = await runManual();
         } catch (err) {
-          if (err.status !== 409) throw err;
-          note = 'Ya hay un análisis corriendo: el agente la toma en el próximo.';
+          if (![409, 429].includes(err.status)) throw err;
+          note = err.status === 409
+            ? 'Ya hay un análisis corriendo: el agente la toma en el próximo.'
+            : `Respuesta guardada: el agente la toma en el próximo análisis. ${err.message}`;
         }
       }
     }

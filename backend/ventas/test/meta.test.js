@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { createMetaGate } from '../src/services/metaGate.js';
 import { createMetaClient } from '../src/services/meta.js';
 
 const ok = (body) => ({ json: async () => body });
@@ -120,13 +121,14 @@ describe('cliente meta', () => {
       .mockResolvedValueOnce(ok({ async_status: 'Job Failed' }));
     await expect(make(fetchFn).getDailyAdInsightsAsync('2026-01-01', '2026-01-31')).rejects.toThrow(/Job Failed/);
   });
-  it('reintenta rate limit (17) con backoff y después tira', async () => {
-    const sleep = vi.fn().mockResolvedValue();
+  it('con límite (17) espera el bloqueo completo, reintenta y después tira', async () => {
+    let t = 0;
+    const sleep = vi.fn(async (ms) => { t += ms; });
     const fetchFn = vi.fn().mockResolvedValue(ok({ error: { code: 17, message: 'User request limit reached' } }));
-    const meta = createMetaClient({ accessToken: 't', accountId: 'act_1', fetchFn, sleep, maxRetries: 2 });
+    const meta = createMetaClient({ accessToken: 't', accountId: 'act_1', fetchFn, sleep, maxRetries: 2, gate: createMetaGate({ now: () => t }) });
     await expect(meta.listCampaigns()).rejects.toMatchObject({ code: 17 });
     expect(fetchFn).toHaveBeenCalledTimes(3);
-    expect(sleep.mock.calls.map((c) => c[0])).toEqual([5000, 10000]);
+    expect(sleep.mock.calls.map((c) => c[0])).toEqual([310_000, 310_000]);
   });
   it('error no recuperable (190 token) no se reintenta', async () => {
     const fetchFn = vi.fn().mockResolvedValue(ok({ error: { code: 190, message: 'Invalid OAuth access token' } }));

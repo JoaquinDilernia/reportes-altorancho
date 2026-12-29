@@ -43,7 +43,8 @@ export function createIdentity({ meta, config }) {
 export const isStoreLink = (v) => typeof v === 'string' && /^https:\/\/[^\s]+$/.test(v) && v.length <= 1000;
 
 // Ejecuta una acción sobre Meta (al aprobarla en el panel, o sola en modo autónomo)
-export function createExecutor({ meta, repo, config, identity }) {
+// onChange(tool, input): avisa lo que ya quedó hecho en Meta (actualiza la foto en memoria)
+export function createExecutor({ meta, repo, config, identity, onChange = () => {} }) {
   // La pieza se reclama antes de tocar Meta (puede tardar minutos con video): un segundo "Publicar" recibe 409
   async function publishCreative({ creative_id: creativeId, adset_id: adsetId, adset_name: adsetName }) {
     const creative = await repo.claimCreative(creativeId);
@@ -115,7 +116,7 @@ export function createExecutor({ meta, repo, config, identity }) {
   // El conjunto nuevo optimiza igual que los que ya tiene la campaña (píxel y evento de compra);
   // si no hay ninguno para copiar, usa el píxel de META_ADS_PIXEL_ID
   async function deliveryFor(campaignId) {
-    const ref = (await meta.getAdsets()).find((a) => a.campaign_id === campaignId && a.promoted_object);
+    const ref = (await meta.getAdsets({ campaignId })).find((a) => a.campaign_id === campaignId && a.promoted_object);
     if (ref) {
       return {
         optimization_goal: ref.optimization_goal, billing_event: ref.billing_event || 'IMPRESSIONS', promoted_object: ref.promoted_object,
@@ -126,7 +127,7 @@ export function createExecutor({ meta, repo, config, identity }) {
     return { optimization_goal: 'OFFSITE_CONVERSIONS', billing_event: 'IMPRESSIONS', promoted_object: { pixel_id: config.pixelId, custom_event_type: 'PURCHASE' } };
   }
 
-  return async function execute(tool, input) {
+  async function perform(tool, input) {
     switch (tool) {
       case 'pause_ad':
         await meta.setStatus(input.ad_id, 'PAUSED');
@@ -156,6 +157,12 @@ export function createExecutor({ meta, repo, config, identity }) {
       default:
         throw new Error(`Acción desconocida: ${tool}`);
     }
+  }
+
+  return async function execute(tool, input) {
+    const result = await perform(tool, input);
+    onChange(tool, input);
+    return result;
   };
 }
 
@@ -308,10 +315,10 @@ export async function buildContext({
 }
 
 // Corrida del agente de Meta: contexto con la foto de la cuenta y ventas de la tienda, herramientas de Meta + equipo
-export function createMetaAgentRunner({ anthropic, meta, reports, repo, execute, identity, model = DEFAULT_MODEL, log = console }) {
+export function createMetaAgentRunner({ anthropic, meta, reports, repo, execute, identity, snapshots, model = DEFAULT_MODEL, log = console }) {
   return createAgentRunner({
     anthropic, repo, model, log,
-    buildContext: () => buildContext({ meta, reports, repo, identity }),
+    buildContext: () => buildContext({ meta, reports, repo, identity, ...(snapshots ? { loadSnapshot: () => snapshots.get() } : {}) }),
     systemPrompt: SYSTEM_PROMPT,
     tools: TOOL_DEFINITIONS,
     dispatch: createDispatcher({ meta, repo, execute }),

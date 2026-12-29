@@ -8,6 +8,7 @@ import { buildSnapshot } from '../ads/snapshot.js';
 import { loadIgPosts } from '../ads/igPosts.js';
 import { isStoreLink } from '../ads/agent.js';
 import { httpError } from '../repo/ads.js';
+import { manualRunLimit } from '../ads/runLimit.js';
 import { mountChatRoutes } from './chats.js';
 import {
   mountAgentRoutes, wrap, bad, uuidParam, text, isJpgOrPng, sizeLimit, readBuffer, createSnapshotCache, agentErrorHandler,
@@ -27,14 +28,16 @@ const VIDEO_TYPES = ['video/mp4', 'video/quicktime'];
 const isMp4OrMov = (b) => ['ftyp', 'moov', 'wide', 'mdat', 'free'].includes(b.subarray(4, 8).toString('latin1'));
 
 const LEVEL_LABEL = { campaign: 'la campaña', adset: 'el conjunto', ad: 'el anuncio' };
-const SNAPSHOT_TTL_MS = 5 * 60_000;
+const SNAPSHOT_TTL_MS = 10 * 60_000;
+
+// La foto de la cuenta que comparten el panel, las corridas y el chat: una sola para todos cuida el límite de Meta
+export const createMetaSnapshots = ({ meta, reports }) => createSnapshotCache(() => buildSnapshot({ meta, reports }), { ttlMs: SNAPSHOT_TTL_MS, minRefreshMs: 60_000 });
 
 // meta/startRun/execute pueden faltar: el panel avisa qué falta configurar
-export function createAdsRouter({ repo, meta, reports, startRun, execute, identity, config, takeBaseline, chatReply }) {
+export function createAdsRouter({ repo, meta, reports, startRun, execute, identity, config, takeBaseline, chatReply, snapshots = createMetaSnapshots({ meta, reports }) }) {
   const r = express.Router();
   const needMeta = (_req, _res, next) => next(meta && execute ? undefined : httpError(503, 'Falta conectar Meta (META_ACCESS_TOKEN) en el servidor.'));
 
-  const snapshots = createSnapshotCache(() => buildSnapshot({ meta, reports }), { ttlMs: SNAPSHOT_TTL_MS });
   let igCache = null;
   async function igPosts(force) {
     if (!force && igCache && Date.now() - igCache.at < SNAPSHOT_TTL_MS) return igCache.data;
@@ -44,19 +47,19 @@ export function createAdsRouter({ repo, meta, reports, startRun, execute, identi
     igCache = { at: Date.now(), data };
     return data;
   }
-  const invalidate = () => {
-    snapshots.invalidate();
-    igCache = null;
+  // Pausas y presupuestos los refleja el ejecutor en la foto; acá solo queda dónde se promocionó cada post
+  const invalidate = (tool) => {
+    if (tool === 'promote_ig_post') igCache = null;
   };
 
   r.get('/ads/overview', wrap(async (req, res) => {
-    const [settings, runs, pendingCount, openQuestions] = await Promise.all([
-      repo.getSettings(), repo.listRuns(1), repo.countPending(), repo.countOpenQuestions(),
+    const [settings, runs, pendingCount, openQuestions, manual] = await Promise.all([
+      repo.getSettings(), repo.listRuns(1), repo.countPending(), repo.countOpenQuestions(), repo.recentManualRuns(),
     ]);
     const { data: snap, error: metaError } = meta ? await snapshots.forPanel(req.query.refresh === '1') : { data: null, error: null };
     res.json({
       configured: { meta: Boolean(meta), agent: Boolean(startRun) },
-      settings, lastRun: runs[0] ?? null, pendingCount, openQuestions, snapshot: snap, metaError, storeUrl: config.storeUrl,
+      settings, lastRun: runs[0] ?? null, manualRuns: manualRunLimit(manual), pendingCount, openQuestions, snapshot: snap, metaError, storeUrl: config.storeUrl,
     });
   }));
 
@@ -73,7 +76,6 @@ export function createAdsRouter({ repo, meta, reports, startRun, execute, identi
       title: `${status === 'ACTIVE' ? 'Activar' : 'Pausar'} ${LEVEL_LABEL[level]} ${name}`.trim(),
       reason: 'Hecho a mano desde el panel.',
     });
-    invalidate();
     res.json({ ok: true });
   }));
 
@@ -178,10 +180,9 @@ export function createAdsRouter({ repo, meta, reports, startRun, execute, identi
     try {
       const result = await execute('create_ad', input);
       await repo.addDecision({ ...base, status: 'executed', result });
-      invalidate();
       res.json({ ok: true, ...result });
     } catch (err) {
-      if (err.status === 409) throw err;
+      if (err.status === 409 || err.rateLimited) throw err;
       await repo.addDecision({ ...base, status: 'failed', error: String(err.message || err) });
       throw httpError(502, `Meta rechazó el anuncio: ${err.message}`);
     }
@@ -206,11 +207,11 @@ export function createAdsRouter({ repo, meta, reports, startRun, execute, identi
     const base = { tool: 'promote_ig_post', input, title: `Promocionar post de Instagram en ${adsetName || adsetId}`, reason: 'Hecho a mano desde el panel.' };
     try {
       const result = await execute('promote_ig_post', input);
+      invalidate('promote_ig_post');
       await repo.addDecision({ ...base, status: 'executed', result });
-      invalidate();
       res.json({ ok: true, ...result });
     } catch (err) {
-      if (err.status === 409) throw err;
+      if (err.status === 409 || err.rateLimited) throw err;
       await repo.addDecision({ ...base, status: 'failed', error: String(err.message || err) });
       throw httpError(502, `Meta rechazó el anuncio: ${err.message}`);
     }

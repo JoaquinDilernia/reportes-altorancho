@@ -20,6 +20,7 @@ import { createSyncRunsRepo } from './src/repo/syncRuns.js';
 import { createReportsRepo } from './src/repo/reports.js';
 import { createTiendanubeClient } from './src/services/tiendanube.js';
 import { createMetaClient } from './src/services/meta.js';
+import { createMetaGate } from './src/services/metaGate.js';
 import { createOrderSync } from './src/sync/orders.js';
 import { createCheckoutSync } from './src/sync/checkouts.js';
 import { createMetaSync } from './src/sync/meta.js';
@@ -31,7 +32,8 @@ import { createAdsRepo } from './src/repo/ads.js';
 import { adsConfigFromEnv, createMetaAgentRunner, createExecutor, createIdentity } from './src/ads/agent.js';
 import { createAdsChat } from './src/ads/chat.js';
 import { createMetaBaselineTaker } from './src/ads/baseline.js';
-import { createAdsRouter } from './src/routes/ads.js';
+import { createAdsRouter, createMetaSnapshots } from './src/routes/ads.js';
+import { patchSnapshot } from './src/ads/snapshotPatch.js';
 import { createGoogleAdsClient } from './src/services/googleAds.js';
 import { createGoogleExecutor } from './src/gads/executor.js';
 import { createGoogleAgentRunner } from './src/gads/agent.js';
@@ -88,10 +90,14 @@ export async function startVentas(source = process.env, { log = console, db: inj
   const metaRepo = createMetaRepo(db);
   const reports = createReportsRepo(db);
   const tn = createTiendanubeClient({ storeId: need(e.tnStoreId, 'TIENDANUBE_STORE_ID'), token: need(e.tnToken, 'TIENDANUBE_TOKEN') });
-  const meta = createMetaClient({ accessToken: need(e.metaToken, 'META_ACCESS_TOKEN'), accountId: need(e.metaAccountId, 'META_ACCOUNT_ID') });
+  // Dos clientes sobre el mismo control de llamadas: metaJobs (crons, corridas, foto) se dosifica y espera los bloqueos;
+  // meta (lo que hace una persona en el panel) avisa enseguida cuánto falta
+  const metaOpts = { accessToken: need(e.metaToken, 'META_ACCESS_TOKEN'), accountId: need(e.metaAccountId, 'META_ACCOUNT_ID'), gate: createMetaGate() };
+  const metaJobs = createMetaClient(metaOpts);
+  const meta = createMetaClient({ ...metaOpts, waitOnLimit: false });
   const orderSync = createOrderSync({ tn, ordersRepo });
-  const metaSync = createMetaSync({ meta, metaRepo, ordersRepo });
-  const urlTagger = createUrlTagger({ meta, metaRepo });
+  const metaSync = createMetaSync({ meta: metaJobs, metaRepo, ordersRepo });
+  const urlTagger = createUrlTagger({ meta: metaJobs, metaRepo });
   const jobs = createJobRunner({ syncRuns });
   const ga4Sync = e.ga4ServiceAccount && e.ga4PropertyId
     ? createGa4Sync({ ga4: createGa4Client({ serviceAccountJson: e.ga4ServiceAccount, propertyId: e.ga4PropertyId }), ga4Repo: createGa4Repo(db) })
@@ -102,11 +108,17 @@ export async function startVentas(source = process.env, { log = console, db: inj
 
   const adsRepo = createAdsRepo(db);
   const identity = createIdentity({ meta, config: e.adsConfig });
-  const execute = createExecutor({ meta, repo: adsRepo, config: e.adsConfig, identity });
+  const snapshots = createMetaSnapshots({ meta: metaJobs, reports });
+  const executorOpts = {
+    repo: adsRepo, config: e.adsConfig, identity,
+    onChange: (tool, input) => snapshots.patch((s) => patchSnapshot(s, tool, input)),
+  };
+  const execute = createExecutor({ meta, ...executorOpts });
   const anthropic = new Anthropic({ apiKey: need(e.anthropicKey, 'ANTHROPIC_API_KEY') });
-  const startAdsRun = createMetaAgentRunner({ anthropic, meta, reports, repo: adsRepo, execute, identity, model: e.agentModel });
-  const adsChat = createAdsChat({ anthropic, meta, reports, repo: adsRepo, identity, model: e.agentModel });
-  const takeMetaBaseline = createMetaBaselineTaker({ meta, repo: adsRepo });
+  const startAdsRun = createMetaAgentRunner({
+    anthropic, meta: metaJobs, reports, repo: adsRepo, execute: createExecutor({ meta: metaJobs, ...executorOpts }), identity, snapshots, model: e.agentModel });
+  const adsChat = createAdsChat({ anthropic, meta, reports, repo: adsRepo, identity, snapshots, model: e.agentModel });
+  const takeMetaBaseline = createMetaBaselineTaker({ meta: metaJobs, repo: adsRepo });
 
   const gads = e.gadsServiceAccount && e.gadsCustomerId
     ? createGoogleAdsClient({ serviceAccountJson: e.gadsServiceAccount, customerId: e.gadsCustomerId })
@@ -133,7 +145,7 @@ export async function startVentas(source = process.env, { log = console, db: inj
   const trackRouter = createTrackRouter({ repo: trackingRepo, log });
   const apiRouters = [
     createTrackApiRouter({ repo: trackingRepo }),
-    createAdsRouter({ repo: adsRepo, meta, reports, startRun: startAdsRun, execute, identity, config: e.adsConfig, takeBaseline: takeMetaBaseline, chatReply: adsChat }),
+    createAdsRouter({ repo: adsRepo, meta, reports, startRun: startAdsRun, execute, identity, config: e.adsConfig, takeBaseline: takeMetaBaseline, chatReply: adsChat, snapshots }),
     createGadsRouter({ repo: gadsRepo, gads, startRun: startGadsRun, execute: gadsExecute, config: e.adsConfig, takeBaseline: takeGoogleBaseline, chatReply: gadsChat }),
     createApiRouter({ reports, syncRuns, metaRepo, urlTagger, jobs, jobCatalog }),
   ];

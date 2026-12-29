@@ -4,6 +4,7 @@ import { listConversionActions, resolvePurchaseAction } from '../gads/purchaseAc
 import { KEYWORD_ID, NUMERIC_ID } from '../gads/executor.js';
 import { isStoreLink } from '../ads/agent.js';
 import { httpError } from '../repo/ads.js';
+import { manualRunLimit } from '../ads/runLimit.js';
 import { mountChatRoutes } from './chats.js';
 import {
   mountAgentRoutes, wrap, bad, uuidParam, text, isJpgOrPng, readBuffer, createSnapshotCache, agentErrorHandler,
@@ -88,13 +89,13 @@ export function createGadsRouter({ repo, gads, startRun, execute, config, takeBa
   const invalidate = snapshots.invalidate;
 
   r.get('/gads/overview', wrap(async (req, res) => {
-    const [settings, runs, pendingCount, openQuestions] = await Promise.all([
-      repo.getSettings(), repo.listRuns(1), repo.countPending(), repo.countOpenQuestions(),
+    const [settings, runs, pendingCount, openQuestions, manual] = await Promise.all([
+      repo.getSettings(), repo.listRuns(1), repo.countPending(), repo.countOpenQuestions(), repo.recentManualRuns(),
     ]);
     const { data, error } = gads ? await snapshots.forPanel(req.query.refresh === '1') : { data: null, error: null };
     res.json({
       configured: { google: Boolean(gads), agent: Boolean(startRun) },
-      settings, lastRun: runs[0] ?? null, pendingCount, openQuestions,
+      settings, lastRun: runs[0] ?? null, manualRuns: manualRunLimit(manual), pendingCount, openQuestions,
       snapshot: data?.snapshot ?? null, purchaseAction: data?.purchaseAction ?? null, googleError: error, storeUrl: config.storeUrl,
     });
   }));

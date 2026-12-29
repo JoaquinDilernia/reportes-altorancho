@@ -2,6 +2,7 @@ import { useState } from 'react';
 import PageHeader from '../components/PageHeader.jsx';
 import { usePolling } from '../hooks/usePolling.js';
 import { fmtMoney, fmtNumber } from '../lib/format.js';
+import { runLimitText } from '../lib/runLimit.js';
 import { LastReport, StatusBadge, StatusToggle, SummaryCards, familyLine, useAction, useRefresh } from './agente/shared.jsx';
 import Preguntas from './agente/Preguntas.jsx';
 import Recomendaciones from './agente/Recomendaciones.jsx';
@@ -47,6 +48,7 @@ export default function Agente({ api, platform = 'meta' }) {
   const data = overview.data;
   const running = data?.lastRun?.status === 'running';
   const { busy, error, run } = useAction(() => overview.reload());
+  const limit = data?.manualRuns;
   const connected = data && (platform === 'google' ? data.configured.google : data.configured.meta);
   const platformError = data && (platform === 'google' ? data.googleError : data.metaError);
 
@@ -64,9 +66,12 @@ export default function Agente({ api, platform = 'meta' }) {
         title={p.title}
         subtitle={p.subtitle}
         actions={data?.configured.agent && (
-          <button type="button" className="btn" disabled={running || !!busy} onClick={() => run('run', () => api.post(`${base}/runs`))}>
+          <>
+          {limit && !running && <span className="note" style={{ margin: 0 }} title={limit.reason ?? undefined}>{runLimitText(limit)}</span>}
+          <button type="button" className="btn" disabled={running || !!busy || limit?.allowed === false} onClick={() => run('run', () => api.post(`${base}/runs`))}>
             {running ? 'Analizando…' : 'Analizar ahora'}
           </button>
+          </>
         )}
       />
       <div className="tabs" role="tablist">
@@ -105,7 +110,7 @@ function Resumen({ api, data, reload }) {
     <>
       {snap && <SummaryCards snap={snap} cap={data.settings.monthly_cap_ars} label="Meta" />}
       <LastReport last={data.lastRun} schedule="8:00" />
-      <Preguntas api={api} base="/ads" onChange={reload} />
+      <Preguntas api={api} base="/ads" onChange={reload} limit={data.manualRuns} />
 
       {snap && (
         <>
