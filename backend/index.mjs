@@ -14,7 +14,7 @@ import { getLectores } from './lectoresReport.mjs';
 import { getPauta } from './pautaReport.mjs';
 import { getPautaReal, getPautaClientes, clearPautaRealCache } from './pautaRealReport.mjs';
 import { getMarketingCosts, setMarketingCost } from './marketingCosts.mjs';
-import { syncPinterestAds, getPinterestStatus, isPinterestConfigured } from './pinterestAds.mjs';
+import { syncPinterestAds, getPinterestStatus, isPinterestConfigured, needsRetryOnStart } from './pinterestAds.mjs';
 import ginezaProxy from './ginezaProxy.mjs';
 import { useLocalGineza, fetchTrackingChannels, fetchTrackingInsights, fetchTrackingAlerts } from './gineza.mjs';
 import { isPerfitConfigured, getPerfitSummary, snapshotAutomations } from './perfit.mjs';
@@ -630,7 +630,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && reportesJobs) {
     cron.schedule('15 8 * * *', () => syncGoogleAds({ daysBack: 3 }).catch((err) => console.error('[consumos] google:', err.message)), ART);
     // Pinterest Ads: cada 6 h a los :45
     if (isPinterestConfigured()) {
-      cron.schedule('45 */6 * * *', () => syncPinterestAds().then((r) => { if (r.ok) clearPautaRealCache(); else console.error('[pinterest] sync:', r.error); }));
+      const syncPinterest = () => syncPinterestAds().then((r) => {
+        if (r.ok) { clearPautaRealCache(); console.log(`[pinterest] sync ok: ${r.days} días`); } else console.error('[pinterest] sync:', r.error);
+      }).catch((err) => console.error('[pinterest] sync:', err.message));
+      cron.schedule('45 */6 * * *', syncPinterest);
+      // Cambiar el token reinicia el servidor: si la última lectura falló, se prueba enseguida
+      getPinterestStatus().then((s) => (needsRetryOnStart(s) ? syncPinterest() : null)).catch((err) => console.error('[pinterest] estado:', err.message));
     }
     // Perfit: foto diaria de las automatizaciones (sus totales son históricos; el período sale de restar fotos)
     if (isPerfitConfigured()) {

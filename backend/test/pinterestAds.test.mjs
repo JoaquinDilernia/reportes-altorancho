@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chunks, toDailyDoc } from '../pinterestAds.mjs';
+import { chunks, toDailyDoc, needsRetryOnStart } from '../pinterestAds.mjs';
 
 test('chunks parte el rango en tramos de hasta 90 días sin huecos', () => {
   assert.deepEqual(chunks('2026-11-01', '2026-11-19'), [['2026-11-01', '2026-11-19']]);
@@ -18,4 +18,10 @@ test('toDailyDoc pasa micros a pesos', () => {
   assert.deepEqual(toDailyDoc({ DATE: '2026-11-10', SPEND_IN_MICRO_DOLLAR: 12345670000, TOTAL_CHECKOUT: 3, TOTAL_CHECKOUT_VALUE_IN_MICRO_DOLLAR: 456000000000, TOTAL_CLICKTHROUGH: 80, TOTAL_IMPRESSION: 9000 }),
     { date: '2026-11-10', spend: 12345.67, purchases: 3, purchaseValue: 456000, clicks: 80, impressions: 9000 });
   assert.deepEqual(toDailyDoc({ DATE: '2026-11-11' }), { date: '2026-11-11', spend: 0, purchases: 0, purchaseValue: 0, clicks: 0, impressions: 0 });
+});
+
+test('needsRetryOnStart: reintenta al arrancar si nunca leyó bien o la última lectura falló', () => {
+  assert.equal(needsRetryOnStart({ connected: false, lastError: null }), true);
+  assert.equal(needsRetryOnStart({ connected: true, lastError: 'Pinterest 401' }), true);
+  assert.equal(needsRetryOnStart({ connected: true, lastError: null }), false);
 });

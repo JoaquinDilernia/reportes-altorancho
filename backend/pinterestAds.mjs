@@ -127,6 +127,9 @@ export async function getPinterestStatus() {
   return { configured: isPinterestConfigured(), connected: Boolean(s.lastOkAt), lastRunAt: s.lastRunAt || null, lastOkAt: s.lastOkAt || null, lastError: s.lastError || null };
 }
 
+// Nunca leyó bien, o la última lectura falló
+export const needsRetryOnStart = (status) => !status.connected || Boolean(status.lastError);
+
 export async function queryPinterestDaily(start, end) {
   const snap = await getDb().collection(PINTEREST_DAILY_COL).where('date', '>=', start).where('date', '<=', end).get();
   return snap.docs.map((d) => d.data());
