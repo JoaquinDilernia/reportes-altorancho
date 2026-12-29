@@ -7,6 +7,7 @@ import { LastReport, StatusBadge, StatusToggle, SummaryCards, familyLine, useAct
 import Mayorista from './agente/Mayorista.jsx';
 import Preguntas from './agente/Preguntas.jsx';
 import Recomendaciones from './agente/Recomendaciones.jsx';
+import Consumos from './agente/Consumos.jsx';
 import Consultas from './agente/Consultas.jsx';
 import Piezas from './agente/Piezas.jsx';
 import PiezasGoogle from './agente/PiezasGoogle.jsx';
@@ -32,7 +33,7 @@ const loadTab = (key) => {
   }
 };
 
-export default function Agente({ api, platform = 'meta' }) {
+export default function Agente({ api, reportesApi, platform = 'meta' }) {
   const p = PLATFORMS[platform];
   const { base } = p;
   const [tab, setTabState] = useState(() => loadTab(p.tabKey));
@@ -56,6 +57,7 @@ export default function Agente({ api, platform = 'meta' }) {
   const tabs = [
     { id: 'resumen', label: `Resumen${data?.openQuestions ? ` (${data.openQuestions})` : ''}` },
     { id: 'recomendaciones', label: `Recomendaciones${data?.pendingCount ? ` (${data.pendingCount})` : ''}` },
+    { id: 'consumos', label: 'Consumos' },
     { id: 'consultas', label: 'Consultas' },
     { id: 'piezas', label: 'Piezas' },
     { id: 'ajustes', label: 'Ajustes' },
@@ -92,6 +94,7 @@ export default function Agente({ api, platform = 'meta' }) {
         ? <ResumenGoogle api={api} data={data} reload={overview.reload} />
         : <Resumen api={api} data={data} reload={overview.reload} />)}
       {data && tab === 'recomendaciones' && <Recomendaciones api={api} base={base} platformLabel={p.label} onChange={overview.reload} />}
+      {tab === 'consumos' && <Consumos api={reportesApi} />}
       {data && tab === 'consultas' && (
         <Consultas api={api} base={base} platform={platform} label={p.label} canAsk={Boolean(connected && data.configured.agent)}
           onGoToRecommendations={() => setTab('recomendaciones')} onChange={overview.reload} />

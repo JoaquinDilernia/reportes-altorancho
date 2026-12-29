@@ -30,6 +30,7 @@ import { getClarityReport, isClarityConfigured } from './clarity.mjs';
 import { isGa4Configured } from './ga4.mjs';
 import { takeDailySnapshots } from './snapshots.mjs';
 import { EVENTS, liveSyncEvent, argDay } from './events.mjs';
+import { getConsumos } from './consumos.mjs';
 import { fetchProductImage } from './odoo.mjs';
 import { fetchAdThumbnail } from './meta.mjs';
 import posRoutes from './posRoutes.mjs';
@@ -340,6 +341,16 @@ app.get('/api/v3/ventas/:id', requireAuth, async (req, res) => {
   }
 });
 
+// Gasto por día de cada plataforma (pestaña Consumos del Agente)
+app.get('/api/consumos', requireAuth, async (req, res) => {
+  try {
+    res.json(await getConsumos({ month: req.query.month }));
+  } catch (err) {
+    if (err.status !== 400) console.error('[consumos]', err.message);
+    res.status(err.status || 500).json({ error: err.status === 400 ? err.message : 'No se pudo leer el consumo' });
+  }
+});
+
 app.get('/api/v2/locales', requireAuth, async (req, res) => {
   try {
     const { params, error } = parseReportParams(req.query);
@@ -613,6 +624,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && reportesJobs) {
       cron.schedule(expr, () => takeDailySnapshots(), { timezone: 'America/Argentina/Buenos_Aires' });
     }
     // Precios de los lectores: cada 6 h a los :30 (no pisa el full sync de las :00)
+    // Consumos: al día cuando el agente lee cada plataforma (8:00 Meta, 8:15 Google), además del sync de cada 4 h
+    const ART = { timezone: 'America/Argentina/Buenos_Aires' };
+    cron.schedule('0 8 * * *', () => syncMetaAds({ daysBack: 3, includeAdLevel: false }).catch((err) => console.error('[consumos] meta:', err.message)), ART);
+    cron.schedule('15 8 * * *', () => syncGoogleAds({ daysBack: 3 }).catch((err) => console.error('[consumos] google:', err.message)), ART);
     // Pinterest Ads: cada 6 h a los :45
     if (isPinterestConfigured()) {
       cron.schedule('45 */6 * * *', () => syncPinterestAds().then((r) => { if (r.ok) clearPautaRealCache(); else console.error('[pinterest] sync:', r.error); }));
